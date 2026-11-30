@@ -39,3 +39,21 @@ In addition, (exactly) one of the following fields is specified for each test ca
 
 If the `code` field is present, an optional `token` field may also be present indicating which token token the exception
 should be associated with.
+
+## Sync upstream releases
+
+The **Sync upstream JSONata** workflow checks the latest stable GitHub release daily. You can also run it from the Actions tab. It publishes classified fixtures on `automation/jsonata-upstream/<tag>`, one branch per release. The run summary links to that branch.
+
+New cases that pass both native Rust and WASI go in `groups`. A failing case for an implemented built-in also goes in `groups`. The workflow checks the existing suite before publishing the update branch. It then runs the updated suite on both targets so failures in the new fixtures appear in the workflow run.
+
+The importer identifies a built-in from the case's `function` field, its group name, or a call at the start of the expression. Other failures and assertions the Rust test suite cannot check go in `skip`.
+
+The importer preserves existing cases in both directories. It appends new cases from an existing fixture to a sibling `*.upstream.json` file. `UPSTREAM.md` records the release commit, built-in functions missing in Rust, and existing cases whose expected results changed upstream. If upstream changes a shared dataset or expression file, the import stops and names the file to reconcile.
+
+To reproduce the import in a clean local checkout, use Node.js 26 and install Wasmtime and the Rust WASI target. Run the importer with a checked-out upstream release tag.
+
+```sh
+rustup target add wasm32-wasip1
+git clone --depth 1 --branch v2.3.3 https://github.com/jsonata-js/jsonata.git /tmp/jsonata-upstream
+node scripts/sync-jsonata.mts /tmp/jsonata-upstream v2.3.3
+```

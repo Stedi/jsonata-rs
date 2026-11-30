@@ -68,6 +68,11 @@ fn test_case(resource: &str) {
             data.serialize(false)
         };
 
+        let expected_code = if !case["error"].is_undefined() {
+            &case["error"]["code"]
+        } else {
+            &case["code"]
+        };
         let jsonata = JsonAta::new(&expr, &arena);
 
         match jsonata {
@@ -88,25 +93,25 @@ fn test_case(resource: &str) {
 
                 match result {
                     Ok(result) => {
+                        assert!(
+                            case["strictExpectedError"] != true || expected_code.is_undefined(),
+                            "Expected error {expected_code}, but evaluation succeeded"
+                        );
                         let expected_result = &case["result"];
 
                         if case["undefinedResult"] == true {
                             assert!(result.is_undefined());
                         } else if case["unordered"] == true {
-                            // Some test cases specify that the expected array result can be unordered
-                            // because the order is implementation dependent. To implement that here
-                            // we do a pretty bad O(n^2) just to see if the test passes.
                             assert!(expected_result.is_array());
                             assert!(result.is_array());
+                            let mut unmatched: Vec<_> = result.members().collect();
+                            assert_eq!(expected_result.len(), unmatched.len());
                             for expected_member in expected_result.members() {
-                                let mut found = false;
-                                for member in result.members() {
-                                    if member == expected_member {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                assert!(found);
+                                let index = unmatched
+                                    .iter()
+                                    .position(|member| *member == expected_member)
+                                    .expect("Missing expected array member");
+                                unmatched.swap_remove(index);
                             }
                         } else if case["result_re"].is_string() {
                             // Ability to define a regular expression to match the result. This strategy is useful
@@ -126,23 +131,13 @@ fn test_case(resource: &str) {
                     }
                     Err(error) => {
                         eprintln!("ERROR: {}", error);
-                        let expected_code = if !case["error"].is_undefined() {
-                            &case["error"]["code"]
-                        } else {
-                            &case["code"]
-                        };
                         assert_eq!(*expected_code, error.code());
                     }
                 }
             }
             Err(error) => {
                 eprintln!("{}", error);
-                let code = if !case["error"].is_undefined() {
-                    &case["error"]["code"]
-                } else {
-                    &case["code"]
-                };
-                assert_eq!(*code, error.code());
+                assert_eq!(*expected_code, error.code());
             }
         }
     }

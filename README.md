@@ -130,7 +130,7 @@ Reference JSONata contains an extensive test suite with over 1,000 tests. Curren
 cargo test testsuite
 ```
 
-In `tests/testsuite/groups` are the tests groups that are passing, while `tests/testsuite/skip` contains the groups that still require feature implementation. There may be tests in the remaining groups that do pass, but I don't want to split them up - only when a test group fully passes is it moved.
+`tests/testsuite/groups` contains active fixtures. Cargo ignores fixtures in `tests/testsuite/skip` by default. See [how the upstream suite is updated](tests/testsuite/TESTSUITE.md#sync-upstream-releases).
 
 ### Mutation testing
 
