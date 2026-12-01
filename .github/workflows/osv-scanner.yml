@@ -24,7 +24,7 @@ jobs:
       actions: read
       security-events: write
     if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@764c91816374ff2d8fc2095dab36eecd42d61638" # v1.9.2
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b1d267aea5211fa648d9d442fa64b90dbdcbdd36" # v2.7.0
     with:
       # -r:
       # Recursively scan subdirectories
@@ -32,13 +32,9 @@ jobs:
       # --call-analysis=all
       # Check if the vulnerable code is actually being executed by your project.
       # If the code is not being executed, these vulnerabilities will be marked as unexecuted.
-      #
-      # --skip-git
-      # Only look at the current code. Do not spend time looking through all commits
       scan-args: |-
-        -r 
+        -r
         --call-analysis=all
-        --skip-git
         ./
   scan-pr:
     permissions:
@@ -46,7 +42,7 @@ jobs:
       actions: read
       security-events: write
     if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@764c91816374ff2d8fc2095dab36eecd42d61638" # v1.9.2
+    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@b1d267aea5211fa648d9d442fa64b90dbdcbdd36" # v2.7.0
     with:
       # -r:
       # Recursively scan subdirectories
@@ -54,11 +50,7 @@ jobs:
       # --call-analysis=all
       # Check if the vulnerable code is actually being executed by your project.
       # If the code is not being executed, these vulnerabilities will be marked as unexecuted.
-      #
-      # --skip-git
-      # Only look at the current code. Do not spend time looking through all commits
       scan-args: |-
         -r
         --call-analysis=all
-        --skip-git
         ./
