@@ -1,0 +1,6 @@
+{
+  "comment": "partial application returns an error instead of panicking",
+  "expr": "$sum(?)",
+  "bindings": {},
+  "code": "U2000"
+}

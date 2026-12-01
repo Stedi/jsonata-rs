@@ -1,0 +1,7 @@
+{
+  "comment": "grouping a join with no matches and an undefined key returns an empty object",
+  "expr": "library.loans@$loan.books@$book[$loan.isbn=$book.isbn].customers[$loan.customer='missing']{name: $book.title[]}",
+  "data": {"library":{"loans":[{"isbn":"x","customer":"nobody"}],"books":[{"isbn":"x","title":"Book"}],"customers":[]}},
+  "bindings": {},
+  "result": {}
+}

@@ -1,0 +1,7 @@
+{
+  "comment": "grouping an empty index-bound stream with a literal key returns an empty object",
+  "expr": "library.nothing#$i{\"x\": $i}",
+  "data": {"library":{"loans":[{"isbn":"x","customer":"nobody"}],"books":[{"isbn":"x","title":"Book"}],"customers":[]}},
+  "bindings": {},
+  "result": {}
+}

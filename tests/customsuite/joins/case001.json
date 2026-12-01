@@ -1,0 +1,7 @@
+{
+  "comment": "grouping a join with no matches and a literal key returns an empty object",
+  "expr": "library.loans@$loan.books@$book[$loan.isbn='zz']{\"x\": $book.title}",
+  "data": {"library":{"loans":[{"isbn":"x","customer":"nobody"}],"books":[{"isbn":"x","title":"Book"}],"customers":[]}},
+  "bindings": {},
+  "result": {}
+}

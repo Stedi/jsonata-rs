@@ -224,7 +224,7 @@ impl Symbol for Token {
                         name.clone()
                     }
                     AstKind::Var(ref name) => name.clone(),
-                    _ => unreachable!(),
+                    _ => String::new(),
                 };
 
                 let func: Ast;
