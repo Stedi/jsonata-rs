@@ -78,7 +78,7 @@ pub enum Error {
     U1001Timeout,
 
     // Features of JSONata this implementation does not support
-    PartialApplicationUnsupported(usize),
+    U2000PartialApplicationUnsupported(usize),
 }
 
 impl error::Error for Error {}
@@ -171,7 +171,7 @@ impl Error {
             Error::U1001StackOverflow => "U1001",
             Error::U1001Timeout => "U1001",
 
-            Error::PartialApplicationUnsupported(..) => "UNSUPPORTED",
+            Error::U2000PartialApplicationUnsupported(..) => "U2000",
         }
     }
 }
@@ -317,7 +317,7 @@ impl fmt::Display for Error {
             U1001Timeout =>
                 write!(f, "Expression evaluation timeout: Check for infinite loop"),
 
-            PartialApplicationUnsupported(ref p) =>
+            U2000PartialApplicationUnsupported(ref p) =>
                 write!(f, "{p}: Partial function application is not supported"),
         }
     }

@@ -137,7 +137,7 @@ impl<'a> Evaluator<'a> {
                 self.arena.alloc(Value::Regex(regex_literal.clone()))
             }
             AstKind::PartialArg => {
-                return Err(Error::PartialApplicationUnsupported(node.char_index))
+                return Err(Error::U2000PartialApplicationUnsupported(node.char_index))
             }
             _ => unimplemented!("TODO: node kind not yet supported: {:#?}", node.kind),
         };

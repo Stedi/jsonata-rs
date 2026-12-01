@@ -2,5 +2,5 @@
   "comment": "partial application returns an error instead of panicking",
   "expr": "$sum(?)",
   "bindings": {},
-  "code": "UNSUPPORTED"
+  "code": "U2000"
 }
