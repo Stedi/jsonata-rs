@@ -32,13 +32,9 @@ jobs:
       # --call-analysis=all
       # Check if the vulnerable code is actually being executed by your project.
       # If the code is not being executed, these vulnerabilities will be marked as unexecuted.
-      #
-      # --skip-git
-      # Only look at the current code. Do not spend time looking through all commits
       scan-args: |-
-        -r 
+        -r
         --call-analysis=all
-        --skip-git
         ./
   scan-pr:
     permissions:
@@ -54,11 +50,7 @@ jobs:
       # --call-analysis=all
       # Check if the vulnerable code is actually being executed by your project.
       # If the code is not being executed, these vulnerabilities will be marked as unexecuted.
-      #
-      # --skip-git
-      # Only look at the current code. Do not spend time looking through all commits
       scan-args: |-
         -r
         --call-analysis=all
-        --skip-git
         ./
