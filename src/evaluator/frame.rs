@@ -21,10 +21,14 @@ impl<'a> Frame<'a> {
     }
 
     pub fn from_tuple(parent: &Frame<'a>, tuple: &'a Value<'a>) -> Frame<'a> {
-        let mut bindings = HashMap::with_capacity(tuple.entries().len());
-        for (key, value) in tuple.entries() {
-            bindings.insert(key.to_string(), *value);
-        }
+        let bindings = if tuple.is_object() {
+            tuple
+                .entries()
+                .map(|(key, value)| (key.to_string(), *value))
+                .collect()
+        } else {
+            HashMap::new()
+        };
 
         Frame(Rc::new(RefCell::new(FrameData {
             bindings,

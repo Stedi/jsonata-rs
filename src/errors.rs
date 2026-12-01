@@ -76,6 +76,9 @@ pub enum Error {
     // Expression timebox/depth errors
     U1001StackOverflow,
     U1001Timeout,
+
+    // Features of JSONata this implementation does not support
+    PartialApplicationUnsupported(usize),
 }
 
 impl error::Error for Error {}
@@ -167,6 +170,8 @@ impl Error {
             // Expression timebox/depth errors
             Error::U1001StackOverflow => "U1001",
             Error::U1001Timeout => "U1001",
+
+            Error::PartialApplicationUnsupported(..) => "UNSUPPORTED",
         }
     }
 }
@@ -310,7 +315,10 @@ impl fmt::Display for Error {
             U1001StackOverflow =>
                 write!(f, "Stack overflow error: Check for non-terminating recursive function.  Consider rewriting as tail-recursive."),
             U1001Timeout =>
-                write!(f, "Expression evaluation timeout: Check for infinite loop")
+                write!(f, "Expression evaluation timeout: Check for infinite loop"),
+
+            PartialApplicationUnsupported(ref p) =>
+                write!(f, "{p}: Partial function application is not supported"),
         }
     }
 }

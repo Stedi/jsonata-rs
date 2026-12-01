@@ -1,0 +1,6 @@
+{
+  "comment": "partial application returns an error instead of panicking",
+  "expr": "function($v){$v}(?)",
+  "bindings": {},
+  "code": "UNSUPPORTED"
+}

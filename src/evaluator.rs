@@ -136,6 +136,9 @@ impl<'a> Evaluator<'a> {
                 // Wrap the regex literal in a `Value::Regex` and return it
                 self.arena.alloc(Value::Regex(regex_literal.clone()))
             }
+            AstKind::PartialArg => {
+                return Err(Error::PartialApplicationUnsupported(node.char_index))
+            }
             _ => unimplemented!("TODO: node kind not yet supported: {:#?}", node.kind),
         };
 
@@ -298,6 +301,9 @@ impl<'a> Evaluator<'a> {
                 } else {
                     self.evaluate(&pair.0, item, frame)?
                 };
+                if key.is_undefined() {
+                    continue;
+                }
                 if !key.is_string() {
                     return Err(Error::T1003NonStringKey(char_index, key.to_string()));
                 }
@@ -328,7 +334,7 @@ impl<'a> Evaluator<'a> {
             let group = groups.get(key).unwrap();
             let value = if reduce {
                 let tuple = self.reduce_tuple_stream(char_index, group.data, input, frame)?;
-                let context = tuple.get_entry("@");
+                let context = &tuple["@"];
                 // TODO: Do we need this? JSONata does this, but it's difficult with the mutability
                 // of our values.
                 // tuple.remove_entry("@");
