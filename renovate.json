@@ -35,13 +35,12 @@
   },
   "packageRules": [
     {
-      "groupName": "high-confidence-rust-minor",
+      "groupName": "rust non-breaking",
       "matchManagers": [
         "cargo"
       ],
-      "matchUpdateTypes": [
-        "minor"
-      ],
+      "matchIsBreaking": false,
+      "semanticCommitType": "chore",
       "automerge": true,
       "platformAutomerge": true,
       "addLabels": [
@@ -52,20 +51,14 @@
       ]
     },
     {
-      "groupName": "high-confidence-rust-patch",
       "matchManagers": [
         "cargo"
       ],
-      "matchUpdateTypes": [
-        "patch"
-      ],
-      "automerge": true,
-      "platformAutomerge": true,
+      "matchIsBreaking": true,
+      "automerge": false,
+      "dependencyDashboardApproval": true,
       "addLabels": [
         "dependencies"
-      ],
-      "schedule": [
-        "after 9am and before 5pm on Monday"
       ]
     },
     {

@@ -1,0 +1,30 @@
+# AGENTS.md
+
+## Commands
+
+- `cargo test` runs unit tests plus the generated JSONata test suite. `cargo test testsuite` runs just the suite
+- `cargo test --target wasm32-wasip1` must also pass. CI runs it
+- `cargo +nightly update -Z direct-minimal-versions && cargo test --all-features` tests against the `Cargo.toml` floors. CI runs it. Run `git checkout Cargo.lock` afterwards
+- `just fix` runs clippy fix, `cargo +nightly fmt`, `cargo shear --fix` and `cargo sort`. It needs nightly rustfmt, `cargo-shear` and `cargo-sort`. CI fails on any diff it would produce
+
+## Tests
+
+`build.rs` generates one test per JSON file under `tests/testsuite` and `tests/customsuite`. Files under a `skip/` directory are generated as `#[ignore]`.
+
+- `tests/testsuite` is forked from upstream jsonata-js. Don't add cases there. Put new regression cases in `tests/customsuite`
+- Only move a group from `tests/testsuite/skip` to `tests/testsuite/groups` once every case in it passes
+
+## Public API
+
+The crate exports `JsonAta`, `Value`, `ArrayFlags`, `Error`, `FunctionContext` and `Result`, and every `Value` lives in a caller-provided `bumpalo::Bump`. `Value::entries()` returns a `hashbrown` type, so a breaking `hashbrown` update is a breaking change for us.
+
+## Releases and dependency updates
+
+semantic-release publishes to crates.io on every merge to `main`, based on the squash-merge commit title. `fix:` releases a patch, `feat:` and breaking changes release a minor, and `chore:` releases nothing.
+
+Keep the version requirements in `Cargo.toml` as low as possible. Renovate handles dependency updates this way:
+
+- Non-breaking updates only change `Cargo.lock`. They're titled `chore(deps):` and automerge without a release, because downstream users never see our lockfile.
+- Breaking updates (0.x minors and majors) wait for approval on the Dependency Dashboard. They're titled `fix(deps):` and release, because they change what downstream users resolve.
+
+If a `chore(deps):` PR fails CI because a dependency broke semver, and you push a code change to fix it, retitle the PR to `fix: <what broke>` before merging. Otherwise the fix never gets released. Don't raise a `Cargo.toml` requirement in that fix unless the code actually needs the newer version. If the code does need it, the minimal versions CI job fails until you raise the floor.
