@@ -1181,19 +1181,85 @@ pub fn fn_number<'a>(
         Value::Number(..) => Ok(arg),
         Value::Bool(true) => Ok(Value::number(context.arena, 1)),
         Value::Bool(false) => Ok(Value::number(context.arena, 0)),
-        Value::String(s) => {
-            let result: f64 = s
-                .parse()
-                .map_err(|_e| Error::D3030NonNumericCast(context.char_index, arg.to_string()))?;
-
-            if !result.is_nan() && !result.is_infinite() {
-                Ok(Value::number(context.arena, result))
-            } else {
-                Ok(Value::undefined())
-            }
-        }
+        Value::String(s) => match parse_number_string(s) {
+            Some(result) => Ok(Value::number(context.arena, result)),
+            None => Err(Error::D3030NonNumericCast(
+                context.char_index,
+                arg.to_string(),
+            )),
+        },
         _ => bad_arg!(context, 1),
     }
+}
+
+/// Casts a string the way jsonata-js `$number` does: a JSON-style decimal number
+/// (leading zeros allowed) that is finite, or an integer with a `0x`, `0o` or
+/// `0b` prefix. Anything else, including `+1`, `.5`, `inf` or `1e500`, is `None`.
+fn parse_number_string(s: &str) -> Option<f64> {
+    if is_decimal_number(s) {
+        return s.parse::<f64>().ok().filter(|n| n.is_finite());
+    }
+
+    let (radix, bits): (u32, i32) = match s.get(..2)? {
+        "0x" | "0X" => (16, 4),
+        "0o" | "0O" => (8, 3),
+        "0b" | "0B" => (2, 1),
+        _ => return None,
+    };
+    let digits = &s[2..];
+    if digits.is_empty() {
+        return None;
+    }
+
+    // Keep the leading bits that fit in a u128 and remember whether any digit after
+    // them is non-zero, so the result is correctly rounded however long the string is.
+    let (mut n, mut scale, mut sticky) = (0u128, 0i32, false);
+    for c in digits.chars() {
+        let digit = u128::from(c.to_digit(radix)?);
+        if n >> (128 - bits) == 0 {
+            n = (n << bits) | digit;
+        } else {
+            scale = scale.saturating_add(bits);
+            sticky |= digit != 0;
+        }
+    }
+    Some((n | u128::from(sticky)) as f64 * 2f64.powi(scale))
+}
+
+/// Matches `-?[0-9]+(\.[0-9]+)?([Ee][-+]?[0-9]+)?`, the grammar jsonata-js accepts.
+fn is_decimal_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
+            *i += 1;
+        }
+        *i > start
+    };
+
+    if bytes.first() == Some(&b'-') {
+        i += 1;
+    }
+    if !digits(&mut i) {
+        return false;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !digits(&mut i) {
+            return false;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !digits(&mut i) {
+            return false;
+        }
+    }
+    i == bytes.len()
 }
 
 pub fn fn_random<'a>(

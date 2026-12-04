@@ -1,0 +1,67 @@
+[
+  {
+    "comment": "a leading plus sign is not part of the number grammar",
+    "expr": "$number('+1')",
+    "data": null,
+    "bindings": {},
+    "code": "D3030"
+  },
+  {
+    "comment": "a fraction needs a leading digit",
+    "expr": "$number('.5')",
+    "data": null,
+    "bindings": {},
+    "code": "D3030"
+  },
+  {
+    "comment": "a decimal point needs trailing digits",
+    "expr": "$number('5.')",
+    "data": null,
+    "bindings": {},
+    "code": "D3030"
+  },
+  {
+    "expr": "$number('-0012.50E+1')",
+    "data": null,
+    "bindings": {},
+    "result": -125
+  },
+  {
+    "expr": "$number('0xFF')",
+    "data": null,
+    "bindings": {},
+    "result": 255
+  },
+  {
+    "expr": "$number('0o777')",
+    "data": null,
+    "bindings": {},
+    "result": 511
+  },
+  {
+    "expr": "$number('0b11111111')",
+    "data": null,
+    "bindings": {},
+    "result": 255
+  },
+  {
+    "comment": "prefixed integers longer than 128 bits are rounded correctly",
+    "expr": "$number('0x100000000000008000000000000000000001')",
+    "data": null,
+    "bindings": {},
+    "result": 1.3937965749081643e42
+  },
+  {
+    "comment": "prefixed integers take digits of their own radix only",
+    "expr": "$number('0b102')",
+    "data": null,
+    "bindings": {},
+    "code": "D3030"
+  },
+  {
+    "expr": "$number('0x')",
+    "data": null,
+    "bindings": {},
+    "code": "D3030"
+  }
+]
