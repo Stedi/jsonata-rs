@@ -777,6 +777,20 @@ mod tests {
     }
 
     #[test]
+    fn number_rejects_strings_outside_jsonata_grammar() {
+        // Rust's f64 parser accepts all of these, but jsonata-js raises D3030.
+        // Non-finite results are checked here because the test suite harness
+        // cannot tell an undefined result from an expected error.
+        for s in ["+1", ".5", "5.", "1e500", "-1e500", "NaN", "inf"] {
+            let arena = Bump::new();
+            let jsonata = JsonAta::new(&format!("$number('{s}')"), &arena).unwrap();
+            let err = jsonata.evaluate(None, None).unwrap_err();
+
+            assert_eq!(err.code(), "D3030", "Expected D3030 from $number('{s}')");
+        }
+    }
+
+    #[test]
     fn evaluate_millis_returns_number() {
         let arena = Bump::new();
         let jsonata = JsonAta::new("$millis()", &arena).unwrap();
