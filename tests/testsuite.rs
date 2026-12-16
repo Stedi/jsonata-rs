@@ -1,5 +1,4 @@
 #![cfg(test)]
-extern crate test_generator;
 
 use bumpalo::Bump;
 use jsonata_rs::{ArrayFlags, JsonAta, Value};
