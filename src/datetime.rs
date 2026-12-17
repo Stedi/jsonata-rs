@@ -1,5 +1,4 @@
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
-use num_format::{Locale, ToFormattedString};
 
 use crate::Error;
 
@@ -68,7 +67,7 @@ fn handle_pattern(pattern: &str, date: &DateTime<FixedOffset>) -> Result<String,
         "Y,2" => Ok(date.format("%y").to_string()),
         "Y01" => Ok(date.format("%y").to_string()),
         "Y0001,2-2" | "Y##01,2-2" => handle_year_last_two_digits(date),
-        "Y9,999,*" => Ok(date.year().to_formatted_string(&Locale::en)),
+        "Y9,999,*" => Ok(format_with_thousands_separators(date.year())),
         "YI" => Ok(to_roman_numerals(date.year())),
         "Yi" => Ok(to_roman_numerals_lower(date.year())),
         "Yw" => Ok(to_year_in_words(date.year())),
@@ -602,6 +601,21 @@ fn handle_year_last_two_digits(date: &DateTime<FixedOffset>) -> Result<String, E
     let year = date.year();
     let last_two_digits = year % 100; // Extract last 2 digits of the year
     Ok(format!("{:02}", last_two_digits))
+}
+
+fn format_with_thousands_separators(n: i32) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut formatted = String::new();
+    if n < 0 {
+        formatted.push('-');
+    }
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(digit);
+    }
+    formatted
 }
 
 fn map_day_to_letter(day: u32) -> String {

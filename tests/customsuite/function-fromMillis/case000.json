@@ -1,0 +1,51 @@
+[
+  {
+    "comment": "no separator below 1,000",
+    "expr": "$fromMillis(-30641760000000, '[Y9,999,*]')",
+    "data": null,
+    "bindings": {},
+    "result": "999"
+  },
+  {
+    "comment": "separator from 1,000",
+    "expr": "$fromMillis(-30610224000000, '[Y9,999,*]')",
+    "data": null,
+    "bindings": {},
+    "result": "1,000"
+  },
+  {
+    "comment": "groups from the right",
+    "expr": "$fromMillis(327403382400000, '[Y9,999,*]')",
+    "data": null,
+    "bindings": {},
+    "result": "12,345"
+  },
+  {
+    "comment": "six-digit year",
+    "expr": "$fromMillis(3833727840000000, '[Y9,999,*]')",
+    "data": null,
+    "bindings": {},
+    "result": "123,456"
+  },
+  {
+    "comment": "year 0 has no sign",
+    "expr": "$fromMillis(-62167219200000, '[Y9,999,*]')",
+    "data": null,
+    "bindings": {},
+    "result": "0"
+  },
+  {
+    "comment": "negative year keeps its sign",
+    "expr": "$fromMillis(-62198755200000, '[Y9,999,*]')",
+    "data": null,
+    "bindings": {},
+    "result": "-1"
+  },
+  {
+    "comment": "sign goes before grouped digits",
+    "expr": "$fromMillis(-124397510400000, '[Y9,999,*]')",
+    "data": null,
+    "bindings": {},
+    "result": "-1,972"
+  }
+]
