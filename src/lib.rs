@@ -258,6 +258,24 @@ mod tests {
     }
 
     #[test]
+    fn comparisons_validate_both_operands_before_propagating_undefined() -> Result<()> {
+        let arena = Bump::new();
+        for expr in ["false > $x", "$x <= false"] {
+            let result = JsonAta::new(expr, &arena)?.evaluate(None, None);
+            assert!(
+                matches!(result, Err(Error::T2010BinaryOpTypes(..))),
+                "{expr}"
+            );
+        }
+        for expr in ["1 < $x", "$x >= 'abc'", "$x < $y"] {
+            assert!(JsonAta::new(expr, &arena)?
+                .evaluate(None, None)?
+                .is_undefined());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn evaluate_with_bindings_simple() {
         let arena = Bump::new();
         let jsonata = JsonAta::new("$a + $b", &arena).unwrap();
