@@ -36,6 +36,7 @@ pub enum Error {
     D1004ZeroLengthMatch(usize),
     D1009MultipleKeys(usize, String),
     D2014RangeOutOfBounds(usize, isize),
+    D2016PaddingTooLong(usize, f64),
     D3001StringNotFinite(usize),
     D3010EmptyPattern(usize),
     D3011NegativeLimit(usize),
@@ -130,6 +131,7 @@ impl Error {
             Error::D1004ZeroLengthMatch(..) => "D1004",
             Error::D1009MultipleKeys(..) => "D1009",
             Error::D2014RangeOutOfBounds(..) => "D2014",
+            Error::D2016PaddingTooLong(..) => "D2016",
             Error::D3001StringNotFinite(..) => "D3001",
             Error::D3010EmptyPattern(..) => "D3010",
             Error::D3011NegativeLimit(..) => "D3011",
@@ -243,6 +245,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: Multiple key definitions evaluate to same key: {}", p, k),
             D2014RangeOutOfBounds(ref p, ref s) =>
                 write!(f, "{}: The size of the sequence allocated by the range operator (..) must not exceed 1e7.  Attempted to allocate {}", p, s),
+            D2016PaddingTooLong(ref p, ref s) =>
+                write!(f, "{}: The size of the string requested by the $pad function must not exceed 1e7.  Attempted to allocate {}.", p, s),
             D3001StringNotFinite(ref p) =>
                 write!(f, "{}: Attempting to invoke string function on Infinity or NaN", p),
             D3010EmptyPattern(ref p) =>

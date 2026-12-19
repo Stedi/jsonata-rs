@@ -1,0 +1,10 @@
+[
+  {
+    "expr": "$pad('a', -3.9, '😀')",
+    "result": "😀😀a"
+  },
+  {
+    "expr": "$pad('x', 3, missing)",
+    "result": "x  "
+  }
+]
