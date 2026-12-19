@@ -23,6 +23,7 @@ pub fn format_date(
     let minutes = offset.map(|z| z.local_minus_utc() / 60);
     let date = minutes.and_then(|m| Date::new(millis + f64::from(m) * 60_000.0));
     let mut output = String::new();
+    // PANICS: The fixed ISO picture is exercised by the default formatting tests.
     static DEFAULT: LazyLock<Vec<Part<'static>>> =
         LazyLock::new(|| picture(ISO, usize::MAX).expect("valid ISO picture"));
     let custom;
@@ -65,11 +66,14 @@ impl Field {
         let mut result = match self.presentation {
             Presentation::Name => {
                 let name = match self.component {
-                    'M' | 'x' => super::MONTHS[n as usize - 1],
-                    'F' => super::DAYS[n as usize - 1],
-                    'P' => ["am", "pm"][n as usize],
-                    _ => unreachable!(),
-                };
+                    'M' | 'x' => super::MONTHS.get(n as usize - 1),
+                    'F' => super::DAYS.get(n as usize - 1),
+                    'P' => ["am", "pm"].get(n as usize),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Error::D3133PictureStringNameModifierError(self.component.to_string())
+                })?;
                 name[..name.len().min(self.max.unwrap_or(name.len()))].to_owned()
             }
             Presentation::Roman => numbers::roman(n),
@@ -104,7 +108,8 @@ impl Field {
     }
 
     fn digit(&self, ascii: u8) -> char {
-        char::from_u32(self.zero as u32 + u32::from(ascii - b'0')).unwrap()
+        // PANICS: digit_zero selects the start of a contiguous ten-digit Unicode block.
+        char::from_u32(self.zero as u32 + u32::from(ascii - b'0')).expect("decimal digit")
     }
 
     fn invalid_decimal(&self) -> String {
@@ -165,13 +170,13 @@ impl Field {
             .peekable();
         let mut result = String::new();
         for ch in self.pattern.chars() {
-            if digits.peek().is_none() {
-                break;
-            }
             if ch == '#' || numbers::digit_zero(ch).is_some() {
-                result.push(self.digit(digits.next().unwrap()));
-            } else {
+                let Some(digit) = digits.next() else { break };
+                result.push(self.digit(digit));
+            } else if digits.peek().is_some() {
                 result.push(ch);
+            } else {
+                break;
             }
         }
         result.extend(digits.map(|d| self.digit(d)));

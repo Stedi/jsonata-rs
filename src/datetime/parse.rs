@@ -81,7 +81,7 @@ fn canonical(s: &str) -> String {
 fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
     let mut rows = Vec::with_capacity(parts.len() + 1);
     let mut last = vec![0; text.len() + 1];
-    last[text.len()] = text.len();
+    *last.last_mut()? = text.len();
     rows.push(last);
     for (index, part) in parts.iter().enumerate().rev() {
         let next = rows.last()?;
@@ -104,12 +104,12 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
     let mut fields = HashMap::new();
     let mut start = 0;
     for (part, row) in parts.iter().zip(rows.iter().rev()) {
-        let end = row[start];
+        let end = *row.get(start)?;
         if end == 0 {
             return None;
         }
         if let Part::Field(field) = part {
-            let value = &text[start..end];
+            let value = text.get(start..end)?;
             match field.parse(value) {
                 Some(number) => {
                     fields.insert(field.component, number);
@@ -126,52 +126,69 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
 
 // Find all occurrences, including overlaps, in linear time (KMP).
 fn match_literal(text: &[u8], literal: &[u8], row: &mut [usize], next: &[usize]) {
-    let mut prefix = vec![0; literal.len()];
+    // prefix[n] is the longest proper border of the first n bytes.
+    let mut prefix = Vec::with_capacity(literal.len() + 1);
+    prefix.extend([0, 0]);
     let mut matched = 0;
-    for i in 1..literal.len() {
-        while matched > 0 && literal[matched] != literal[i] {
-            matched = prefix[matched - 1];
-        }
-        matched += usize::from(literal[matched] == literal[i]);
-        prefix[i] = matched;
+    for &ch in literal.iter().skip(1) {
+        matched = advance(literal, &prefix, matched, ch);
+        prefix.push(matched);
     }
     matched = 0;
     for (i, &ch) in text.iter().enumerate() {
-        while matched > 0 && literal[matched] != ch {
-            matched = prefix[matched - 1];
-        }
-        matched += usize::from(literal[matched] == ch);
-        if matched == literal.len() {
-            if next[i + 1] != 0 {
-                row[i + 1 - matched] = i + 1;
+        matched = advance(literal, &prefix, matched, ch);
+        let end = i + 1;
+        if matched == literal.len() && matches!(next.get(end), Some(1..)) {
+            if let Some(cell) = row.get_mut(end - matched) {
+                *cell = end;
             }
-            matched = prefix[matched - 1];
         }
     }
+}
+
+fn advance(literal: &[u8], prefix: &[usize], mut matched: usize, ch: u8) -> usize {
+    while literal.get(matched) != Some(&ch) {
+        if matched == 0 {
+            return 0;
+        }
+        matched = prefix.get(matched).copied().unwrap_or(0);
+    }
+    matched + 1
 }
 
 fn match_words(text: &[u8], row: &mut [usize], next: &[usize]) {
     let mut by_initial: [Vec<&[u8]>; 128] = std::array::from_fn(|_| Vec::new());
     for word in numbers::tokens().map(|(s, _)| s).chain([" ", ",", "-"]) {
-        by_initial[word.as_bytes()[0] as usize].push(word.as_bytes());
+        if let Some(words) = word
+            .bytes()
+            .next()
+            .and_then(|ch| by_initial.get_mut(usize::from(ch)))
+        {
+            words.push(word.as_bytes());
+        }
     }
-    for i in (0..text.len()).rev() {
-        let Some(words) = by_initial.get(text[i] as usize) else {
+    for (i, &initial) in text.iter().enumerate().rev() {
+        let Some(words) = by_initial.get(usize::from(initial)) else {
             continue;
         };
-        for word in words {
-            if text[i..].starts_with(word) {
-                let end = i + word.len();
-                if row[end] != 0 {
-                    row[i] = row[end];
-                } else if next[end] != 0 {
-                    row[i] = end;
-                } else {
-                    continue;
-                }
-                break;
+        let (_, suffix) = text.split_at(i);
+        let to = words.iter().find_map(|word| {
+            if !suffix.starts_with(word) {
+                return None;
             }
+            match_end(row, next, i + word.len())
+        });
+        if let (Some(cell), Some(to)) = (row.get_mut(i), to) {
+            *cell = to;
         }
+    }
+}
+
+// Prefer extending this field over ending it at the next valid boundary.
+fn match_end(row: &[usize], next: &[usize], end: usize) -> Option<usize> {
+    match *row.get(end)? {
+        0 => (*next.get(end)? != 0).then_some(end),
+        to => Some(to),
     }
 }
 
@@ -198,11 +215,11 @@ impl Field {
                 || (self.presentation == Presentation::Decimal && self.max == Some(self.min)));
         let ordinal = self.modifier == Some('o') && *kind == Presentation::Decimal;
         let mut run_end = bytes.len();
-        for i in (0..bytes.len()).rev() {
+        for (i, &byte) in bytes.iter().enumerate().rev() {
             let valid = match kind {
-                Presentation::Decimal => bytes[i].is_ascii_digit(),
-                Presentation::Roman => b"ivxlcdm".contains(&bytes[i]),
-                _ => bytes[i].is_ascii_alphabetic(),
+                Presentation::Decimal => byte.is_ascii_digit(),
+                Presentation::Roman => b"ivxlcdm".contains(&byte),
+                _ => byte.is_ascii_alphabetic(),
             };
             if !valid {
                 run_end = i;
@@ -219,13 +236,11 @@ impl Field {
                     }
                     end += 2;
                 }
-                if next[end] != 0 {
-                    row[i] = end;
+                if let (Some(1..), Some(cell)) = (next.get(end), row.get_mut(i)) {
+                    *cell = end;
                 }
-            } else if row[i + 1] != 0 {
-                row[i] = row[i + 1];
-            } else if next[i + 1] != 0 {
-                row[i] = i + 1;
+            } else if let (Some(to), Some(cell)) = (match_end(row, next, i + 1), row.get_mut(i)) {
+                *cell = to;
             }
         }
     }
@@ -233,13 +248,13 @@ impl Field {
     fn match_zone(&self, text: &[u8], adjacent: bool, row: &mut [usize], next: &[usize]) {
         let prefix = if self.component == 'z' { "gmt" } else { "" };
         let separator = self.separator.map(|(_, ch)| canonical(&ch.to_string()));
-        for i in 0..text.len() {
-            if self.modifier == Some('t') && text[i] == b'z' && next[i + 1] != 0 {
-                row[i] = i + 1;
+        for (i, (&byte, cell)) in text.iter().zip(row).enumerate() {
+            if self.modifier == Some('t') && byte == b'z' && matches!(next.get(i + 1), Some(1..)) {
+                *cell = i + 1;
                 continue;
             }
             let sign = i + prefix.len();
-            if !text[i..].starts_with(prefix.as_bytes())
+            if !text.split_at(i).1.starts_with(prefix.as_bytes())
                 || !matches!(text.get(sign), Some(b'+' | b'-'))
             {
                 continue;
@@ -261,17 +276,17 @@ impl Field {
                 let sep = separator.as_deref().unwrap_or(":");
                 let after = end + sep.len();
                 if !compact
-                    && text[end..].starts_with(sep.as_bytes())
+                    && text.split_at(end).1.starts_with(sep.as_bytes())
                     && text
                         .get(after..after + 2)
                         .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
-                    && next[after + 2] != 0
+                    && matches!(next.get(after + 2), Some(1..))
                 {
-                    row[i] = after + 2;
+                    *cell = after + 2;
                     break;
                 }
-                if separator.is_none() && next[end] != 0 {
-                    row[i] = end;
+                if separator.is_none() && matches!(next.get(end), Some(1..)) {
+                    *cell = end;
                     break;
                 }
             }
@@ -293,7 +308,7 @@ impl Field {
                 let digits = &value[1..];
                 let separator = self
                     .separator
-                    .map_or(":".to_owned(), |(_, ch)| canonical(&ch.to_string()));
+                    .map_or_else(|| ":".to_owned(), |(_, ch)| canonical(&ch.to_string()));
                 let (hours, minutes) = if let Some(pair) = digits.split_once(&separator) {
                     pair
                 } else if digits.len() > 2 {
@@ -378,34 +393,41 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
         };
         fields.insert(c, default);
     }
-    let mut year = fields[&'Y'];
+    let field = |key| {
+        fields
+            .get(&key)
+            .copied()
+            .ok_or(Error::D3136MissingDateComponents)
+    };
+    let mut year = field('Y')?;
     // Date.UTC interprets years 0..99 as 1900..1999.
     if (0..100).contains(&year) {
         year += 1900;
     }
     let date = if ordinal {
-        NaiveDate::from_yo_opt(year, fields[&'d'] as u32)
+        NaiveDate::from_yo_opt(year, field('d')? as u32)
     } else {
-        NaiveDate::from_ymd_opt(year, fields[&'M'] as u32, fields[&'D'] as u32)
+        NaiveDate::from_ymd_opt(year, field('M')? as u32, field('D')? as u32)
     };
     let hour = if twelve_hour {
-        fields[&'h'] % 12 + fields[&'P'] * 12
+        field('h')? % 12 + field('P')? * 12
     } else {
-        fields[&'H']
+        field('H')?
     };
     let offset = fields
         .get(&'Z')
         .or_else(|| fields.get(&'z'))
         .copied()
         .unwrap_or(0);
+    let Some(date) = date else {
+        return Ok(None);
+    };
     Ok(date
-        .and_then(|d| {
-            d.and_hms_milli_opt(
-                hour as u32,
-                fields[&'m'] as u32,
-                fields[&'s'] as u32,
-                fields[&'f'] as u32,
-            )
-        })
+        .and_hms_milli_opt(
+            hour as u32,
+            field('m')? as u32,
+            field('s')? as u32,
+            field('f')? as u32,
+        )
         .map(|dt| dt.and_utc().timestamp_millis() - i64::from(offset) * 60_000))
 }

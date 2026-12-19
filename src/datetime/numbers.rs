@@ -12,7 +12,7 @@ pub(super) fn digit_zero(ch: char) -> Option<char> {
         0xaa50, 0xabf0, 0xff10,
     ];
     let code = ch as u32;
-    let zero = ZEROS[..ZEROS.partition_point(|&base| base <= code)].last()?;
+    let zero = ZEROS.get(ZEROS.partition_point(|&base| base <= code).checked_sub(1)?)?;
     char::from_u32(*zero).filter(|_| code - zero < 10)
 }
 
@@ -130,15 +130,21 @@ const ORDINAL_TENS: [&str; 8] = [
 ];
 
 pub(super) fn words(n: u32, ordinal: bool) -> String {
-    if n < 20 {
-        return (if ordinal { ORDINAL } else { SMALL })[n as usize].into();
+    let small = if ordinal { &ORDINAL } else { &SMALL };
+    if let Some(&word) = small.get(n as usize) {
+        return word.into();
     }
-    if n < 100 {
-        let i = (n / 10 - 2) as usize;
-        if n.is_multiple_of(10) {
-            return (if ordinal { ORDINAL_TENS } else { TENS })[i].into();
-        }
-        return format!("{}-{}", TENS[i], words(n % 10, ordinal));
+    let tens = if ordinal && n.is_multiple_of(10) {
+        &ORDINAL_TENS
+    } else {
+        &TENS
+    };
+    if let Some(&word) = tens.get((n / 10 - 2) as usize) {
+        return if n.is_multiple_of(10) {
+            word.into()
+        } else {
+            format!("{word}-{}", words(n % 10, ordinal))
+        };
     }
     let (scale, name) = if n < 1000 {
         (100, "hundred")
