@@ -625,33 +625,41 @@ pub fn fn_replace<'a>(
         }
     };
 
+    if limit_value == Some(0) {
+        return Ok(text_input);
+    }
+
     let mut result = String::new();
     let mut last_end = 0;
+    let mut utf16_pos = 0;
+    let mut utf16_byte = 0;
 
     for (replacements, m) in regex.find_iter(str_value).enumerate() {
-        if m.range().is_empty() {
-            return Err(Error::D1004ZeroLengthMatch(context.char_index));
-        }
-
         if let Some(limit) = limit_value {
             if replacements >= limit {
                 break;
             }
         }
 
-        result.push_str(&str_value[last_end..m.start()]);
+        if m.range().is_empty() {
+            return Err(Error::D1004ZeroLengthMatch(context.char_index));
+        }
 
-        let match_str = &str_value[m.start()..m.end()];
+        result.push_str(&str_value[last_end..m.start()]);
 
         // Process replacement based on the replacement_value type
         let replacement_text = match replacement_value {
-            func @ (Value::NativeFn { .. } | Value::Lambda { .. }) => {
-                let match_list = evaluate_match(context.arena, regex, match_str, None);
+            func if func.is_function() => {
+                utf16_pos += str_value[utf16_byte..m.start()].encode_utf16().count();
+                let start = utf16_pos;
+                utf16_pos += str_value[m.range()].encode_utf16().count();
+                let end = utf16_pos;
+                utf16_byte = m.end();
 
-                let args = &[match_list];
+                let match_obj = replace_match_object(context.arena, str_value, &m, start, end);
 
-                let func_result =
-                    context.trampoline_evaluate_value(context.evaluate_function(func, args)?)?;
+                let func_result = context
+                    .trampoline_evaluate_value(context.evaluate_function(func, &[match_obj])?)?;
 
                 match func_result {
                     Value::String(ref s) => s.as_str().to_string(),
@@ -809,42 +817,42 @@ pub fn fn_split<'a>(
         return Ok(Value::undefined());
     };
     let negative = limit.is_some_and(|n| n < 0.0);
-    let limit = limit.map_or(usize::MAX, |n| n as usize);
     let str_value = text.as_str();
     let substrings: Vec<String> = match separator {
         Pattern::Undefined => return Ok(Value::undefined()),
         _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
         Pattern::Regex(regex) => {
+            let limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
             let mut results = Vec::new();
-            let mut last_end = 0;
+            if limit > 0 {
+                let mut last_end = 0;
 
-            for m in regex.find_iter(str_value) {
-                if results.len() >= limit {
-                    break;
+                for m in regex.find_iter(str_value) {
+                    if results.len() >= limit {
+                        break;
+                    }
+                    if m.range().is_empty() {
+                        return Err(Error::D1004ZeroLengthMatch(context.char_index));
+                    }
+
+                    results.push(str_value[last_end..m.start()].to_string());
+                    last_end = m.end();
                 }
 
-                if m.start() > last_end {
-                    let substring = str_value[last_end..m.start()].to_string();
-                    results.push(substring);
+                if results.len() < limit {
+                    results.push(str_value[last_end..].to_string());
                 }
-
-                last_end = m.end();
-            }
-
-            if results.len() < limit {
-                let remaining = str_value[last_end..].to_string();
-                results.push(remaining);
             }
             results
         }
         Pattern::Text("") => str_value
             .chars()
-            .take(limit)
+            .take(limit.map_or(usize::MAX, |n| n as usize))
             .map(|c| c.to_string())
             .collect(),
         Pattern::Text(separator) => str_value
             .split(separator)
-            .take(limit)
+            .take(limit.map_or(usize::MAX, |n| n as usize))
             .map(str::to_owned)
             .collect(),
     };
@@ -1722,6 +1730,45 @@ pub fn fn_match<'a>(
     ))
 }
 
+fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a Value<'a> {
+    let capture_groups = m
+        .groups()
+        // Skip the first group which is the entire match
+        .skip(1)
+        .filter_map(|group| group.map(|range| &*Value::string(arena, &input_str[range])));
+
+    let group_vec = BumpVec::from_iter_in(capture_groups, arena);
+    arena.alloc(Value::Array(group_vec, ArrayFlags::empty()))
+}
+
+fn replace_match_object<'a>(
+    arena: &'a Bump,
+    input_str: &str,
+    m: &regress::Match,
+    start: usize,
+    end: usize,
+) -> &'a Value<'a> {
+    let mut match_obj: HashMap<BumpString, &Value<'a>, DefaultHashBuilder, &Bump> =
+        HashMap::with_capacity_and_hasher_in(4, DefaultHashBuilder::default(), arena);
+    match_obj.insert(
+        BumpString::from_str_in("match", arena),
+        Value::string(arena, &input_str[m.range()]),
+    );
+    match_obj.insert(
+        BumpString::from_str_in("start", arena),
+        Value::number(arena, start as f64),
+    );
+    match_obj.insert(
+        BumpString::from_str_in("end", arena),
+        Value::number(arena, end as f64),
+    );
+    match_obj.insert(
+        BumpString::from_str_in("groups", arena),
+        match_groups(arena, input_str, m),
+    );
+    arena.alloc(Value::Object(match_obj))
+}
+
 /// An inner helper which evaluates the `$match` function.
 ///
 /// The return value is a Value::Array which looks like:
@@ -1766,19 +1813,7 @@ fn evaluate_match<'a>(
         previous = m.start();
         let match_str = Value::string(arena, &input_str[m.range()]);
         let index_val = Value::number(arena, index as f64);
-
-        // Extract capture groups as values
-        let capture_groups = m
-            .groups()
-            .filter_map(|group| group.map(|range| &input_str[range.start..range.end]))
-            .map(|s| BumpString::from_str_in(s, arena))
-            .map(|s| &*arena.alloc(Value::String(s)))
-            // Skip the first group which is the entire match
-            .skip(1);
-
-        let group_vec = BumpVec::from_iter_in(capture_groups, arena);
-
-        let groups_val = arena.alloc(Value::Array(group_vec, ArrayFlags::empty()));
+        let groups_val = match_groups(arena, input_str, &m);
 
         let mut match_obj: HashMap<BumpString, &Value<'a>, DefaultHashBuilder, &Bump> =
             HashMap::with_capacity_and_hasher_in(3, DefaultHashBuilder::default(), arena);

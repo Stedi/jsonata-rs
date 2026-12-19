@@ -42,6 +42,15 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
         ("$split(',', -1)", "D3020"),
         ("$match(/a/, -1)", "D3040"),
         ("$replace('abc', /a/, /b/)", "D3012"),
+        ("$split('abc', /(?:)/)", "D1004"),
+        ("$split('a b', /\\b/)", "D1004"),
+        ("$split('abc', /(?:)/, 1)", "D1004"),
+        (
+            "$replace('abc', /b/, function($m) { $each($m, function($v, $k) { $k }) })",
+            "D3012",
+        ),
+        ("$replace('abc', /b/, |$|{'x':1}|)", "D3012"),
+        ("$replace('abc', /b/, |$|1|)", "T2011"),
     ] {
         let result = JsonAta::new(expr, &arena)?.evaluate(Some("'abc'"), None);
         assert!(
@@ -49,6 +58,13 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
             "{expr}: {result:?}"
         );
     }
+
+    let formatted = JsonAta::new("$replace('abc', /b/, $string)", &arena)?.evaluate(None, None)?;
+    let formatted = formatted.as_str();
+    assert!(
+        formatted.starts_with("a{") && formatted.ends_with("}c"),
+        "expected object JSON inside replacement, got {formatted:?}"
+    );
     Ok(())
 }
 
