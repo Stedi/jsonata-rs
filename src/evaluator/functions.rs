@@ -577,51 +577,47 @@ pub fn fn_substring<'a>(
     assert_arg!(string.is_string(), context, 1);
     assert_arg!(start.is_number(), context, 2);
 
-    let string = string.as_str();
-
-    // Scan the string chars for the actual number of characters.
-    // NOTE: Chars are not grapheme clusters, so for some inputs like "नमस्ते" we will get 6
-    //       as it will include the diacritics.
-    //       See: https://doc.rust-lang.org/nightly/book/ch08-02-strings.html
-    let len = string.chars().count() as isize;
-    let mut start = start.as_isize();
-
-    // If start is negative and runs off the front of the string
-    if len + start < 0 {
-        start = 0;
-    }
-
-    // If start is negative, count from the end of the string
-    let start = if start < 0 { len + start } else { start };
-
-    if length.is_undefined() {
-        let substring = string
-            .char_indices()
-            .nth(start as usize)
-            .map_or("", |(offset, _)| &string[offset..]);
-        Ok(Value::string(context.arena, substring))
+    let text = string.as_str();
+    let count = text.chars().count();
+    let start = start.as_f64().max(-(count as f64));
+    // JSONata calculates the end before truncating the two slice indices.
+    let end = if length.is_undefined() {
+        count
     } else {
         assert_arg!(length.is_number(), context, 3);
-
-        let length = length.as_isize();
-        if length < 0 {
-            Ok(Value::string(context.arena, ""))
-        } else {
-            let end = if start >= 0 {
-                (start + length) as usize
-            } else {
-                (len + start + length) as usize
-            };
-
-            let substring = string
-                .chars()
-                .skip(start as usize)
-                .take(end - start as usize)
-                .collect::<String>();
-
-            Ok(Value::string(context.arena, &substring))
+        if length.as_f64() <= 0.0 {
+            return Ok(Value::string(context.arena, ""));
         }
+        let base = if start < 0.0 {
+            count as f64 + start
+        } else {
+            start
+        };
+        (base + length.as_f64()) as usize
+    };
+    let start = start.trunc();
+    let start = if start < 0.0 {
+        count - (-start) as usize
+    } else {
+        start as usize
+    };
+    if start >= end {
+        return Ok(Value::string(context.arena, ""));
     }
+
+    let Some((begin, _)) = text.char_indices().nth(start) else {
+        return Ok(Value::string(context.arena, ""));
+    };
+    let suffix = &text[begin..];
+    let substring = if end >= count {
+        suffix
+    } else {
+        suffix
+            .char_indices()
+            .nth(end - start)
+            .map_or(suffix, |(i, _)| &suffix[..i])
+    };
+    Ok(Value::string(context.arena, substring))
 }
 
 pub fn fn_contains<'a>(

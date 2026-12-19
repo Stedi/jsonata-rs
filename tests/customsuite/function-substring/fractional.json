@@ -1,0 +1,22 @@
+[
+  {
+    "expr": "$substring('a😀bc', 1.9, 1.2)",
+    "result": "😀b"
+  },
+  {
+    "expr": "$substring('abcd', -1.5, 1)",
+    "result": ""
+  },
+  {
+    "expr": "$substring('abcd', -0.5, -1)",
+    "result": ""
+  },
+  {
+    "expr": "$substring('abcd', -4.5, 1)",
+    "result": "a"
+  },
+  {
+    "expr": "$substring('abcd', 1, 1e20)",
+    "result": "bcd"
+  }
+]
