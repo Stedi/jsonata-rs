@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Stop at the first failing group. Defer the two 10-million-element ranges
+# and the large flattening fixture until the cheaper tests all pass.
+slow=(
+    fixtures::test_tests_testsuite_groups_range_operator_case021_json
+    fixtures::test_tests_testsuite_groups_range_operator_case024_json
+    fixtures::test_tests_testsuite_groups_flattening_large_json
+)
+skip=()
+for test in "${slow[@]}"; do
+    skip+=(--skip "$test")
+done
+
+RUST_TEST_THREADS=2 "$@" --skip fixtures::
+"$@" fixtures:: "${skip[@]}"
+exec "$@" "${slow[@]}"
