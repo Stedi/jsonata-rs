@@ -1,0 +1,18 @@
+[
+  {
+    "expr": "$contains('abc', missing)",
+    "undefinedResult": true
+  },
+  {
+    "expr": "$replace('abc', missing, 'x')",
+    "undefinedResult": true
+  },
+  {
+    "expr": "$split('abc', missing)",
+    "undefinedResult": true
+  },
+  {
+    "expr": "$exists($contains(42, missing))",
+    "code": "T0410"
+  }
+]
