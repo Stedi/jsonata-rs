@@ -1,5 +1,5 @@
 use base64::Engine;
-use chrono::{TimeZone, Utc};
+use chrono::{Offset, Utc};
 use hashbrown::{DefaultHashBuilder, HashMap};
 use rand::RngExt;
 use regress::{Range, Regex};
@@ -8,9 +8,8 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-use crate::datetime::{format_custom_date, parse_custom_format, parse_timezone_offset};
+use crate::datetime;
 use crate::evaluator::RegexLiteral;
-use crate::parser::expressions::check_balanced_brackets;
 
 use bumpalo::collections::CollectIn;
 use bumpalo::collections::String as BumpString;
@@ -1194,23 +1193,15 @@ pub fn fn_now<'a>(
         ));
     }
 
-    let adjusted_time = if !timezone.is_empty() {
-        parse_timezone_offset(&timezone)
-            .map(|offset| now.with_timezone(&offset))
-            .ok_or_else(|| Error::T0410ArgumentNotValid(2, 1, context.name.to_string()))?
+    let offset = if timezone.is_empty() {
+        Utc.fix()
     } else {
-        now.into()
+        datetime::parse_timezone_offset(&timezone)
+            .ok_or_else(|| Error::T0410ArgumentNotValid(2, 1, context.name.to_string()))?
     };
-
-    // If a valid picture is provided, format the time accordingly
-    if !picture.is_empty() {
-        // Handle the Result<String, Error> from format_custom_date
-        let formatted_date = format_custom_date(&adjusted_time, &picture)?;
-        return Ok(Value::string(context.arena, &formatted_date));
-    }
-
-    // Return an empty string if the picture is empty but a valid timezone is provided
-    Ok(Value::string(context.arena, ""))
+    let formatted =
+        datetime::format_date(now.timestamp_millis() as f64, Some(&picture), Some(offset))?;
+    Ok(Value::string(context.arena, &formatted))
 }
 
 pub fn fn_exists<'a>(
@@ -1232,72 +1223,28 @@ pub fn from_millis<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arr.is_undefined() {
+    max_args!(context, args, 3);
+    let millis = args.first().copied().unwrap_or(context.input);
+    if millis.is_undefined() {
         return Ok(Value::undefined());
     }
-
-    max_args!(context, args, 3);
-    assert_arg!(args[0].is_number(), context, 1);
-
-    let millis = args[0].as_f64() as i64;
-
-    let Some(timestamp) = Utc.timestamp_millis_opt(millis).single() else {
-        bad_arg!(context, 1);
-    };
-
-    let (picture, timezone) = match args {
-        [_, picture, timezone] if picture.is_undefined() => {
-            assert_arg!(timezone.is_string(), context, 3);
-            (Cow::Borrowed(""), timezone.as_str())
+    assert_arg!(millis.is_number(), context, 1);
+    let picture = match args.get(1) {
+        Some(p) if !p.is_undefined() => {
+            assert_arg!(p.is_string(), context, 2);
+            Some(p.as_str())
         }
-        [_, picture, timezone] => {
-            assert_arg!(picture.is_string(), context, 2);
-            assert_arg!(timezone.is_string(), context, 3);
-            (picture.as_str(), timezone.as_str())
-        }
-        [_, picture] => {
-            assert_arg!(picture.is_string(), context, 2);
-            (picture.as_str(), Cow::Borrowed(""))
-        }
-        _ => (Cow::Borrowed(""), Cow::Borrowed("")),
+        _ => None,
     };
-
-    // Handle default case: ISO 8601 format in UTC
-    if picture.is_empty() && timezone.is_empty() {
-        return Ok(Value::string(
-            context.arena,
-            &timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        ));
-    }
-
-    // Check for balanced brackets in the picture string
-    if let Err(err) = check_balanced_brackets(&picture) {
-        return Err(Error::D3135PictureStringNoClosingBracketError(err));
-    }
-
-    let adjusted_time = if !timezone.is_empty() {
-        parse_timezone_offset(&timezone)
-            .map(|offset| timestamp.with_timezone(&offset))
-            .ok_or_else(|| Error::T0410ArgumentNotValid(0, 1, context.name.to_string()))?
-    } else {
-        timestamp.into()
+    let offset = match args.get(2) {
+        Some(zone) if !zone.is_undefined() => {
+            assert_arg!(zone.is_string(), context, 3);
+            datetime::parse_timezone_offset(&zone.as_str())
+        }
+        _ => Some(Utc.fix()),
     };
-
-    // If a picture is provided, format the timestamp accordingly
-    if !picture.is_empty() {
-        // Call format_custom_date and handle its result
-        let formatted_result = format_custom_date(&adjusted_time, &picture)?;
-
-        return Ok(Value::string(context.arena, &formatted_result));
-    }
-
-    // Return ISO 8601 if only timezone is provided
-    Ok(Value::string(
-        context.arena,
-        &adjusted_time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    ))
+    let formatted = datetime::format_date(millis.as_f64(), picture.as_deref(), offset)?;
+    Ok(Value::string(context.arena, &formatted))
 }
 
 pub fn fn_millis<'a>(
@@ -1332,33 +1279,20 @@ pub fn to_millis<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arr: &Value<'a> = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arr.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
     max_args!(context, args, 2);
-    assert_arg!(args[0].is_string(), context, 1);
-
-    // Extract the timestamp string
-    let timestamp_str = args[0].as_str();
-    if timestamp_str.is_empty() {
+    let timestamp = args.first().copied().unwrap_or(context.input);
+    if timestamp.is_undefined() {
         return Ok(Value::undefined());
     }
-
-    // Extract the optional picture string
-    let picture = match args {
-        [_, picture] if picture.is_undefined() => Cow::Borrowed(""),
-        [_, picture] => {
-            assert_arg!(picture.is_string(), context, 2);
-            picture.as_str()
+    assert_arg!(timestamp.is_string(), context, 1);
+    let picture = match args.get(1) {
+        Some(p) if !p.is_undefined() => {
+            assert_arg!(p.is_string(), context, 2);
+            Some(p.as_str())
         }
-        _ => Cow::Borrowed(""),
+        _ => None,
     };
-
-    // Handle different formats using a match handler function
-    match parse_custom_format(&timestamp_str, &picture) {
+    match datetime::to_millis(&timestamp.as_str(), picture.as_deref())? {
         Some(millis) => Ok(Value::number(context.arena, millis as f64)),
         None => Ok(Value::undefined()),
     }
