@@ -240,6 +240,7 @@ impl<'a> Value<'a> {
                 }
                 Ok(true)
             }
+            Value::Range(_) => Ok(true),
             _ => Ok(false),
         }
     }
@@ -307,7 +308,7 @@ impl<'a> Value<'a> {
         match *self {
             Value::Undefined => false,
             Value::Null => false,
-            Value::Number(n) => n != 0.0,
+            Value::Number(n) => !n.is_nan() && n != 0.0,
             Value::Bool(ref b) => *b,
             Value::String(ref s) => !s.is_empty(),
             Value::Array(ref a, _) => match a.len() {
@@ -325,7 +326,7 @@ impl<'a> Value<'a> {
             Value::Object(ref o) => !o.is_empty(),
             Value::Regex(_) => true, // Treat Regex as truthy if it exists
             Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => false,
-            Value::Range(ref r) => !r.is_empty(),
+            Value::Range(ref r) => !r.is_empty() && !(r.len() == 1 && r.start() == 0),
         }
     }
 
@@ -512,6 +513,7 @@ impl<'a> Value<'a> {
     pub fn get_flags(&self) -> ArrayFlags {
         match self {
             Value::Array(_, flags) => *flags,
+            Value::Range(_) => ArrayFlags::empty(),
             _ => panic!("Not an array"),
         }
     }
@@ -599,5 +601,27 @@ mod tests {
 
         let empty_wrapped = Value::array(&arena, ArrayFlags::WRAPPED);
         assert_eq!(empty_wrapped.unwrap_wrapped(), empty_wrapped);
+    }
+
+    #[test]
+    fn truthiness_of_nan_and_ranges() {
+        let arena = Bump::new();
+        assert!(!Value::number(&arena, f64::NAN).is_truthy());
+        assert!(!Value::number(&arena, 0.0).is_truthy());
+        assert!(!Value::number(&arena, -0.0).is_truthy());
+        assert!(Value::number(&arena, 1.0).is_truthy());
+        assert!(!Value::range(&arena, 0, 0).is_truthy());
+        assert!(Value::range(&arena, 1, 1).is_truthy());
+        assert!(Value::range(&arena, -1, -1).is_truthy());
+        assert!(Value::range(&arena, 0, 1).is_truthy());
+        assert!(Value::range(&arena, -1, 0).is_truthy());
+    }
+
+    #[test]
+    fn range_flags_and_valid_numbers() {
+        let arena = Bump::new();
+        let range = Value::range(&arena, 1, 3);
+        assert_eq!(range.get_flags(), ArrayFlags::empty());
+        assert!(range.is_array_of_valid_numbers().unwrap());
     }
 }

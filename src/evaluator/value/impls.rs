@@ -18,6 +18,12 @@ impl<'a> PartialEq<Value<'a>> for Value<'a> {
             (Value::Array(l, ..), Value::Array(r, ..)) => *l == *r,
             (Value::Object(l), Value::Object(r)) => *l == *r,
             (Value::Range(l), Value::Range(r)) => *l == *r,
+            (Value::Range(r), Value::Array(a, _)) | (Value::Array(a, _), Value::Range(r)) => {
+                r.len() == a.len()
+                    && a.iter()
+                        .enumerate()
+                        .all(|(i, elem)| **elem == Value::Number((r.start() + i as isize) as f64))
+            }
             (Value::Regex(l), Value::Regex(r)) => l == r,
             _ => false,
         }
@@ -35,8 +41,14 @@ impl PartialEq<bool> for Value<'_> {
 
 impl PartialEq<usize> for Value<'_> {
     fn eq(&self, other: &usize) -> bool {
-        match self {
-            Value::Number(..) => self.as_usize() == *other,
+        match *self {
+            Value::Number(n) => {
+                n.is_finite()
+                    && n.fract() == 0.0
+                    && n >= 0.0
+                    && n < (1u128 << usize::BITS) as f64
+                    && (n as usize) == *other
+            }
             _ => false,
         }
     }
@@ -44,8 +56,14 @@ impl PartialEq<usize> for Value<'_> {
 
 impl PartialEq<isize> for Value<'_> {
     fn eq(&self, other: &isize) -> bool {
-        match self {
-            Value::Number(..) => self.as_isize() == *other,
+        match *self {
+            Value::Number(n) => {
+                n.is_finite()
+                    && n.fract() == 0.0
+                    && n >= (isize::MIN as f64)
+                    && n < (1u128 << (isize::BITS - 1)) as f64
+                    && (n as isize) == *other
+            }
             _ => false,
         }
     }
@@ -115,10 +133,18 @@ impl Hash for Value<'_> {
         match self {
             Value::Undefined => 0.hash(state),
             Value::Null => 1.hash(state),
-            Value::Number(n) => n.to_bits().hash(state),
+            Value::Number(n) => {
+                let normalized = if *n == 0.0 { 0.0 } else { *n };
+                normalized.to_bits().hash(state);
+            }
             Value::Bool(b) => b.hash(state),
             Value::String(s) => s.hash(state),
-            Value::Array(a, _) => a.hash(state),
+            Value::Array(a, _) => {
+                a.len().hash(state);
+                for elem in a.iter() {
+                    elem.hash(state);
+                }
+            }
             Value::Object(map) => {
                 let mut keys_sorted = map.keys().collect::<Vec<_>>();
                 keys_sorted.sort();
@@ -129,7 +155,12 @@ impl Hash for Value<'_> {
                 }
             }
             Value::Regex(r) => r.hash(state),
-            Value::Range(r) => r.hash(state),
+            Value::Range(r) => {
+                r.len().hash(state);
+                for i in 0..r.len() {
+                    Value::Number((r.start() + i as isize) as f64).hash(state);
+                }
+            }
             Value::Lambda { .. } => generate_random_hash(state),
             Value::NativeFn { name, .. } => name.hash(state),
             Value::Transformer { .. } => generate_random_hash(state),
@@ -142,4 +173,124 @@ impl Eq for Value<'_> {}
 fn generate_random_hash<H: Hasher>(state: &mut H) {
     let random_number: u64 = rand::rng().random();
     random_number.hash(state);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use bumpalo::Bump;
+
+    use super::*;
+    use crate::ArrayFlags;
+
+    fn hash_of(v: &Value<'_>) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn hash_normalizes_negative_zero() {
+        let arena = Bump::new();
+        let pos_zero = Value::number(&arena, 0.0);
+        let neg_zero = Value::number(&arena, -0.0);
+        assert_eq!(pos_zero, neg_zero);
+        assert_eq!(hash_of(pos_zero), hash_of(neg_zero));
+
+        let obj_pos = Value::object(&arena);
+        obj_pos.insert("a", pos_zero);
+        let obj_neg = Value::object(&arena);
+        obj_neg.insert("a", neg_zero);
+        assert_eq!(obj_pos, obj_neg);
+        assert_eq!(hash_of(obj_pos), hash_of(obj_neg));
+    }
+
+    #[test]
+    fn partial_eq_usize_is_exact() {
+        let arena = Bump::new();
+        assert_eq!(*Value::number(&arena, 0.0), 0_usize);
+        assert_eq!(*Value::number(&arena, -0.0), 0_usize);
+        assert_eq!(*Value::number(&arena, 42.0), 42_usize);
+        assert_ne!(*Value::number(&arena, 1.9), 1_usize);
+        assert_ne!(*Value::number(&arena, -5.0), 0_usize);
+        assert_ne!(*Value::number(&arena, f64::NAN), 0_usize);
+        assert_ne!(*Value::number(&arena, f64::INFINITY), usize::MAX);
+        assert_ne!(*Value::number(&arena, f64::NEG_INFINITY), 0_usize);
+        assert_ne!(*Value::number(&arena, 1e30), usize::MAX);
+        assert_ne!(
+            *Value::number(&arena, (1u128 << usize::BITS) as f64),
+            usize::MAX
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            let two_53: usize = 1 << 53;
+            assert_eq!(*Value::number(&arena, two_53 as f64), two_53);
+            assert_ne!(*Value::number(&arena, two_53 as f64), two_53 + 1);
+        }
+    }
+
+    #[test]
+    fn partial_eq_isize_is_exact() {
+        let arena = Bump::new();
+        assert_eq!(*Value::number(&arena, 0.0), 0_isize);
+        assert_eq!(*Value::number(&arena, -0.0), 0_isize);
+        assert_eq!(*Value::number(&arena, -42.0), -42_isize);
+        assert_eq!(*Value::number(&arena, isize::MIN as f64), isize::MIN);
+        assert_ne!(*Value::number(&arena, 1.9), 1_isize);
+        assert_ne!(*Value::number(&arena, -1.9), -1_isize);
+        assert_ne!(*Value::number(&arena, f64::NAN), 0_isize);
+        assert_ne!(*Value::number(&arena, f64::INFINITY), isize::MAX);
+        assert_ne!(*Value::number(&arena, f64::NEG_INFINITY), isize::MIN);
+        assert_ne!(
+            *Value::number(&arena, (1u128 << (isize::BITS - 1)) as f64),
+            isize::MAX
+        );
+        assert_ne!(
+            *Value::number(&arena, (isize::MIN as f64) * 2.0),
+            isize::MIN
+        );
+        #[cfg(target_pointer_width = "64")]
+        {
+            let two_53: isize = 1 << 53;
+            assert_eq!(*Value::number(&arena, two_53 as f64), two_53);
+            assert_ne!(*Value::number(&arena, two_53 as f64), two_53 + 1);
+            assert_eq!(*Value::number(&arena, (-two_53) as f64), -two_53);
+            assert_ne!(*Value::number(&arena, (-two_53) as f64), -two_53 - 1);
+        }
+    }
+
+    #[test]
+    fn range_equals_and_hashes_like_array() {
+        let arena = Bump::new();
+        let range = Value::range(&arena, 1, 3);
+        let arr = Value::array(&arena, ArrayFlags::empty());
+        arr.push(Value::number(&arena, 1.0));
+        arr.push(Value::number(&arena, 2.0));
+        arr.push(Value::number(&arena, 3.0));
+
+        assert_eq!(range, arr);
+        assert_eq!(arr, range);
+        assert_eq!(hash_of(range), hash_of(arr));
+
+        let shorter = Value::array(&arena, ArrayFlags::empty());
+        shorter.push(Value::number(&arena, 1.0));
+        shorter.push(Value::number(&arena, 2.0));
+        assert_ne!(range, shorter);
+        assert_ne!(shorter, range);
+
+        let different = Value::array(&arena, ArrayFlags::empty());
+        different.push(Value::number(&arena, 1.0));
+        different.push(Value::number(&arena, 2.0));
+        different.push(Value::string(&arena, "3"));
+        assert_ne!(range, different);
+        assert_ne!(different, range);
+
+        let zero_range = Value::range(&arena, 0, 0);
+        let neg_zero_arr = Value::array(&arena, ArrayFlags::empty());
+        neg_zero_arr.push(Value::number(&arena, -0.0));
+        assert_eq!(zero_range, neg_zero_arr);
+        assert_eq!(hash_of(zero_range), hash_of(neg_zero_arr));
+    }
 }

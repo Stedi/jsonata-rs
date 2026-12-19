@@ -20,7 +20,6 @@ bumpalo = { version = "3.16.0", features = [
 ] }
 chrono = "0.4.38"
 clap = { version = "4.5.4", features = ["derive"] }
-dtoa = "1.0.9"
 hashbrown = "0.17.1"
 rand = "0.10.0"
 regress = "0.12.0"

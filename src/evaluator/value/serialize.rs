@@ -170,49 +170,26 @@ impl<T: Formatter> Serializer<T> {
 
     #[inline(always)]
     fn write_number(&mut self, number: f64) {
-        const MAX_SIGNIFICANT_DIGITS: usize = 15;
-
-        if number.is_finite() {
-            let mut buffer = dtoa::Buffer::new();
-            let formatted = buffer.format_finite(number).as_bytes();
-
-            // JSONata uses JSON.stringify with Number.toPrecision(15) to format numbers.
-            //
-            // dtoa gets us close to the behaviour of JSON.stringify, in particular for
-            // switching to scientific notation (which Rust format! doesn't do), but dtoa
-            // doesn't support specifying a number of significant digits.
-            //
-            // This craziness limits the number of significant digits and trims off trailing
-            // zeroes in the fraction by doing string manipulation.
-            //
-            // It's not pretty, and I'm sure there's a better way to do this.
-            let mut split_iter = formatted.split(|b| *b == b'.');
-            let whole = split_iter.next();
-            let fraction = split_iter.next();
-            if let Some(whole) = whole {
-                self.write(whole);
-                if whole.len() < MAX_SIGNIFICANT_DIGITS {
-                    if let Some(fraction) = fraction {
-                        let fraction_length =
-                            usize::min(MAX_SIGNIFICANT_DIGITS - whole.len(), fraction.len());
-                        if fraction_length > 0 {
-                            let fraction = unsafe {
-                                std::str::from_utf8_unchecked(&fraction[0..fraction_length])
-                                    .trim_end_matches('0')
-                            };
-                            if !fraction.is_empty() {
-                                self.write_char(b'.');
-                                self.write(fraction.as_bytes());
-                            }
-                        }
-                    }
-                }
-            } else {
-                self.write(formatted);
-            }
-        } else {
+        if !number.is_finite() {
             self.write(b"null");
+            return;
         }
+
+        if number == 0.0 {
+            self.write_char(b'0');
+            return;
+        }
+
+        // Match jsonata-js:
+        //   !Number.isInteger(val) ? Number(val.toPrecision(15)) : val
+        // followed by ECMAScript Number::toString(x, 10).
+        let number = if number.fract() != 0.0 {
+            round_to_precision_15(number)
+        } else {
+            number
+        };
+
+        write_ecmascript_number(&mut self.output, number);
     }
 
     #[inline(always)]
@@ -288,15 +265,263 @@ impl<T: Formatter> Serializer<T> {
             Value::Bool(false) => self.write(b"false"),
             Value::Array(..) | Value::Range(..) => self.write_array(value)?,
             Value::Object(..) => self.write_object(value)?,
-            Value::Regex(ref regex) => {
-                let pattern = format!("\"{}\"", regex.as_pattern());
-                self.write(pattern.as_bytes());
-            }
+            Value::Regex(ref regex) => self.write_string(regex.as_pattern()),
             Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => {
                 self.write(b"\"\"")
             }
         };
 
         Ok(())
+    }
+}
+
+struct StackBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl StackBuf {
+    fn new() -> Self {
+        Self {
+            buf: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).expect("ASCII float formatting")
+    }
+}
+
+impl std::fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        if end > self.buf.len() {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn is_exact_halfway_tie(abs: f64, digits: u64, exp: i32) -> bool {
+    // Exact midpoint above `digits * 10^(exp - 14)` is `(digits * 10 + 5) * 10^(exp - 15)`.
+    // Since `abs.fract() != 0.0`, `abs` is not an integer, so `exp - 15` must be negative.
+    let q = exp - 15;
+    if q >= 0 {
+        return false;
+    }
+    let k = (-q) as u32;
+    // `digits * 10 + 5 < 10^16 < 5^23`, so 5^k cannot divide it when k >= 23.
+    if k >= 23 {
+        return false;
+    }
+    let numerator = digits * 10 + 5;
+    let pow5 = 5u64.pow(k);
+    if !numerator.is_multiple_of(pow5) {
+        return false;
+    }
+    let rem = numerator / pow5;
+
+    let bits = abs.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac_bits = bits & ((1u64 << 52) - 1);
+    let (mantissa, bin_exp) = if exp_bits == 0 {
+        (frac_bits, -1074)
+    } else {
+        ((1u64 << 52) | frac_bits, exp_bits - 1075)
+    };
+
+    let m_tz = mantissa.trailing_zeros();
+    let r_tz = rem.trailing_zeros();
+    (mantissa >> m_tz) == (rem >> r_tz) && (bin_exp + k as i32 + m_tz as i32) == r_tz as i32
+}
+
+fn round_to_precision_15(number: f64) -> f64 {
+    use std::fmt::Write as _;
+
+    let negative = number.is_sign_negative();
+    let abs = number.abs();
+
+    let mut buf = StackBuf::new();
+    write!(&mut buf, "{abs:.14e}").expect("15-digit float fits in buffer");
+    let formatted = buf.as_str();
+    let bytes = formatted.as_bytes();
+
+    let mut digits: u64 = (bytes[0] - b'0') as u64;
+    for &b in &bytes[2..16] {
+        digits = digits * 10 + (b - b'0') as u64;
+    }
+    let exp: i32 = formatted[17..].parse().expect("valid decimal exponent");
+
+    // ECMAScript toPrecision(15) breaks exact ties away from zero, while Rust's `{:.14e}`
+    // breaks ties to even. They disagree only when `digits` is even at an exact midpoint.
+    if digits.is_multiple_of(2) && is_exact_halfway_tie(abs, digits, exp) {
+        digits += 1;
+    }
+
+    let mut parse_buf = StackBuf::new();
+    write!(&mut parse_buf, "{digits}e{}", exp - 14).expect("formatted decimal fits in buffer");
+    let rounded: f64 = parse_buf
+        .as_str()
+        .parse()
+        .expect("15-digit decimal parses to f64");
+
+    if negative {
+        -rounded
+    } else {
+        rounded
+    }
+}
+
+fn write_ecmascript_number(output: &mut Vec<u8>, number: f64) {
+    use std::fmt::Write as _;
+
+    if number.is_sign_negative() {
+        output.push(b'-');
+    }
+
+    let mut buf = StackBuf::new();
+    write!(&mut buf, "{:e}", number.abs()).expect("shortest float fits in buffer");
+    let formatted = buf.as_str();
+
+    let e_idx = formatted.find('e').expect("scientific format contains 'e'");
+    let mantissa = &formatted.as_bytes()[..e_idx];
+    let exp: i32 = formatted[e_idx + 1..]
+        .parse()
+        .expect("valid decimal exponent");
+
+    let mut digits = [0u8; 24];
+    let mut k = 0usize;
+    for &b in mantissa {
+        if b != b'.' {
+            digits[k] = b;
+            k += 1;
+        }
+    }
+    let n = exp + 1;
+
+    // ECMAScript Number::toString(x, 10) formatting rules.
+    if k as i32 <= n && n <= 21 {
+        output.extend_from_slice(&digits[..k]);
+        for _ in 0..(n - k as i32) {
+            output.push(b'0');
+        }
+    } else if 0 < n && n <= 21 {
+        let split = n as usize;
+        output.extend_from_slice(&digits[..split]);
+        output.push(b'.');
+        output.extend_from_slice(&digits[split..k]);
+    } else if -6 < n && n <= 0 {
+        output.extend_from_slice(b"0.");
+        for _ in 0..(-n) {
+            output.push(b'0');
+        }
+        output.extend_from_slice(&digits[..k]);
+    } else {
+        output.push(digits[0]);
+        if k > 1 {
+            output.push(b'.');
+            output.extend_from_slice(&digits[1..k]);
+        }
+        output.push(b'e');
+        if exp >= 0 {
+            write!(output, "+{exp}").unwrap();
+        } else {
+            write!(output, "{exp}").unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use super::*;
+    use crate::parser::ast::RegexLiteral;
+    use crate::ArrayFlags;
+
+    fn serialize_number(n: f64) -> String {
+        let arena = Bump::new();
+        Value::number(&arena, n).serialize(false)
+    }
+
+    #[test]
+    fn number_scientific_and_boundaries() {
+        assert_eq!(serialize_number(0.0), "0");
+        assert_eq!(serialize_number(-0.0), "0");
+        assert_eq!(serialize_number(1e100), "1e+100");
+        assert_eq!(serialize_number(1.5e100), "1.5e+100");
+        assert_eq!(serialize_number(1.5e30), "1.5e+30");
+        assert_eq!(serialize_number(1.5e-100), "1.5e-100");
+        assert_eq!(
+            serialize_number(1.2345678901234567e100),
+            "1.2345678901234567e+100"
+        );
+        assert_eq!(
+            serialize_number(1.2345678901234567e-100),
+            "1.23456789012346e-100"
+        );
+        assert_eq!(serialize_number(1e20), "100000000000000000000");
+        assert_eq!(serialize_number(1e21), "1e+21");
+        assert_eq!(serialize_number(1e23), "1e+23");
+        assert_eq!(serialize_number(5e22), "5e+22");
+        assert_eq!(serialize_number(1e-6), "0.000001");
+        assert_eq!(serialize_number(1e-7), "1e-7");
+        assert_eq!(serialize_number(9.999999999999995e-7), "0.000001");
+        assert_eq!(
+            serialize_number(9.999999999999993e-7),
+            "9.99999999999999e-7"
+        );
+        assert_eq!(serialize_number(5e-324), "5e-324");
+        assert_eq!(serialize_number(-5e-324), "-5e-324");
+        assert_eq!(
+            serialize_number(2.225073858507201e-308),
+            "2.2250738585072e-308"
+        );
+        assert_eq!(serialize_number(f64::NAN), "null");
+        assert_eq!(serialize_number(f64::INFINITY), "null");
+        assert_eq!(serialize_number(f64::NEG_INFINITY), "null");
+    }
+
+    #[test]
+    fn number_precision_rounding_and_ties() {
+        assert_eq!(serialize_number(2.0 / 3.0), "0.666666666666667");
+        assert_eq!(serialize_number(1.0 / 3.0), "0.333333333333333");
+        assert_eq!(serialize_number(0.1 + 0.2), "0.3");
+        assert_eq!(serialize_number(-1.234567890123456), "-1.23456789012346");
+        assert_eq!(
+            serialize_number(0.0000123456789012345),
+            "0.0000123456789012345"
+        );
+        assert_eq!(serialize_number(100000000000000.5), "100000000000001");
+        assert_eq!(serialize_number(-100000000000000.5), "-100000000000001");
+        assert_eq!(serialize_number(100000000000001.5), "100000000000002");
+        assert_eq!(serialize_number(100000000000002.5), "100000000000003");
+        assert_eq!(serialize_number(1.0000000000000002), "1");
+        assert_eq!(serialize_number(1234567890123456.0), "1234567890123456");
+    }
+
+    #[test]
+    fn regex_and_escaped_strings_produce_valid_json() {
+        let arena = Bump::new();
+        let arr = Value::array(&arena, ArrayFlags::empty());
+        let regex_backslash = arena.alloc(Value::Regex(Box::new(
+            RegexLiteral::new(r"\d+", false, false).unwrap(),
+        )));
+        let regex_quote = arena.alloc(Value::Regex(Box::new(
+            RegexLiteral::new("\"", false, false).unwrap(),
+        )));
+        arr.push(regex_backslash);
+        arr.push(regex_quote);
+        assert_eq!(arr.serialize(false), r#"["\\d+","\""]"#);
+
+        let escaped = Value::string(&arena, "pre\"mid\\a\nb\tc\rd\x08e\x0cf\x00\x1fpost");
+        assert_eq!(
+            escaped.serialize(false),
+            r#""pre\"mid\\a\nb\tc\rd\be\ff\u0000\u001fpost""#
+        );
     }
 }
