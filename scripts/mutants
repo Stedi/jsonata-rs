@@ -47,7 +47,7 @@ host=$(rustc -vV | sed -n 's/^host: //p')
 cp scripts/mutants-runner "$scratch/"
 printf '\n[target.%s]\nrunner = ["./mutants-runner"]\n' "$host" >> "$scratch/.cargo/config.toml"
 
-common=(-C=--locked --re "$pattern" --timeout 45 --build-timeout 180)
+common=(-C=--locked --re "$pattern" --timeout 20 --build-timeout 180)
 # Misses (2) and timeouts (3) should not prevent the other pass from running.
 status=0
 run_mutants() {
