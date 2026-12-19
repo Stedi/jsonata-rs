@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: write
   issues: write
 
@@ -21,26 +22,65 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Find upstream release
+      - name: Restore this run's original release and classification
+        if: github.run_attempt != '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: jsonata-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/sync
+
+      - name: Select upstream release
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh api repos/jsonata-js/jsonata/releases/latest --jq .tag_name)
+          pin="$RUNNER_TEMP/sync/revision"
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            tag=$(gh api repos/jsonata-js/jsonata/releases/latest --jq .tag_name)
+          elif [[ -s "$pin" ]]; then
+            read -r tag revision < "$pin"
+          else
+            echo "::error::Original release unavailable. Start a new sync."
+            exit 1
+          fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           branch="automation/jsonata-upstream/$tag"
           existing_branch=$(git ls-remote --heads origin "refs/heads/$branch")
+          patch="$RUNNER_TEMP/sync/fixtures.patch"
           if [[ -n "$existing_branch" ]]; then
             echo "[$tag already has an update branch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$branch)." >> "$GITHUB_STEP_SUMMARY"
-            # A rerun can finish interrupted issue reporting without replacing the branch.
-            if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            if [[ ! -f "$patch" ]]; then
               exit 0
             fi
             echo 'existing=true' >> "$GITHUB_OUTPUT"
           fi
-          git clone --quiet --depth 1 --branch "$tag" https://github.com/jsonata-js/jsonata.git "$RUNNER_TEMP/jsonata-upstream"
+          if [[ -f "$patch" ]]; then
+            echo 'replay=true' >> "$GITHUB_OUTPUT"
+          else
+            upstream="$RUNNER_TEMP/jsonata-upstream"
+            git clone --quiet --depth 1 --branch "$tag" https://github.com/jsonata-js/jsonata.git "$upstream"
+            sha=$(git -C "$upstream" rev-parse HEAD)
+            if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+              mkdir -p "$RUNNER_TEMP/sync"
+              echo "$tag $sha" > "$pin"
+            elif [[ "$sha" != "$revision" ]]; then
+              echo "::error::Upstream tag $tag moved since the original attempt."
+              exit 1
+            fi
+          fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Save release before testing
+        if: github.run_attempt == '1' && steps.release.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jsonata-release
+          path: ${{ runner.temp }}/sync/revision
+          if-no-files-found: error
 
       - name: Install the WASI target
         if: steps.release.outputs.tag != ''
@@ -61,9 +101,30 @@ jobs:
         id: classify
         if: steps.release.outputs.tag != ''
         env:
-          JSONATA_FAILURES: ${{ runner.temp }}/jsonata-failures.json
+          RESULTS: ${{ runner.temp }}/sync
+          REPLAY: ${{ steps.release.outputs.replay }}
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
-        run: cargo xtask sync-jsonata "$RUNNER_TEMP/jsonata-upstream" "$UPSTREAM_TAG"
+        run: |
+          if [[ "$REPLAY" == true ]]; then
+            git apply --allow-empty --index --include='tests/testsuite/**' "$RESULTS/fixtures.patch"
+          else
+            JSONATA_FAILURES="$RESULTS/failures.json" GITHUB_STEP_SUMMARY="$RESULTS/summary.md" \
+              cargo xtask sync-jsonata "$RUNNER_TEMP/jsonata-upstream" "$UPSTREAM_TAG"
+            git add -- tests/testsuite
+            git diff --cached --binary -- tests/testsuite > "$RESULTS/fixtures.patch"
+          fi
+          cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save classified fixtures before publication
+        if: steps.release.outputs.tag != '' && steps.release.outputs.replay != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jsonata-results
+          path: |
+            ${{ runner.temp }}/sync/fixtures.patch
+            ${{ runner.temp }}/sync/failures.json
+            ${{ runner.temp }}/sync/summary.md
+          if-no-files-found: error
 
       - name: Publish the classified fixtures
         id: publish
@@ -74,7 +135,6 @@ jobs:
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
           UPDATE_BRANCH: ${{ steps.release.outputs.branch }}
         run: |
-          git add -- tests/testsuite
           if git diff --cached --quiet; then
             exit 0
           fi
@@ -114,7 +174,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          cargo xtask report-failures "$RUNNER_TEMP/jsonata-failures.json" "$UPSTREAM_TAG" > "$RUNNER_TEMP/updates.jsonl"
+          cargo xtask report-failures "$RUNNER_TEMP/sync/failures.json" "$UPSTREAM_TAG" > "$RUNNER_TEMP/updates.jsonl"
           while IFS= read -r update; do
             endpoint="repos/$GITHUB_REPOSITORY/issues"
             number=$(jq -r '.number // empty' <<< "$update")

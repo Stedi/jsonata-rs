@@ -40,34 +40,21 @@ fn test_binary(args: &[&str]) -> Result<PathBuf> {
     bail!("Cargo did not produce a testsuite executable")
 }
 
-// build.rs generates one test for this path. Replace its contents between
-// invocations so every case runs in isolation without rebuilding the suite.
+// Run the same test harness on both targets, one fixture per process.
 pub struct Probe {
     scratch: TempDir,
     runners: [(&'static str, Command); 2],
 }
 
 impl Probe {
-    pub fn build(suite: &Path) -> Result<Self> {
-        let scratch = tempfile::Builder::new()
-            .prefix("upstream-sync-")
-            .tempdir_in(suite.join("groups"))?;
-        fs::write(
-            scratch.path().join("case.json"),
-            r#"{"expr":"1","result":1}"#,
-        )?;
-        let suffix = scratch
-            .path()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .replace('-', "_")
-            .to_ascii_lowercase();
-        let test = format!("test_tests_testsuite_groups_{suffix}_case_json");
+    pub fn build() -> Result<Self> {
+        let scratch = tempfile::tempdir()?;
+        let fixture = scratch.path().join("case.json");
+        fs::write(&fixture, r#"{"expr":"1","result":1}"#)?;
+        let test = ["--ignored", "--exact", "upstream_probe"];
 
         let mut native = Command::new(test_binary(&["--all-features"])?);
-        native.args(["--exact", &test]);
+        native.env("JSONATA_PROBE", &fixture).args(test);
         let wasm = test_binary(&["--target", "wasm32-wasip1"])?;
         let compiled = scratch.path().join("testsuite.cwasm");
         let status = Command::new("wasmtime")
@@ -79,8 +66,10 @@ impl Probe {
         ensure!(status.success(), "Wasmtime compilation failed");
         let mut wasi = Command::new("wasmtime");
         wasi.args(["run", "-C", "cache=n", "--allow-precompiled", "--dir=."])
+            .arg(format!("--dir={}::probe", scratch.path().display()))
+            .arg("--env=JSONATA_PROBE=probe/case.json")
             .arg(compiled)
-            .args(["--exact", &test]);
+            .args(test);
         let mut probe = Self {
             scratch,
             runners: [("native Rust", native), ("WASI", wasi)],

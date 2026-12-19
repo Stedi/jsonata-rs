@@ -44,6 +44,8 @@ should be associated with.
 
 The [daily workflow](../../.github/workflows/sync-jsonata.yml) imports new tests into `automation/jsonata-upstream/<tag>` and preserves existing classifications.
 
+Reruns reuse the original release and any saved results. Start a new run to fetch the latest release.
+
 - `groups/` includes tests that pass on native Rust and WASI, plus failures for implemented functions. The workflow tracks these failures in one GitHub issue per function.
 - `skip/` contains other failures and unsupported assertions.
 

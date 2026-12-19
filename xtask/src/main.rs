@@ -24,8 +24,7 @@ use std::process::Command;
 struct Summary {
     passing: usize,
     skipped: usize,
-    failures: Vec<String>,
-    by_function: Failures,
+    failures: Failures,
 }
 
 fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Summary> {
@@ -33,7 +32,7 @@ fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Su
     if pending.is_empty() {
         return Ok(summary);
     }
-    let mut probe = Probe::build(suite)?;
+    let mut probe = Probe::build()?;
     let mut additions: BTreeMap<PathBuf, Vec<Case>> = BTreeMap::new();
     let mut expressions = BTreeMap::new();
     for Pending {
@@ -65,12 +64,8 @@ fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Su
             Outcome::Passed => summary.passing += 1,
             Outcome::Failed { function, reason } => {
                 println!("{} (upstream case {index}): {reason}", path.display());
-                summary.failures.push(format!(
-                    "- `${function}` · `{}` (upstream case {index}) {reason}",
-                    path.display()
-                ));
                 summary
-                    .by_function
+                    .failures
                     .entry(function)
                     .or_default()
                     .push(issues::Failure::new(
@@ -172,14 +167,14 @@ fn main() -> Result<()> {
     let plan = Plan::discover(&checkout.join("test/test-suite"), suite)?;
     let summary = import(suite, &builtins, plan.pending)?;
     if let Some(path) = env::var_os("JSONATA_FAILURES") {
-        fs::write(path, serde_json::to_vec(&summary.by_function)?)?;
+        fs::write(path, serde_json::to_vec(&summary.failures)?)?;
     }
     let text = report(tag, &sha, &builtins, &plan.conflicts);
     fs::write(suite.join("UPSTREAM.md"), &text)?;
     let counts = format!(
         "Imported {} passing, {} failing, and {} skipped cases.",
         summary.passing,
-        summary.failures.len(),
+        summary.failures.values().map(Vec::len).sum::<usize>(),
         summary.skipped
     );
     println!("{counts}");
@@ -188,14 +183,12 @@ fn main() -> Result<()> {
             .create(true)
             .append(true)
             .open(path)?;
-        write!(file, "{counts}\n\n{text}")?;
-        if !summary.failures.is_empty() {
-            writeln!(
-                file,
-                "\n## Failing cases added to the active suite\n\n{}",
-                summary.failures.join("\n")
-            )?;
+        writeln!(file, "{counts}\n")?;
+        if !plan.conflicts.is_empty() {
+            writeln!(file, "> [!WARNING]\n> Upstream changed expectations in {} files. The importer kept the existing cases.\n", plan.conflicts.len())?;
         }
+        issues::write_summary(&mut file, &summary.failures, &sha)?;
+        write!(file, "\n{text}")?;
     }
     Ok(())
 }

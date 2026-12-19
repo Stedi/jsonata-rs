@@ -2,6 +2,7 @@ use crate::cases::Case;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha1_smol::Sha1;
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
@@ -33,23 +34,13 @@ impl Failure {
             Some(path) => fs::read_to_string(path)?,
             None => case.text("expr").context("Missing expression")?.to_owned(),
         };
-        // Match the same case across releases even if its index or description changes.
-        // hash-object without -w leaves the checkout untouched.
-        let mut child = Command::new("git")
-            .args(["hash-object", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        write!(
-            child.stdin.take().unwrap(),
-            "{}\n{expression}",
-            case.keys().0
-        )?;
-        let output = child.wait_with_output()?;
-        ensure!(output.status.success(), "Could not identify failing case");
-        let id = String::from_utf8(output.stdout)?.trim().to_owned();
+        // Keep existing issue markers compatible with Git's blob IDs.
+        let content = format!("{}\n{expression}", case.keys().0);
+        let mut hash = Sha1::new();
+        hash.update(format!("blob {}\0", content.len()).as_bytes());
+        hash.update(content.as_bytes());
         Ok(Self {
-            id,
+            id: hash.digest().to_string(),
             path,
             index,
             reason,
@@ -57,6 +48,25 @@ impl Failure {
             expected: case.expected(),
         })
     }
+}
+
+pub fn write_summary(mut out: impl Write, failures: &Failures, sha: &str) -> Result<()> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "\n## Failing cases added to the active suite")?;
+    let groups = format!("https://github.com/jsonata-js/jsonata/blob/{sha}/test/test-suite/groups");
+    for (function, cases) in failures {
+        writeln!(out, "\n### `${function}` ({})\n", cases.len())?;
+        for case in cases {
+            writeln!(
+                out,
+                "- [`{}` case {}]({groups}/{}) {}",
+                case.path, case.index, case.path, case.reason
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn code(text: &str) -> String {
@@ -207,6 +217,42 @@ mod tests {
 
     fn bot_issue(body: &Value) -> Value {
         json!({"user":{"login":"github-actions[bot]"},"number":42,"state":"open","body":body,"comments":0})
+    }
+
+    #[test]
+    fn summary_and_issue_use_the_same_upstream_case() -> Result<()> {
+        let fixture = Case::parse(r#"{"expr":"$contains(\"Hello World\", nothing)","dataset":null,"bindings":{},"undefinedResult":true}"#)?.remove(0);
+        let case = Failure::new(
+            &fixture,
+            None,
+            "function-contains/case007.json".into(),
+            1,
+            "failed on native Rust".into(),
+        )?;
+        // Recorded by the former git hash-object implementation for v2.3.3.
+        assert_eq!(case.id, "f9e35b2ffa84b5a1fcf07cc1a32f9171fb041071");
+        let failures = Failures::from([("contains".into(), vec![case])]);
+        let mut output = Vec::new();
+        write_summary(&mut output, &failures, "revision")?;
+        let summary = String::from_utf8(output)?;
+        assert!(summary.contains("`$contains` (1)"));
+        assert!(
+            summary.contains("blob/revision/test/test-suite/groups/function-contains/case007.json")
+        );
+        let issue = plan(
+            "contains",
+            &failures["contains"],
+            "v2.3.3",
+            "run",
+            &[],
+            |_| unreachable!(),
+        )?
+        .unwrap();
+        assert_eq!(
+            ids(&bot_issue(&issue["body"]), "contains"),
+            Some(failures["contains"][0].id.as_str())
+        );
+        Ok(())
     }
 
     #[test]
