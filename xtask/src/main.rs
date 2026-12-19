@@ -47,10 +47,15 @@ fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Su
         if let Some(dataset) = dataset {
             copy_asset(
                 &dataset,
-                &suite.join("datasets").join(dataset.file_name().unwrap()),
+                &suite
+                    .join("datasets")
+                    .join(dataset.file_name().context("Missing dataset filename")?),
             )?;
         }
-        let group = destination.parent().unwrap().to_str().unwrap();
+        let group = destination
+            .parent()
+            .and_then(Path::to_str)
+            .context("Invalid fixture group")?;
         let outcome = builtins.classify(&mut case, group, expression.as_deref(), |case| {
             probe.check(case, expression.as_deref())
         })?;
@@ -60,10 +65,16 @@ fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Su
             "groups"
         };
         let path = suite.join(category).join(destination);
+        if let Outcome::Failed { reason, .. } | Outcome::Skipped(reason) = &outcome {
+            writeln!(
+                std::io::stdout(),
+                "{} (upstream case {index}): {reason}",
+                path.display()
+            )?;
+        }
         match outcome {
             Outcome::Passed => summary.passing += 1,
             Outcome::Failed { function, reason } => {
-                println!("{} (upstream case {index}): {reason}", path.display());
                 summary
                     .failures
                     .entry(function)
@@ -76,13 +87,11 @@ fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Su
                         reason,
                     )?);
             }
-            Outcome::Skipped(reason) => {
-                println!("{} (upstream case {index}): {reason}", path.display());
-                summary.skipped += 1;
-            }
+            Outcome::Skipped(_) => summary.skipped += 1,
         }
         if let Some(source) = expression {
-            let asset = path.with_file_name(source.file_name().unwrap());
+            let asset =
+                path.with_file_name(source.file_name().context("Missing expression filename")?);
             if let Some(other) = expressions.insert(asset.clone(), source.clone()) {
                 ensure!(
                     source == other,
@@ -121,7 +130,12 @@ fn revision(checkout: &Path, reference: &str) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_string())
 }
 
-fn report(tag: &str, sha: &str, builtins: &Builtins, conflicts: &BTreeSet<PathBuf>) -> String {
+fn report(
+    tag: &str,
+    sha: &str,
+    builtins: &Builtins,
+    conflicts: &BTreeSet<PathBuf>,
+) -> Result<String> {
     let mut text = format!("# Upstream JSONata\n\nRelease [{tag}](https://github.com/jsonata-js/jsonata/releases/tag/{tag}) (`{sha}`).\n\n## Built-in functions\n\n");
     for (name, implemented) in &builtins.0 {
         let status = if *implemented {
@@ -129,34 +143,34 @@ fn report(tag: &str, sha: &str, builtins: &Builtins, conflicts: &BTreeSet<PathBu
         } else {
             "missing"
         };
-        writeln!(text, "- `${name}` ({status} in Rust)").unwrap();
+        writeln!(text, "- `${name}` ({status} in Rust)")?;
     }
     if !conflicts.is_empty() {
         text.push_str("\n## Changed expectations for existing cases\n\n");
         for path in conflicts {
-            writeln!(text, "- `{}`", path.display()).unwrap();
+            writeln!(text, "- `{}`", path.display())?;
         }
     }
-    text
+    Ok(text)
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
-    if let [_, command, path, tag] = args.as_slice() {
-        if command == "report-failures" {
-            return issues::report(Path::new(path), tag);
-        }
-    }
     let usage = "Usage: cargo xtask sync-jsonata <upstream-checkout> <release-tag>";
     if matches!(args.last().map(String::as_str), Some("--help" | "-h")) {
-        println!("{usage}");
+        writeln!(std::io::stdout(), "{usage}")?;
         return Ok(());
     }
-    ensure!(args.len() == 4 && args[1] == "sync-jsonata", "{usage}");
-    let checkout = Path::new(&args[2])
+    let [_, command, path, tag] = args.as_slice() else {
+        anyhow::bail!("{usage}");
+    };
+    if command == "report-failures" {
+        return issues::report(Path::new(path), tag);
+    }
+    ensure!(command == "sync-jsonata", "{usage}");
+    let checkout = Path::new(path)
         .canonicalize()
         .context("Missing upstream checkout")?;
-    let tag = &args[3];
     let sha = revision(&checkout, "HEAD")?;
     ensure!(
         sha == revision(&checkout, &format!("refs/tags/{tag}^{{commit}}"))?,
@@ -169,7 +183,7 @@ fn main() -> Result<()> {
     if let Some(path) = env::var_os("JSONATA_FAILURES") {
         fs::write(path, serde_json::to_vec(&summary.failures)?)?;
     }
-    let text = report(tag, &sha, &builtins, &plan.conflicts);
+    let text = report(tag, &sha, &builtins, &plan.conflicts)?;
     fs::write(suite.join("UPSTREAM.md"), &text)?;
     let counts = format!(
         "Imported {} passing, {} failing, and {} skipped cases.",
@@ -177,7 +191,7 @@ fn main() -> Result<()> {
         summary.failures.values().map(Vec::len).sum::<usize>(),
         summary.skipped
     );
-    println!("{counts}");
+    writeln!(std::io::stdout(), "{counts}")?;
     if let Some(path) = env::var_os("GITHUB_STEP_SUMMARY") {
         let mut file = fs::OpenOptions::new()
             .create(true)

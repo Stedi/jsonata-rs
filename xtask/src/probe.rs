@@ -27,12 +27,13 @@ fn test_binary(args: &[&str]) -> Result<PathBuf> {
     );
     for line in std::str::from_utf8(&output.stdout)?.lines() {
         let message: Value = serde_json::from_str(line)?;
-        if message["reason"] == "compiler-artifact"
-            && message["target"]["name"] == "testsuite"
-            && message["target"]["kind"][0] == "test"
+        if message.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+            && message.pointer("/target/name").and_then(Value::as_str) == Some("testsuite")
+            && message.pointer("/target/kind/0").and_then(Value::as_str) == Some("test")
         {
-            return Ok(message["executable"]
-                .as_str()
+            return Ok(message
+                .get("executable")
+                .and_then(Value::as_str)
                 .context("missing executable")?
                 .into());
         }
@@ -82,7 +83,12 @@ impl Probe {
 
     pub fn check(&mut self, case: &Case, expression: Option<&Path>) -> Result<Option<String>> {
         if let Some(path) = expression {
-            fs::copy(path, self.scratch.path().join(path.file_name().unwrap()))?;
+            fs::copy(
+                path,
+                self.scratch
+                    .path()
+                    .join(path.file_name().context("Missing expression filename")?),
+            )?;
         }
         write_cases(
             &self.scratch.path().join("case.json"),

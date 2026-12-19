@@ -35,7 +35,7 @@ impl Failure {
             None => case.text("expr").context("Missing expression")?.to_owned(),
         };
         // Keep existing issue markers compatible with Git's blob IDs.
-        let content = format!("{}\n{expression}", case.keys().0);
+        let content = format!("{}\n{expression}", case.keys()?.0);
         let mut hash = Sha1::new();
         hash.update(format!("blob {}\0", content.len()).as_bytes());
         hash.update(content.as_bytes());
@@ -45,7 +45,7 @@ impl Failure {
             index,
             reason,
             expression,
-            expected: case.expected(),
+            expected: case.expected()?,
         })
     }
 }
@@ -86,10 +86,12 @@ fn marker(function: &str) -> String {
 }
 
 fn ids<'a>(item: &'a Value, function: &str) -> Option<&'a str> {
-    if item["user"]["login"] != "github-actions[bot]" || item.get("pull_request").is_some() {
+    if item.pointer("/user/login")?.as_str()? != "github-actions[bot]"
+        || item.get("pull_request").is_some()
+    {
         return None;
     }
-    item["body"]
+    item.get("body")?
         .as_str()?
         .lines()
         .next()?
@@ -97,11 +99,10 @@ fn ids<'a>(item: &'a Value, function: &str) -> Option<&'a str> {
         .strip_suffix(" -->")
 }
 
-fn description(function: &str, cases: &[&Failure], tag: &str, run: &str) -> String {
+fn description(function: &str, cases: &[&Failure], tag: &str, run: &str) -> Option<String> {
     let example = cases
         .iter()
-        .min_by_key(|case| case.expression.len() + case.expected.len())
-        .unwrap();
+        .min_by_key(|case| case.expression.len() + case.expected.len())?;
     let keys = cases
         .iter()
         .map(|case| case.id.as_str())
@@ -110,12 +111,12 @@ fn description(function: &str, cases: &[&Failure], tag: &str, run: &str) -> Stri
     let count = cases.len();
     let plural = if count == 1 { "" } else { "s" };
     let upstream = "https://github.com/jsonata-js/jsonata";
-    format!(
+    Some(format!(
         "{}{keys} -->\n[JSONata {tag}]({upstream}/releases/tag/{tag}) · [{count} new failing case{plural}]({run})\n\n\
         [Case {}]({upstream}/blob/{tag}/test/test-suite/groups/{}) {}. Expected {} from {}.",
         marker(function), example.index, example.path, example.reason,
         code(&example.expected), code(&example.expression)
-    )
+    ))
 }
 
 fn list(endpoint: &str) -> Result<Vec<Value>> {
@@ -161,10 +162,9 @@ fn plan(
         .iter()
         .filter(|case| seen.insert(case.id.clone()))
         .collect();
-    if new.is_empty() {
+    let Some(body) = description(function, &new, tag, run) else {
         return Ok(None);
-    }
-    let body = description(function, &new, tag, run);
+    };
     let update = match open {
         Some(number) => json!({"number": number, "body": body}),
         None => {
@@ -193,7 +193,7 @@ pub fn report(path: &Path, tag: &str) -> Result<()> {
         if let Some(update) = plan(&function, &cases, tag, &run, &issues, |number| {
             list(&format!("{endpoint}/{number}/comments?per_page=100"))
         })? {
-            println!("{update}");
+            writeln!(std::io::stdout(), "{update}")?;
         }
     }
     Ok(())

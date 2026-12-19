@@ -12,9 +12,7 @@ fn case(text: &str) -> Case {
     Case::parse(text).unwrap().pop().unwrap()
 }
 
-fn fails(_: &Case) -> Result<Option<String>> {
-    Ok(Some("failed on WASI".into()))
-}
+const FAILS: fn(&Case) -> Result<Option<String>> = |_| Ok(Some("failed on WASI".into()));
 
 #[test]
 fn implemented_function_failures_stay_active() -> Result<()> {
@@ -31,7 +29,7 @@ fn implemented_function_failures_stay_active() -> Result<()> {
         ),
     ] {
         assert_eq!(
-            builtins().classify(&mut case(json), group, None, fails)?,
+            builtins().classify(&mut case(json), group, None, FAILS)?,
             Outcome::Failed {
                 function: if group == "function-tomillis" {
                     "toMillis"
@@ -52,7 +50,7 @@ fn expression_file_can_identify_the_function() -> Result<()> {
     fs::write(file.path(), "$sum([])")?;
     let mut fixture = case(r#"{"expr-file":"example.jsonata","result":5}"#);
     assert!(matches!(
-        builtins().classify(&mut fixture, "other", Some(file.path()), fails)?,
+        builtins().classify(&mut fixture, "other", Some(file.path()), FAILS)?,
         Outcome::Failed { function, .. } if function == "sum"
     ));
     Ok(())
@@ -67,7 +65,7 @@ fn only_failures_are_skipped_for_missing_functions() -> Result<()> {
         Outcome::Passed
     );
     assert_eq!(
-        builtins().classify(&mut fixture, group, None, fails)?,
+        builtins().classify(&mut fixture, group, None, FAILS)?,
         Outcome::Skipped("failed on WASI".into())
     );
     Ok(())
@@ -94,12 +92,12 @@ fn expected_errors_are_strict_before_the_probe() -> Result<()> {
         r#"{"expr":"1","error":{"code":"T0001"}}"#,
     ] {
         let mut fixture = case(json);
-        let original = fixture.keys();
+        let original = fixture.keys()?;
         builtins().classify(&mut fixture, "other", None, |probe| {
             assert_eq!(serde_json::to_value(probe)?["strictExpectedError"], true);
             Ok(None)
         })?;
-        assert_eq!(fixture.keys(), original);
+        assert_eq!(fixture.keys()?, original);
     }
     Ok(())
 }

@@ -86,29 +86,32 @@ impl Case {
     }
 
     // Sort only the top-level fields. The order of keys inside data can be observable.
-    pub fn keys(&self) -> (String, String) {
+    pub fn keys(&self) -> Result<(String, String)> {
         let mut fields: BTreeMap<_, _> = self
             .0
             .iter()
             .filter(|(key, _)| !METADATA.contains(&key.as_str()))
             .collect();
-        let full = serde_json::to_string(&fields).expect("serializing case");
+        let full = serde_json::to_string(&fields)?;
         fields.retain(|key, _| {
             !OUTCOMES.contains(&key.as_str()) && !matches!(key.as_str(), "token" | "unordered")
         });
-        let inputs = serde_json::to_string(&fields).expect("serializing case inputs");
-        (full, inputs)
+        let inputs = serde_json::to_string(&fields)?;
+        Ok((full, inputs))
     }
 
-    pub fn expected(&self) -> String {
-        let key = OUTCOMES.iter().find(|&&k| self.0.contains_key(k)).unwrap();
-        let value = serde_json::to_string(&self.0[*key]).expect("serializing expected outcome");
-        match *key {
+    pub fn expected(&self) -> Result<String> {
+        let (key, outcome) = OUTCOMES
+            .iter()
+            .find_map(|&key| self.0.get(key).map(|value| (key, value)))
+            .context("Missing expected outcome")?;
+        let value = serde_json::to_string(outcome)?;
+        Ok(match key {
             "undefinedResult" => "undefined".into(),
             "code" | "error" => format!("error {value}"),
             "result_re" => format!("match {value}"),
             _ => value,
-        }
+        })
     }
 
     pub fn unsupported(&self) -> Option<String> {
@@ -142,7 +145,7 @@ impl Case {
 }
 
 pub fn write_cases(path: &Path, cases: &[Case]) -> Result<()> {
-    fs::create_dir_all(path.parent().unwrap())?;
+    fs::create_dir_all(path.parent().context("Missing fixture directory")?)?;
     let mut bytes = Vec::new();
     let mut serializer =
         Serializer::with_formatter(&mut bytes, PrettyFormatter::with_indent(b"    "));

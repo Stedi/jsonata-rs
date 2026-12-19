@@ -65,8 +65,10 @@ impl Builtins {
                 return Ok(implemented.then(|| name.clone()));
             }
         }
-        static CALL: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?s)^(?:\s|/\*.*?\*/|\()*\$(\w+)\s*\(").unwrap());
+        static CALL: LazyLock<Regex> = LazyLock::new(|| {
+            // PANICS: This fixed pattern is compiled by the importer tests.
+            Regex::new(r"(?s)^(?:\s|/\*.*?\*/|\()*\$(\w+)\s*\(").expect("valid fixture pattern")
+        });
         let file = expression.map(fs::read_to_string).transpose()?;
         let expr = file
             .as_deref()

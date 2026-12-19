@@ -35,8 +35,10 @@ pub fn checked(path: &Path) -> Result<&Path> {
 }
 
 fn asset_name(name: &str) -> Result<&str> {
-    static NAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?-u:[\w-]+(?:\.[\w-]+)*)$").unwrap());
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        // PANICS: This fixed pattern is compiled by the importer tests.
+        Regex::new(r"^(?-u:[\w-]+(?:\.[\w-]+)*)$").expect("valid fixture pattern")
+    });
     ensure!(NAME.is_match(name), "Unsupported asset name {name:?}");
     Ok(name)
 }
@@ -53,7 +55,7 @@ fn check_asset(source: &Path, target: &Path) -> Result<()> {
 
 pub fn copy_asset(source: &Path, target: &Path) -> Result<()> {
     if !target.try_exists()? {
-        fs::create_dir_all(target.parent().unwrap())?;
+        fs::create_dir_all(target.parent().context("Missing asset directory")?)?;
         fs::File::create_new(target)?.write_all(&fs::read(source)?)?;
     }
     Ok(())
@@ -104,8 +106,10 @@ impl Plan {
         relative: &str,
     ) -> Result<()> {
         // build.rs embeds paths in Rust code and derives the test category from them.
-        static PATH: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^(?-u:[\w-]+/[\w-]+(?:\.[\w-]+)*\.json)$").unwrap());
+        static PATH: LazyLock<Regex> = LazyLock::new(|| {
+            // PANICS: This fixed pattern is compiled by the importer tests.
+            Regex::new(r"^(?-u:[\w-]+/[\w-]+(?:\.[\w-]+)*\.json)$").expect("valid fixture pattern")
+        });
         ensure!(
             PATH.is_match(relative)
                 && !relative.starts_with("skip/")
@@ -115,10 +119,10 @@ impl Plan {
             "Unsupported upstream fixture path {relative}"
         );
         let upstream_path = relative;
-        let relative = relative
-            .strip_prefix("boolean-expresssions/")
-            .map(|name| Path::new("boolean-expressions").join(name))
-            .unwrap_or_else(|| PathBuf::from(relative));
+        let relative = relative.strip_prefix("boolean-expresssions/").map_or_else(
+            || PathBuf::from(relative),
+            |name| Path::new("boolean-expressions").join(name),
+        );
         let companion = relative.with_extension("upstream.json");
         let originals = ["groups", "skip"].map(|category| suite.join(category).join(&relative));
         let mut existing = HashSet::new();
@@ -127,7 +131,7 @@ impl Plan {
             for path in [original.clone(), original.with_extension("upstream.json")] {
                 if path.try_exists()? {
                     for case in Case::read(&path)? {
-                        let (key, input) = case.keys();
+                        let (key, input) = case.keys()?;
                         existing.insert(key);
                         inputs.insert(input);
                     }
@@ -162,7 +166,7 @@ impl Plan {
             } else {
                 None
             };
-            let (key, input) = case.keys();
+            let (key, input) = case.keys()?;
             if !existing.insert(key) {
                 continue;
             }
