@@ -68,6 +68,11 @@ fn test_case(resource: &str) {
             data.serialize(false)
         };
 
+        let expected_code = if case["error"]["code"].is_undefined() {
+            &case["code"]
+        } else {
+            &case["error"]["code"]
+        };
         let jsonata = JsonAta::new(&expr, &arena);
 
         match jsonata {
@@ -88,6 +93,10 @@ fn test_case(resource: &str) {
 
                 match result {
                     Ok(result) => {
+                        assert!(
+                            expected_code.is_undefined(),
+                            "Expected error {expected_code} for {expr}, got {result:?}"
+                        );
                         let expected_result = &case["result"];
 
                         if case["undefinedResult"] == true {
@@ -126,23 +135,13 @@ fn test_case(resource: &str) {
                     }
                     Err(error) => {
                         eprintln!("ERROR: {}", error);
-                        let expected_code = if !case["error"].is_undefined() {
-                            &case["error"]["code"]
-                        } else {
-                            &case["code"]
-                        };
                         assert_eq!(*expected_code, error.code());
                     }
                 }
             }
             Err(error) => {
                 eprintln!("{}", error);
-                let code = if !case["error"].is_undefined() {
-                    &case["error"]["code"]
-                } else {
-                    &case["code"]
-                };
-                assert_eq!(*code, error.code());
+                assert_eq!(*expected_code, error.code());
             }
         }
     }
