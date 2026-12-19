@@ -1,0 +1,59 @@
+[
+    {
+        "comment": "string less-than comparison",
+        "expr": "\"a\" < \"b\"",
+        "data": {},
+        "bindings": {},
+        "result": true
+    },
+    {
+        "comment": "string less-than false",
+        "expr": "\"b\" < \"a\"",
+        "data": {},
+        "bindings": {},
+        "result": false
+    },
+    {
+        "comment": "string less-than-or-equal comparison",
+        "expr": "\"a\" <= \"a\"",
+        "data": {},
+        "bindings": {},
+        "result": true
+    },
+    {
+        "comment": "string greater-than comparison",
+        "expr": "\"b\" > \"a\"",
+        "data": {},
+        "bindings": {},
+        "result": true
+    },
+    {
+        "comment": "string greater-than-or-equal false",
+        "expr": "\"a\" >= \"b\"",
+        "data": {},
+        "bindings": {},
+        "result": false
+    },
+    {
+        "comment": "negating infinity returns D1001",
+        "expr": "-(1/0)",
+        "data": {},
+        "bindings": {},
+        "code": "D1001"
+    },
+    {
+        "comment": "negating NaN returns D1002",
+        "expr": "-(0/0)",
+        "data": {},
+        "bindings": {},
+        "code": "D1002"
+    },
+    {
+        "comment": "exceeding max_depth returns U1001",
+        "expr": "($f := function($n) { $n = 0 ? 0 : 1 + $f($n - 1) }; $f(10))",
+        "data": {},
+        "bindings": {},
+        "depth": 5,
+        "code": "U1001"
+    }
+]

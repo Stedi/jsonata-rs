@@ -1,0 +1,58 @@
+[
+    {
+        "comment": "calling transformer with no arguments returns T0410 instead of panicking",
+        "expr": "(|$|{\"b\": 2}|)()",
+        "data": {},
+        "bindings": {},
+        "code": "T0410"
+    },
+    {
+        "comment": "calling transformer with too many arguments returns T0410",
+        "expr": "(|$|{\"b\": 2}|)({}, {})",
+        "data": {},
+        "bindings": {},
+        "code": "T0410"
+    },
+    {
+        "comment": "calling transformer with undefined argument returns undefined",
+        "expr": "(|$|{\"b\": 2}|)(missing)",
+        "data": {},
+        "bindings": {},
+        "undefinedResult": true
+    },
+    {
+        "comment": "updating a matched non-object number returns T2011 instead of panicking",
+        "expr": "{\"a\": 1} ~> |a|{\"b\": 2}|",
+        "data": {},
+        "bindings": {},
+        "code": "T2011"
+    },
+    {
+        "comment": "updating matched non-object array elements returns T2011 instead of panicking",
+        "expr": "{\"a\": [1, 2]} ~> |a|{\"b\": 2}|",
+        "data": {},
+        "bindings": {},
+        "code": "T2011"
+    },
+    {
+        "comment": "updating matched null returns T2011 instead of panicking",
+        "expr": "{\"a\": null} ~> |a|{\"b\": 2}|",
+        "data": {},
+        "bindings": {},
+        "code": "T2011"
+    },
+    {
+        "comment": "empty update object on non-object match is a no-op",
+        "expr": "{\"a\": 1} ~> |a|{}|",
+        "data": {},
+        "bindings": {},
+        "result": {"a": 1}
+    },
+    {
+        "comment": "empty update object with delete on non-object match is a no-op",
+        "expr": "{\"a\": 1} ~> |a|{}, [\"x\"]|",
+        "data": {},
+        "bindings": {},
+        "result": {"a": 1}
+    }
+]

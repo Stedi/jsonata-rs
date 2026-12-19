@@ -1,0 +1,30 @@
+[
+    {
+        "comment": "apply operator trampolines tail-call thunk returned by lambda",
+        "expr": "\"hello\" ~> (function($x) { $uppercase($x) })",
+        "data": {},
+        "bindings": {},
+        "result": "HELLO"
+    },
+    {
+        "comment": "chained apply operators trampoline tail-call thunks",
+        "expr": "\"hello\" ~> (function($x) { $uppercase($x) }) ~> (function($y) { $lowercase($y) })",
+        "data": {},
+        "bindings": {},
+        "result": "hello"
+    },
+    {
+        "comment": "applying composed function chain trampolines result",
+        "expr": "($f := function($x) { $uppercase($x) }; $g := function($y) { $lowercase($y) }; \"HeLLo\" ~> ($f ~> $g))",
+        "data": {},
+        "bindings": {},
+        "result": "hello"
+    },
+    {
+        "comment": "apply operator trampolines tail-recursive lambda",
+        "expr": "($f := function($n) { $n = 0 ? \"done\" : $f($n - 1) }; 10 ~> $f)",
+        "data": {},
+        "bindings": {},
+        "result": "done"
+    }
+]

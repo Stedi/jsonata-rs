@@ -516,16 +516,29 @@ impl<'a> Evaluator<'a> {
                     return Ok(Value::undefined());
                 }
 
-                let lhs = lhs.as_isize();
-                let rhs = rhs.as_isize();
+                let lhs_f = lhs.as_f64();
+                let rhs_f = rhs.as_f64();
 
-                if lhs > rhs {
+                if lhs_f > rhs_f {
                     return Ok(Value::undefined());
                 }
 
-                let size = rhs - lhs + 1;
+                let size_f = rhs_f - lhs_f + 1.0;
+                if size_f > 10_000_000.0 {
+                    return Err(Error::D2014RangeOutOfBounds(
+                        node.char_index,
+                        size_f as isize,
+                    ));
+                }
+
+                let lhs = isize::try_from(lhs_f as i128)
+                    .map_err(|_| Error::D1001NumberOfOutRange(lhs_f))?;
+                let rhs = isize::try_from(rhs_f as i128)
+                    .map_err(|_| Error::D1001NumberOfOutRange(rhs_f))?;
+
+                let size = rhs as i128 - lhs as i128 + 1;
                 if size > 10_000_000 {
-                    return Err(Error::D2014RangeOutOfBounds(node.char_index, size));
+                    return Err(Error::D2014RangeOutOfBounds(node.char_index, size as isize));
                 }
 
                 Ok(Value::range(self.arena, lhs, rhs))
@@ -596,13 +609,14 @@ impl<'a> Evaluator<'a> {
                             frame,
                         )?)
                     } else {
-                        Ok(self.apply_function(
+                        let result = self.apply_function(
                             rhs_ast.char_index,
                             Value::undefined(),
                             rhs,
                             &[lhs],
                             frame,
-                        )?)
+                        )?;
+                        self.trampoline_evaluate_value(result, Value::undefined(), frame)
                     }
                 }
             }
@@ -712,15 +726,18 @@ impl<'a> Evaluator<'a> {
         }
 
         if node.keep_singleton_array {
-            let flags = result.get_flags();
-            if flags.contains(ArrayFlags::CONS) && !flags.contains(ArrayFlags::SEQUENCE) {
-                result = Value::wrap_in_array(
-                    self.arena,
-                    result,
-                    flags | ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
-                );
+            if let Value::Array(_, flags) = result {
+                if flags.contains(ArrayFlags::CONS) && !flags.contains(ArrayFlags::SEQUENCE) {
+                    result = Value::wrap_in_array(
+                        self.arena,
+                        result,
+                        ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
+                    );
+                } else {
+                    result =
+                        result.clone_array_with_flags(self.arena, *flags | ArrayFlags::SINGLETON);
+                }
             }
-            result = result.clone_array_with_flags(self.arena, flags | ArrayFlags::SINGLETON);
         }
 
         if let Some((char_index, ref object)) = node.group_by {
@@ -934,13 +951,16 @@ impl<'a> Evaluator<'a> {
                 };
 
                 if aa.is_undefined() {
-                    result = if bb.is_undefined() { 0 } else { 1 };
-                    continue;
+                    if bb.is_undefined() {
+                        continue;
+                    }
+                    result = 1;
+                    break;
                 }
 
                 if bb.is_undefined() {
                     result = -1;
-                    continue;
+                    break;
                 }
 
                 if !(aa.is_string() || aa.is_number()) || !(bb.is_string() || bb.is_number()) {
@@ -977,6 +997,10 @@ impl<'a> Evaluator<'a> {
 
                 if *descending {
                     result = -result;
+                }
+
+                if result != 0 {
+                    break;
                 }
             }
 
@@ -1117,6 +1141,9 @@ impl<'a> Evaluator<'a> {
                     values.push(value)
                 }
             }
+        } else if input.is_array() {
+            let value = input.flatten(self.arena);
+            fn_append_internal(&mut values, value);
         }
 
         Ok(Value::array_from(self.arena, values, ArrayFlags::SEQUENCE))
@@ -1312,7 +1339,21 @@ impl<'a> Evaluator<'a> {
                 ref update,
                 ref delete,
             } => {
-                let input = &evaluated_args[0];
+                if evaluated_args.is_empty() {
+                    return Err(Error::T0410ArgumentNotValid(
+                        char_index,
+                        1,
+                        "transform".to_string(),
+                    ));
+                }
+                if evaluated_args.len() > 1 {
+                    return Err(Error::T0410ArgumentNotValid(
+                        char_index,
+                        2,
+                        "transform".to_string(),
+                    ));
+                }
+                let input = evaluated_args[0];
                 self.apply_transformer(input, pattern, update, delete, frame)
             }
             _ => Err(Error::T1006InvokedNonFunction(char_index)),
@@ -1359,6 +1400,12 @@ impl<'a> Evaluator<'a> {
                         ));
                     } else {
                         for (key, value) in update.entries() {
+                            if !m.is_object() {
+                                return Err(Error::T2011UpdateNotObject(
+                                    update_ast.char_index,
+                                    m.to_string(),
+                                ));
+                            }
                             m.__very_unsafe_make_mut().insert(key, value);
                         }
                     }
