@@ -628,9 +628,9 @@ pub fn fn_contains<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 2);
-    let str_value = args[0];
-    let token_value = args[1];
+    let &[str_value, token_value, ..] = args else {
+        bad_arg!(context, 2);
+    };
 
     assert_arg!(
         str_value.is_undefined() || str_value.is_string(),
@@ -669,10 +669,9 @@ pub fn fn_replace<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 3);
-    let str_value = args[0];
-    let pattern_value = args[1];
-    let replacement_value = args[2];
+    let &[str_value, pattern_value, replacement_value, ..] = args else {
+        bad_arg!(context, 3);
+    };
     let limit_value = args.get(3).copied().unwrap_or_else(Value::undefined);
 
     assert_arg!(
@@ -907,9 +906,9 @@ pub fn fn_split<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 2);
-    let str_value = args[0];
-    let separator_value = args[1];
+    let &[str_value, separator_value, ..] = args else {
+        bad_arg!(context, 2);
+    };
     let limit_value = args.get(2).copied().unwrap_or_else(Value::undefined);
 
     assert_arg!(
