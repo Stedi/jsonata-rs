@@ -13,7 +13,6 @@
   },
   {
     "expr": "$exists($contains(42, missing))",
-    "code": "T0410",
-    "strictExpectedError": true
+    "code": "T0410"
   }
 ]

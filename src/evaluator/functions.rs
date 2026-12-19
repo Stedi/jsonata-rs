@@ -628,16 +628,18 @@ pub fn fn_contains<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let &[str_value, token_value, ..] = args else {
-        bad_arg!(context, 2);
-    };
+    min_args!(context, args, 2);
 
-    assert_arg!(
-        str_value.is_undefined() || str_value.is_string(),
-        context,
-        1
-    );
-    if str_value.is_undefined() || token_value.is_undefined() {
+    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
+    let token_value = args.get(1).copied().unwrap_or_else(Value::undefined);
+
+    if str_value.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    assert_arg!(str_value.is_string(), context, 1);
+
+    if token_value.is_undefined() {
         return Ok(Value::undefined());
     }
 
@@ -669,22 +671,25 @@ pub fn fn_replace<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let &[str_value, pattern_value, replacement_value, ..] = args else {
-        bad_arg!(context, 3);
-    };
+    min_args!(context, args, 3);
+
+    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
+    let pattern_value = args.get(1).copied().unwrap_or_else(Value::undefined);
+    let replacement_value = args.get(2).copied().unwrap_or_else(Value::undefined);
     let limit_value = args.get(3).copied().unwrap_or_else(Value::undefined);
 
-    assert_arg!(
-        str_value.is_undefined() || str_value.is_string(),
-        context,
-        1
-    );
-    if str_value.is_undefined() || pattern_value.is_undefined() {
+    if str_value.is_undefined() {
         return Ok(Value::undefined());
     }
 
     if pattern_value.is_string() && pattern_value.as_str().is_empty() {
         return Err(Error::D3010EmptyPattern(context.char_index));
+    }
+
+    assert_arg!(str_value.is_string(), context, 1);
+
+    if pattern_value.is_undefined() {
+        return Ok(Value::undefined());
     }
 
     let str_value = str_value.as_str();
@@ -906,17 +911,19 @@ pub fn fn_split<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let &[str_value, separator_value, ..] = args else {
-        bad_arg!(context, 2);
-    };
+    min_args!(context, args, 2);
+
+    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
+    let separator_value = args.get(1).copied().unwrap_or_else(Value::undefined);
     let limit_value = args.get(2).copied().unwrap_or_else(Value::undefined);
 
-    assert_arg!(
-        str_value.is_undefined() || str_value.is_string(),
-        context,
-        1
-    );
-    if str_value.is_undefined() || separator_value.is_undefined() {
+    if str_value.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    assert_arg!(str_value.is_string(), context, 1);
+
+    if separator_value.is_undefined() {
         return Ok(Value::undefined());
     }
 
