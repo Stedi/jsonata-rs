@@ -611,6 +611,24 @@ mod tests {
     }
 
     #[test]
+    fn sum_and_join_require_an_argument_but_accept_undefined() -> Result<()> {
+        let arena = Bump::new();
+        for expr in ["$sum()", "$join()"] {
+            let result = JsonAta::new(expr, &arena)?.evaluate(None, None);
+            assert!(
+                matches!(result, Err(Error::T0410ArgumentNotValid(_, 1, _))),
+                "{expr}"
+            );
+        }
+        for expr in ["$sum(missing)", "$join(missing)"] {
+            assert!(JsonAta::new(expr, &arena)?
+                .evaluate(None, None)?
+                .is_undefined());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn evaluate_with_reduce() {
         let arena = Bump::new(); // Initialize the memory arena
         let jsonata = JsonAta::new(

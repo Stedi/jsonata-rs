@@ -1164,7 +1164,9 @@ pub fn fn_sum<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     // $sum(undefined) returns undefined
     if arg.is_undefined() {
@@ -1691,7 +1693,9 @@ pub fn fn_join<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
-    let strings = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&strings) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     if strings.is_undefined() {
         return Ok(Value::undefined());
