@@ -134,9 +134,9 @@ In `tests/testsuite/groups` are the tests groups that are passing, while `tests/
 
 ### Mutation testing
 
-Install [cargo-mutants](https://mutants.rs/) with `cargo install --locked cargo-mutants` (tested with 27.1.0). Run `just mutants` for the full suite or `just mutants 'fn_split'` to match mutation names with a regular expression. The default is eight workers sharing 14 Cargo job slots. For a smaller machine, try `CARGO_MUTANTS_JOBS=2 MUTANTS_TASKS=4 just mutants`.
+Install [cargo-mutants](https://mutants.rs/) with `cargo install --locked cargo-mutants` (tested with 27.1.0). Optionally install [kache](https://ninja.kunobi.com/docs/kache/getting-started/mutation-testing); `scripts/mutants` uses it as `RUSTC_WRAPPER` automatically when present and `RUSTC_WRAPPER` is unset. Run `just mutants` for the full suite or `just mutants 'fn_split'` to match mutation names with a regular expression. The default is eight workers sharing 14 Cargo job slots. For a smaller machine, try `CARGO_MUTANTS_JOBS=2 MUTANTS_TASKS=4 just mutants`.
 
-The library pass compiles unit tests and fixtures into one executable in a temporary copy. It runs unit tests first, then ordinary fixtures, then three expensive fixtures, stopping after a failed group. The CLI pass uses the normal Cargo test targets. Both passes return a nonzero status for missed mutations or timeouts. Inspect `target/mutants/{lib,bin}/mutants.out/` for results and logs. To reproduce a finding with the normal targets, run `cargo mutants --re 'fn_split'`.
+The library pass compiles unit tests and an in-process fail-fast fixture runner into one executable in a temporary copy (without CLI or build-script dependencies). It runs unit tests first, then ordinary fixtures interleaved across groups with cached datasets, then four expensive fixtures in parallel. The CLI pass runs only when the pattern matches `src/bin/**`, testing `--bins` and any non-`testsuite` integration tests. Both passes return a nonzero status for missed mutations or timeouts. Inspect `target/mutants/{lib,bin}/mutants.out/` for results and logs. To reproduce a finding with the normal targets, run `cargo mutants --re 'fn_split'`.
 
 ## Development status and goals
 
