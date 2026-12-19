@@ -3,7 +3,7 @@ use chrono::{TimeZone, Utc};
 use hashbrown::{DefaultHashBuilder, HashMap};
 use rand::RngExt;
 use regress::{Range, Regex};
-use std::borrow::{Borrow, Cow};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -23,6 +23,8 @@ use super::frame::Frame;
 use super::value::serialize::{DumpFormatter, PrettyFormatter, Serializer};
 use super::value::{ArrayFlags, Value};
 use super::Evaluator;
+
+mod arguments;
 
 macro_rules! min_args {
     ($context:ident, $args:ident, $min:literal) => {
@@ -291,27 +293,11 @@ pub fn fn_each<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let (obj, func) = if args.len() == 1 {
-        let obj_arg = if context.input.is_array() && context.input.has_flags(ArrayFlags::WRAPPED) {
-            &context.input[0]
-        } else {
-            context.input
-        };
-
-        (obj_arg, args[0])
-    } else {
-        (args[0], args[1])
-    };
-
+    let (obj, func) = arguments::each(&context, args)?;
     if obj.is_undefined() {
         return Ok(Value::undefined());
     }
-
-    assert_arg!(obj.is_object(), context, 1);
-    assert_arg!(func.is_function(), context, 2);
-
     let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
-
     for (key, value) in obj.entries() {
         let mapped =
             context.apply_callback(func, value, || Value::string(context.arena, key), obj)?;
@@ -401,24 +387,11 @@ pub fn fn_string<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-
-    let input = if args.is_empty() {
-        if context.input.is_array() && context.input.has_flags(ArrayFlags::WRAPPED) {
-            &context.input[0]
-        } else {
-            context.input
-        }
-    } else {
-        args.first().copied().unwrap_or_else(Value::undefined)
-    };
+    let (input, pretty) = arguments::stringify(&context, args)?;
 
     if input.is_undefined() {
         return Ok(Value::undefined());
     }
-
-    let pretty = args.get(1).copied().unwrap_or_else(Value::undefined);
-    assert_arg!(pretty.is_undefined() || pretty.is_bool(), context, 2);
 
     if input.is_string() {
         Ok(input)
@@ -426,7 +399,7 @@ pub fn fn_string<'a>(
         Ok(Value::string(context.arena, ""))
     } else if input.is_number() && !input.is_finite() {
         Err(Error::D3001StringNotFinite(context.char_index))
-    } else if *pretty == true {
+    } else if pretty {
         let serializer = Serializer::new(PrettyFormatter::default(), true);
         let output = serializer.serialize(input)?;
         Ok(Value::string(context.arena, &output))
@@ -508,13 +481,10 @@ pub fn fn_lowercase<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-
-    Ok(if !arg.is_string() {
-        Value::undefined()
-    } else {
-        Value::string(context.arena, &arg.as_str().to_lowercase())
-    })
+    let Some(text) = arguments::unary(&context, args)? else {
+        return Ok(Value::undefined());
+    };
+    Ok(Value::string(context.arena, &text.to_lowercase()))
 }
 
 #[expect(
@@ -548,42 +518,35 @@ pub fn fn_uppercase<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if !arg.is_string() {
-        Ok(Value::undefined())
-    } else {
-        Ok(Value::string(context.arena, &arg.as_str().to_uppercase()))
-    }
+    let Some(text) = arguments::unary(&context, args)? else {
+        return Ok(Value::undefined());
+    };
+    Ok(Value::string(context.arena, &text.to_uppercase()))
 }
 
 pub fn fn_trim<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if !arg.is_string() {
-        Ok(Value::undefined())
-    } else {
-        let orginal = arg.as_str();
-        let mut words = orginal.split_whitespace();
-        let trimmed = match words.next() {
-            None => String::new(),
-            Some(first_word) => {
-                // estimate lower bound of capacity needed
-                let (lower, _) = words.size_hint();
-                let mut result = String::with_capacity(lower);
-                result.push_str(first_word);
-                for word in words {
-                    result.push(' ');
-                    result.push_str(word);
-                }
-                result
+    let Some(text) = arguments::unary(&context, args)? else {
+        return Ok(Value::undefined());
+    };
+    let mut words = text.split_whitespace();
+    let trimmed = match words.next() {
+        None => String::new(),
+        Some(first_word) => {
+            // estimate lower bound of capacity needed
+            let (lower, _) = words.size_hint();
+            let mut result = String::with_capacity(lower);
+            result.push_str(first_word);
+            for word in words {
+                result.push(' ');
+                result.push_str(word);
             }
-        };
-        Ok(Value::string(context.arena, &trimmed))
-    }
+            result
+        }
+    };
+    Ok(Value::string(context.arena, &trimmed))
 }
 
 pub fn fn_substring<'a>(
@@ -1598,19 +1561,10 @@ pub fn fn_length<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-
-    let value = args.first().copied().unwrap_or(context.input);
-    match value {
-        Value::Undefined => Ok(Value::undefined()),
-        Value::String(text) => Ok(Value::number(context.arena, text.chars().count() as f64)),
-        _ if args.is_empty() => Err(Error::T0411IncompatibleContext(
-            context.char_index,
-            1,
-            context.name.to_string(),
-        )),
-        _ => bad_arg!(context, 1),
-    }
+    let Some(text) = arguments::unary(&context, args)? else {
+        return Ok(Value::undefined());
+    };
+    Ok(Value::number(context.arena, text.chars().count() as f64))
 }
 
 pub fn fn_sqrt<'a>(
@@ -1711,43 +1665,27 @@ pub fn fn_join<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-    let Some(&strings) = args.first() else {
-        bad_arg!(context, 1);
-    };
-
-    if strings.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
-    if strings.is_string() {
+    let (strings, separator) = arguments::join(&context, args)?;
+    if strings.is_undefined() || strings.is_string() {
         return Ok(strings);
     }
-
     assert_array_of_type!(strings.is_array(), context, 1, "string");
-
-    let separator = args.get(1).copied().unwrap_or_else(Value::undefined);
-    assert_arg!(
-        separator.is_undefined() || separator.is_string(),
-        context,
-        2
-    );
-
-    let separator = if separator.is_string() {
-        separator.as_str()
-    } else {
-        "".into()
-    };
 
     let mut result = String::with_capacity(1024);
     for (index, member) in strings.members().enumerate() {
-        assert_array_of_type!(member.is_string(), context, 1, "string");
-        result.push_str(member.as_str().borrow());
-        if index != strings.len() - 1 {
-            result.push_str(&separator);
+        let Value::String(text) = member else {
+            return Err(Error::T0412ArgumentMustBeArrayOfType(
+                context.char_index,
+                1,
+                context.name.to_string(),
+                "string".to_string(),
+            ));
+        };
+        if index > 0 {
+            result.push_str(separator);
         }
+        result.push_str(text);
     }
-
     Ok(Value::string(context.arena, &result))
 }
 
@@ -1854,16 +1792,13 @@ pub fn fn_base64_encode<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if arg.is_undefined() {
+    let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(arg.is_string(), context, 1);
+    };
 
     let base64 = base64::engine::general_purpose::STANDARD;
 
-    let encoded = base64.encode(arg.as_str().as_bytes());
+    let encoded = base64.encode(text.as_bytes());
 
     Ok(Value::string(context.arena, &encoded))
 }
@@ -1872,16 +1807,13 @@ pub fn fn_base64_decode<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if arg.is_undefined() {
+    let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(arg.is_string(), context, 1);
+    };
 
     let base64 = base64::engine::general_purpose::STANDARD;
 
-    let decoded = base64.decode(arg.as_str().as_bytes());
+    let decoded = base64.decode(text.as_bytes());
     let data = decoded.map_err(|e| Error::D3137Error(e.to_string()))?;
     let decoded = String::from_utf8(data).map_err(|e| Error::D3137Error(e.to_string()))?;
 
