@@ -9,28 +9,33 @@ if command -v rustup >/dev/null; then
 fi
 export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=none
 export RUST_TEST_THREADS=1
+export JSONATA_TESTS_DIR="$PWD/tests"
+pattern="${1:-.*}"
 output="$PWD/target/mutants"
 mkdir -p "$output"
 
-# Compile the fixtures and unit tests into a single executable per library mutant.
-# Keep the normal Cargo targets intact for testing the CLI.
+# Compile the fail-fast fixture runner and unit tests into one executable per
+# library mutant without generating 1,200+ individual #[test] functions or
+# copying the tests/ tree into every worker directory.
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-cp -R .cargo Cargo.toml Cargo.lock build.rs README.md src tests "$scratch/"
+cp -R .cargo Cargo.toml Cargo.lock README.md src "$scratch/"
+printf 'fn main() {}\n' > "$scratch/build.rs"
+cp scripts/mutants-fixtures.rs "$scratch/"
 cat >> "$scratch/src/lib.rs" <<'RUST'
 
 #[cfg(test)]
 extern crate self as jsonata_rs;
 #[cfg(test)]
-#[path = "../tests/testsuite.rs"]
-mod fixtures;
+#[path = "../mutants-fixtures.rs"]
+mod mutants_fixtures;
 RUST
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 cp scripts/mutants-runner "$scratch/"
 printf '\n[target.%s]\nrunner = ["./mutants-runner"]\n' "$host" >> "$scratch/.cargo/config.toml"
 
-common=(-C=--locked --re "${1:-.*}" --timeout 45 --build-timeout 180)
+common=(-C=--locked --re "$pattern" --timeout 45 --build-timeout 180)
 # Misses (2) and timeouts (3) should not prevent the other pass from running.
 status=0
 run_mutants() {
@@ -44,5 +49,9 @@ run_mutants() {
 
 run_mutants --dir "$scratch" --output "$output/lib" -e 'src/bin/**' -C=--lib \
     -j "${CARGO_MUTANTS_JOBS:-8}" --jobserver-tasks "${MUTANTS_TASKS:-14}"
-RUST_TEST_THREADS=2 run_mutants --output "$output/bin" -f 'src/bin/**' -j 1
+if [[ -n "$(cargo mutants --list -f 'src/bin/**' --re "$pattern")" ]]; then
+    RUST_TEST_THREADS=2 run_mutants --output "$output/bin" -f 'src/bin/**' -j 1
+else
+    rm -rf "$output/bin"
+fi
 exit "$status"
