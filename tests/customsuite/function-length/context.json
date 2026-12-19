@@ -1,0 +1,20 @@
+[
+  {
+    "expr": "$length()",
+    "data": "a😀",
+    "result": 2
+  },
+  {
+    "expr": "[\"abc\", \"😀\"].$length()",
+    "result": [3, 1]
+  },
+  {
+    "expr": "$length(missing)",
+    "data": "abc",
+    "undefinedResult": true
+  },
+  {
+    "expr": "$length()",
+    "undefinedResult": true
+  }
+]

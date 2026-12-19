@@ -1578,18 +1578,17 @@ pub fn fn_length<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg1 = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arg1.is_undefined() {
-        return Ok(Value::undefined());
+    let value = args.first().copied().unwrap_or(context.input);
+    match value {
+        Value::Undefined => Ok(Value::undefined()),
+        Value::String(text) => Ok(Value::number(context.arena, text.chars().count() as f64)),
+        _ if args.is_empty() => Err(Error::T0411IncompatibleContext(
+            context.char_index,
+            1,
+            context.name.to_string(),
+        )),
+        _ => bad_arg!(context, 1),
     }
-
-    assert_arg!(arg1.is_string(), context, 1);
-
-    Ok(Value::number(
-        context.arena,
-        arg1.as_str().chars().count() as f64,
-    ))
 }
 
 pub fn fn_sqrt<'a>(
