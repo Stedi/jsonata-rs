@@ -276,6 +276,27 @@ mod tests {
     }
 
     #[test]
+    fn root_input_var_is_not_overridden_by_user_binding() {
+        let arena = Bump::new();
+        let jsonata = JsonAta::new("$$.a", &arena).unwrap();
+
+        let override_val = Value::object_with_capacity(&arena, 1);
+        override_val.insert("a", Value::number(&arena, 2));
+        jsonata.assign_var("$", override_val);
+
+        let result = jsonata.evaluate(Some(r#"{"a": 1}"#), None).unwrap();
+        assert_eq!(result.as_f64(), 1.0);
+
+        let binding: serde_json::Value = serde_json::from_str(r#"{"a": 3}"#).unwrap();
+        let mut bindings = HashMap::new();
+        bindings.insert("$", &binding);
+        let result = jsonata
+            .evaluate(Some(r#"{"a": 1}"#), Some(&bindings))
+            .unwrap();
+        assert_eq!(result.as_f64(), 1.0);
+    }
+
+    #[test]
     fn evaluate_with_random() {
         let arena = Bump::new();
         let jsonata = JsonAta::new("$random()", &arena).unwrap();

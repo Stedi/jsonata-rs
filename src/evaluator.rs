@@ -229,7 +229,7 @@ impl<'a> Evaluator<'a> {
         Ok(if name.is_empty() {
             input.unwrap_wrapped()
         } else if name == "$" {
-            frame.lookup("$").unwrap_or(self.root_input)
+            self.root_input
         } else if let Some(value) = frame.lookup(name) {
             value
         } else if let Some((builtin_name, arity, func)) = lookup_builtin(name) {
