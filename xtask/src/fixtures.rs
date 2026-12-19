@@ -35,8 +35,11 @@ pub fn checked(path: &Path) -> Result<&Path> {
 }
 
 fn asset_name(name: &str) -> Result<&str> {
+    #[expect(
+        clippy::expect_used,
+        reason = "Importer tests compile this fixed asset name pattern"
+    )]
     static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        // PANICS: This fixed pattern is compiled by the importer tests.
         Regex::new(r"^(?-u:[\w-]+(?:\.[\w-]+)*)$").expect("valid fixture pattern")
     });
     ensure!(NAME.is_match(name), "Unsupported asset name {name:?}");
@@ -106,8 +109,11 @@ impl Plan {
         relative: &str,
     ) -> Result<()> {
         // build.rs embeds paths in Rust code and derives the test category from them.
+        #[expect(
+            clippy::expect_used,
+            reason = "Importer tests compile this fixed fixture path pattern"
+        )]
         static PATH: LazyLock<Regex> = LazyLock::new(|| {
-            // PANICS: This fixed pattern is compiled by the importer tests.
             Regex::new(r"^(?-u:[\w-]+/[\w-]+(?:\.[\w-]+)*\.json)$").expect("valid fixture pattern")
         });
         ensure!(

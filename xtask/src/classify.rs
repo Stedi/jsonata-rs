@@ -65,8 +65,11 @@ impl Builtins {
                 return Ok(implemented.then(|| name.clone()));
             }
         }
+        #[expect(
+            clippy::expect_used,
+            reason = "Importer tests compile this fixed call pattern"
+        )]
         static CALL: LazyLock<Regex> = LazyLock::new(|| {
-            // PANICS: This fixed pattern is compiled by the importer tests.
             Regex::new(r"(?s)^(?:\s|/\*.*?\*/|\()*\$(\w+)\s*\(").expect("valid fixture pattern")
         });
         let file = expression.map(fs::read_to_string).transpose()?;
