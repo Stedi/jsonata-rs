@@ -1,0 +1,16 @@
+[
+  {
+    "expr": "$pad('😀', 10000002)",
+    "code": "D2016",
+    "strictExpectedError": true
+  },
+  {
+    "expr": "$pad('x', -10000002, 'ab')",
+    "code": "D2016",
+    "strictExpectedError": true
+  },
+  {
+    "expr": "$length($pad('x', 10000001.9))",
+    "result": 10000001
+  }
+]

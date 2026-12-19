@@ -1981,33 +1981,31 @@ pub fn fn_pad<'a>(
         return Ok(Value::undefined());
     }
 
-    let str_to_pad = str_value.as_str(); // as_str returns Cow<'_, str>
-
-    let width_i64 = width_value.as_f64().round() as i64;
-    let width = width_i64.unsigned_abs() as usize;
-    let is_right_padding = width_i64 > 0; // Positive width means right padding
+    let str_to_pad = str_value.as_str();
+    let width = width_value.as_f64().trunc();
+    let pad_length = width.abs() - str_to_pad.chars().count() as f64;
+    if pad_length <= 0.0 {
+        return Ok(str_value);
+    }
+    // Check the added characters before narrowing to usize on 32-bit targets.
+    if pad_length > 10_000_000.0 {
+        return Err(Error::D2016PaddingTooLong(context.char_index, pad_length));
+    }
 
     let pad_char = args
         .get(2)
+        .filter(|v| !v.is_undefined())
         .map(|v| v.as_str())
         .filter(|c| !c.is_empty())
         .unwrap_or(Cow::Borrowed(" "));
 
-    let pad_length = width.saturating_sub(str_to_pad.chars().count());
-
-    // Early return if no padding is needed
-    if pad_length == 0 {
-        return Ok(Value::string(context.arena, &str_to_pad));
-    }
-
     let padding = pad_char
         .chars()
         .cycle()
-        .take(pad_length)
+        .take(pad_length as usize)
         .collect::<String>();
 
-    // Depending on whether it's right or left padding, append or prepend the padding
-    let result = if is_right_padding {
+    let result = if width > 0.0 {
         format!("{}{}", str_to_pad, padding)
     } else {
         format!("{}{}", padding, str_to_pad)
