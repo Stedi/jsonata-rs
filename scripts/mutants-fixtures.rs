@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SLOW_SUFFIXES: [&str; 3] = [
+const SLOW_SUFFIXES: [&str; 4] = [
     "testsuite/groups/range-operator/case021.json",
     "testsuite/groups/range-operator/case024.json",
     "testsuite/groups/flattening/large.json",
+    "customsuite/function-pad/limit.json",
 ];
 
 fn collect_fixtures(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -137,7 +138,11 @@ fn run_fixture(
         let owned_data;
         let data_opt: Option<&str> = if dataset.is_string() {
             let s = load_dataset(tests_dir, subdir, &dataset.as_str(), dataset_cache);
-            if s.is_empty() { None } else { Some(s) }
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
         } else if data.is_undefined() {
             None
         } else {
@@ -191,11 +196,9 @@ fn run_fixture(
                                 );
                             }
                         } else if case["result_re"].is_string() {
-                            let regex_pattern = regress::Regex::with_flags(
-                                case["result_re"].as_str().as_ref(),
-                                "",
-                            )
-                            .expect("Should have a valid regex expression");
+                            let regex_pattern =
+                                regress::Regex::with_flags(case["result_re"].as_str().as_ref(), "")
+                                    .expect("Should have a valid regex expression");
 
                             assert!(
                                 regex_pattern.find(&result.as_str()).is_some(),
@@ -245,9 +248,8 @@ fn run_fixture(
 
 #[test]
 fn run_all_fixtures() {
-    let tests_dir = PathBuf::from(
-        std::env::var("JSONATA_TESTS_DIR").unwrap_or_else(|_| "tests".to_string()),
-    );
+    let tests_dir =
+        PathBuf::from(std::env::var("JSONATA_TESTS_DIR").unwrap_or_else(|_| "tests".to_string()));
 
     let mut all = Vec::new();
     collect_fixtures(&tests_dir.join("testsuite"), &mut all);
