@@ -67,6 +67,7 @@ jobs:
       - name: Publish the classified fixtures
         id: publish
         if: steps.release.outputs.tag != ''
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
@@ -76,10 +77,32 @@ jobs:
           if git diff --cached --quiet; then
             exit 0
           fi
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "test: sync JSONata fixtures from $UPSTREAM_TAG"
-          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
-            push --force-with-lease="refs/heads/$UPDATE_BRANCH:" origin "HEAD:refs/heads/$UPDATE_BRANCH"
+
+          api="repos/$GITHUB_REPOSITORY/git"
+          tree=$(
+            git diff --cached --name-only -z -- tests/testsuite |
+              while IFS= read -r -d '' path; do
+                jq -cn --arg path "$path" --rawfile content "$path" \
+                  '{path: $path, mode: "100644", type: "blob", content: $content}'
+              done |
+              jq -s --arg base "$(git rev-parse 'HEAD^{tree}')" '{base_tree: $base, tree: .}' |
+              gh api "$api/trees" --input - --jq .sha
+          )
+          if [[ "$tree" != "$(git write-tree)" ]]; then
+            echo "::error::GitHub's tree differs from the staged fixtures"
+            exit 1
+          fi
+
+          # Let GitHub sign as github-actions[bot] by omitting author and committer.
+          commit=$(gh api "$api/commits" -f tree="$tree" -f "parents[]=$GITHUB_SHA" \
+            -f message="test: sync JSONata fixtures from $UPSTREAM_TAG")
+          if ! jq -e '.verification.verified == true' <<< "$commit" > /dev/null; then
+            echo "::error::GitHub could not verify the sync commit ($(jq -r '.verification.reason' <<< "$commit"))"
+            exit 1
+          fi
+
+          # Create only. A concurrent run or a maintainer may already own this branch.
+          gh api "$api/refs" -f ref="refs/heads/$UPDATE_BRANCH" -f sha="$(jq -r .sha <<< "$commit")" --silent
           echo 'published=true' >> "$GITHUB_OUTPUT"
           echo "[Update branch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$UPDATE_BRANCH)" >> "$GITHUB_STEP_SUMMARY"
 

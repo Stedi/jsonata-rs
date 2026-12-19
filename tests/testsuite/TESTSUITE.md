@@ -42,7 +42,7 @@ should be associated with.
 
 ## Sync upstream releases
 
-The **Sync upstream JSONata** workflow checks the latest stable GitHub release daily. You can also run it from the Actions tab. It publishes classified fixtures on `automation/jsonata-upstream/<tag>`, one branch per release. The run summary links to that branch.
+The **Sync upstream JSONata** workflow checks the latest stable GitHub release daily. You can also run it from the Actions tab. Once GitHub verifies the signature on the fixture commit, the workflow creates `automation/jsonata-upstream/<tag>` and links to it in the run summary. Reruns leave existing branches untouched.
 
 New cases that pass both native Rust and WASI go in `groups`. A failing case for an implemented built-in also goes in `groups`. The workflow checks the existing suite before publishing the update branch. It then runs the updated suite on both targets so failures in the new fixtures appear in the workflow run.
 
