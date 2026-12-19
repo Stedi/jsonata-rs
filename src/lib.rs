@@ -771,7 +771,7 @@ mod tests {
         }
         let explicit = JsonAta::new("$length(23)", &arena)?;
         assert!(matches!(
-            explicit.evaluate(Some("'abc'"), None),
+            explicit.evaluate(Some("\"abc\""), None),
             Err(Error::T0410ArgumentNotValid(_, 1, _))
         ));
         Ok(())
