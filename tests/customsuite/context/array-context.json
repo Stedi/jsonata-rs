@@ -1,0 +1,63 @@
+[
+    {
+        "comment": "$keys() on unwrapped array context",
+        "expr": "[[{\"a\": 1}, {\"b\": 2}]].$keys()",
+        "data": {},
+        "bindings": {},
+        "result": ["a", "b"]
+    },
+    {
+        "comment": "$merge() on unwrapped array context",
+        "expr": "[[{\"a\": 1}, {\"b\": 2}]].$merge()",
+        "data": {},
+        "bindings": {},
+        "result": {
+            "a": 1,
+            "b": 2
+        }
+    },
+    {
+        "comment": "$string() on unwrapped array context",
+        "expr": "[[1, 2]].$string()",
+        "data": {},
+        "bindings": {},
+        "result": "[1,2]"
+    },
+    {
+        "comment": "$string() on empty unwrapped array context",
+        "expr": "[[]].$string()",
+        "data": {},
+        "bindings": {},
+        "result": "[]"
+    },
+    {
+        "comment": "$keys() on top-level wrapped array input",
+        "expr": "$keys()",
+        "data": [
+            {"a": 1},
+            {"b": 2}
+        ],
+        "bindings": {},
+        "result": ["a", "b"]
+    },
+    {
+        "comment": "$merge() on top-level wrapped array input",
+        "expr": "$merge()",
+        "data": [
+            {"a": 1},
+            {"b": 2}
+        ],
+        "bindings": {},
+        "result": {
+            "a": 1,
+            "b": 2
+        }
+    },
+    {
+        "comment": "$string() on top-level wrapped array input",
+        "expr": "$string()",
+        "data": [1, 2],
+        "bindings": {},
+        "result": "[1,2]"
+    }
+]
