@@ -105,6 +105,73 @@ pub struct FunctionContext<'a, 'e> {
     pub arena: &'a Bump,
 }
 
+pub(crate) type NativeFn<'a> =
+    fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>;
+
+pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, NativeFn<'a>)> {
+    Some(match name {
+        "abs" => ("abs", 1, fn_abs),
+        "append" => ("append", 2, fn_append),
+        "assert" => ("assert", 2, fn_assert),
+        "average" => ("average", 1, fn_average),
+        "base64decode" => ("base64decode", 1, fn_base64_decode),
+        "base64encode" => ("base64encode", 1, fn_base64_encode),
+        "boolean" => ("boolean", 1, fn_boolean),
+        "ceil" => ("ceil", 1, fn_ceil),
+        "contains" => ("contains", 2, fn_contains),
+        "count" => ("count", 1, fn_count),
+        "distinct" => ("distinct", 1, fn_distinct),
+        "each" => ("each", 2, fn_each),
+        "error" => ("error", 1, fn_error),
+        "eval" => ("eval", 2, fn_eval),
+        "exists" => ("exists", 1, fn_exists),
+        "fromMillis" => ("fromMillis", 3, from_millis),
+        "toMillis" => ("toMillis", 2, to_millis),
+        "single" => ("single", 2, single),
+        "filter" => ("filter", 2, fn_filter),
+        "floor" => ("floor", 1, fn_floor),
+        "formatBase" => ("formatBase", 2, fn_format_base),
+        "formatNumber" => ("formatNumber", 3, fn_format_number),
+        "join" => ("join", 2, fn_join),
+        "keys" => ("keys", 1, fn_keys),
+        "length" => ("length", 1, fn_length),
+        "lookup" => ("lookup", 2, fn_lookup),
+        "lowercase" => ("lowercase", 1, fn_lowercase),
+        "map" => ("map", 2, fn_map),
+        "match" => ("match", 2, fn_match),
+        "max" => ("max", 1, fn_max),
+        "merge" => ("merge", 1, fn_merge),
+        "min" => ("min", 1, fn_min),
+        "not" => ("not", 1, fn_not),
+        "now" => ("now", 2, fn_now),
+        "number" => ("number", 1, fn_number),
+        "pad" => ("pad", 2, fn_pad),
+        "power" => ("power", 2, fn_power),
+        "random" => ("random", 0, fn_random),
+        "reduce" => ("reduce", 3, fn_reduce),
+        "replace" => ("replace", 4, fn_replace),
+        "reverse" => ("reverse", 1, fn_reverse),
+        "round" => ("round", 2, fn_round),
+        "shuffle" => ("shuffle", 1, fn_shuffle),
+        "sort" => ("sort", 2, fn_sort),
+        "split" => ("split", 3, fn_split),
+        "spread" => ("spread", 1, fn_spread),
+        "sqrt" => ("sqrt", 1, fn_sqrt),
+        "string" => ("string", 1, fn_string),
+        "substring" => ("substring", 3, fn_substring),
+        "substringBefore" => ("substringBefore", 2, fn_substring_before),
+        "substringAfter" => ("substringAfter", 2, fn_substring_after),
+        "sum" => ("sum", 1, fn_sum),
+        "trim" => ("trim", 1, fn_trim),
+        "type" => ("type", 1, fn_type),
+        "uppercase" => ("uppercase", 1, fn_uppercase),
+        "zip" => ("zip", 1, fn_zip),
+        "millis" => ("millis", 0, fn_millis),
+        "uuid" => ("uuid", 0, fn_uuid),
+        _ => return None,
+    })
+}
+
 #[allow(clippy::needless_lifetimes)]
 impl<'a, 'e> FunctionContext<'a, 'e> {
     pub fn evaluate_function(
