@@ -67,6 +67,19 @@ macro_rules! assert_arg {
     };
 }
 
+/// The string argument at a 1-based index, or `None` when it's omitted or undefined.
+macro_rules! optional_string_arg {
+    ($context:ident, $args:ident, $index:literal) => {
+        match $args.get($index - 1) {
+            Some(arg) if !arg.is_undefined() => {
+                assert_arg!(arg.is_string(), $context, $index);
+                Some(arg.as_str())
+            }
+            _ => None,
+        }
+    };
+}
+
 macro_rules! assert_array_of_type {
     ($condition:expr, $context:ident, $index:literal, $t:literal) => {
         if !($condition) {
@@ -1186,21 +1199,15 @@ pub fn fn_now<'a>(
         _ => return Ok(Value::string(context.arena, "")),
     };
 
-    if picture.is_empty() && timezone.is_empty() {
-        return Ok(Value::string(
-            context.arena,
-            &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        ));
-    }
-
     let offset = if timezone.is_empty() {
         Utc.fix()
     } else {
         datetime::parse_timezone_offset(&timezone)
             .ok_or_else(|| Error::T0410ArgumentNotValid(2, 1, context.name.to_string()))?
     };
-    let formatted =
-        datetime::format_date(now.timestamp_millis() as f64, Some(&picture), Some(offset))?;
+    // Without a picture or a timezone, the default picture is ISO 8601.
+    let picture = (!picture.is_empty() || !timezone.is_empty()).then_some(&*picture);
+    let formatted = datetime::format_date(now.timestamp_millis() as f64, picture, Some(offset))?;
     Ok(Value::string(context.arena, &formatted))
 }
 
@@ -1229,19 +1236,10 @@ pub fn from_millis<'a>(
         return Ok(Value::undefined());
     }
     assert_arg!(millis.is_number(), context, 1);
-    let picture = match args.get(1) {
-        Some(p) if !p.is_undefined() => {
-            assert_arg!(p.is_string(), context, 2);
-            Some(p.as_str())
-        }
-        _ => None,
-    };
-    let offset = match args.get(2) {
-        Some(zone) if !zone.is_undefined() => {
-            assert_arg!(zone.is_string(), context, 3);
-            datetime::parse_timezone_offset(&zone.as_str())
-        }
-        _ => Some(Utc.fix()),
+    let picture = optional_string_arg!(context, args, 2);
+    let offset = match optional_string_arg!(context, args, 3) {
+        Some(zone) => datetime::parse_timezone_offset(&zone),
+        None => Some(Utc.fix()),
     };
     let formatted = datetime::format_date(millis.as_f64(), picture.as_deref(), offset)?;
     Ok(Value::string(context.arena, &formatted))
@@ -1285,13 +1283,7 @@ pub fn to_millis<'a>(
         return Ok(Value::undefined());
     }
     assert_arg!(timestamp.is_string(), context, 1);
-    let picture = match args.get(1) {
-        Some(p) if !p.is_undefined() => {
-            assert_arg!(p.is_string(), context, 2);
-            Some(p.as_str())
-        }
-        _ => None,
-    };
+    let picture = optional_string_arg!(context, args, 2);
     match datetime::to_millis(&timestamp.as_str(), picture.as_deref())? {
         Some(millis) => Ok(Value::number(context.arena, millis as f64)),
         None => Ok(Value::undefined()),

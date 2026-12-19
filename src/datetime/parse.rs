@@ -1,7 +1,8 @@
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use std::collections::HashMap;
+use hashbrown::HashMap;
+use std::sync::LazyLock;
 
-use super::{numbers, picture, Date, Field, Part, Presentation, DAYS, MONTHS};
+use super::{numbers, picture, Date, Field, Part, Presentation};
 use crate::{Error, Result};
 
 pub fn to_millis(text: &str, pattern: Option<&str>) -> Result<Option<i64>> {
@@ -15,12 +16,18 @@ pub fn to_millis(text: &str, pattern: Option<&str>) -> Result<Option<i64>> {
     let length = text.encode_utf16().count();
     let limit = length.min(1_000_000 / (length + 1));
     let parts = picture(pattern, limit)?;
-    if parts.is_empty() || parts.len() > limit {
-        return Ok(None);
+    if let Some(era) = parts.iter().find_map(|p| match p {
+        Part::Field(f) if matches!(f.component, 'C' | 'E') => Some(f.component),
+        _ => None,
+    }) {
+        return Err(Error::D3133PictureStringNameModifierError(era.to_string()));
     }
-    if parts
-        .iter()
-        .any(|p| matches!(p, Part::Literal(s) if s.encode_utf16().count() > length))
+    // `picture` keeps one part more than the limit, so this detects crossing it.
+    if parts.is_empty()
+        || parts.len() > limit
+        || parts
+            .iter()
+            .any(|p| matches!(p, Part::Literal(s) if s.encode_utf16().count() > length))
     {
         return Ok(None);
     }
@@ -111,8 +118,9 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
                 Some(number) => {
                     fields.insert(field.component, number);
                 }
-                // An unrecognized period leaves a gap in a 12-hour time.
-                None if field.component == 'P' => {}
+                // An unrecognized name is a missing component, which is an
+                // error unless the components after it are missing as well.
+                None if field.component == 'P' || field.presentation == Presentation::Name => {}
                 None => return None,
             }
         }
@@ -154,18 +162,21 @@ fn advance(literal: &[u8], prefix: &[usize], mut matched: usize, ch: u8) -> usiz
 }
 
 fn match_words(text: &[u8], row: &mut [usize], next: &[usize]) {
-    let mut by_initial: [Vec<&[u8]>; 128] = std::array::from_fn(|_| Vec::new());
-    for word in numbers::tokens().map(|(s, _)| s).chain([" ", ",", "-"]) {
-        if let Some(words) = word
-            .bytes()
-            .next()
-            .and_then(|ch| by_initial.get_mut(usize::from(ch)))
-        {
-            words.push(word.as_bytes());
+    static BY_INITIAL: LazyLock<[Vec<&[u8]>; 128]> = LazyLock::new(|| {
+        let mut by_initial: [Vec<&[u8]>; 128] = std::array::from_fn(|_| Vec::new());
+        for word in numbers::tokens().map(|(s, _)| s).chain([" ", ",", "-"]) {
+            if let Some(words) = word
+                .bytes()
+                .next()
+                .and_then(|ch| by_initial.get_mut(usize::from(ch)))
+            {
+                words.push(word.as_bytes());
+            }
         }
-    }
+        by_initial
+    });
     for (i, &initial) in text.iter().enumerate().rev() {
-        let Some(words) = by_initial.get(usize::from(initial)) else {
+        let Some(words) = BY_INITIAL.get(usize::from(initial)) else {
             continue;
         };
         let (_, suffix) = text.split_at(i);
@@ -196,21 +207,22 @@ impl Field {
             self.match_zone(bytes, adjacent, row, next);
             return;
         }
-        // Fractions are parsed as digits even for a non-decimal presentation.
-        let kind = if self.component == 'f' {
-            &Presentation::Decimal
-        } else {
-            &self.presentation
+        // Fractions are parsed as digits and periods as names, whatever their
+        // presentation.
+        let kind = match self.component {
+            'f' => Presentation::Decimal,
+            'P' => Presentation::Name,
+            _ => self.presentation,
         };
-        if *kind == Presentation::Words {
+        if kind == Presentation::Words {
             match_words(bytes, row, next);
             return;
         }
         let fixed = adjacent
-            && *kind == Presentation::Decimal
+            && kind == Presentation::Decimal
             && (self.component != 'f'
                 || (self.presentation == Presentation::Decimal && self.max == Some(self.min)));
-        let ordinal = self.modifier == Some('o') && *kind == Presentation::Decimal;
+        let ordinal = self.modifier == Some('o') && kind == Presentation::Decimal;
         let mut run_end = bytes.len();
         for (i, &byte) in bytes.iter().enumerate().rev() {
             let valid = match kind {
@@ -244,7 +256,14 @@ impl Field {
 
     fn match_zone(&self, text: &[u8], adjacent: bool, row: &mut [usize], next: &[usize]) {
         let prefix = if self.component == 'z' { "gmt" } else { "" };
-        let separator = self.separator.map(|(_, ch)| canonical(&ch.to_string()));
+        let separator = self.zone_separator();
+        // A picture with a separator needs it, one without accepts hours alone,
+        // hours and minutes run together, or the default colon.
+        let bare = separator.is_none();
+        let sep = separator.as_deref().unwrap_or(":");
+        let compact = bare && self.min > 2;
+        let max = if compact { 4 } else { 2 };
+        let exact = adjacent && bare && matches!(self.min, 2 | 4);
         for (i, (&byte, cell)) in text.iter().zip(row).enumerate() {
             if self.modifier == Some('t') && byte == b'z' && matches!(next.get(i + 1), Some(1..)) {
                 *cell = i + 1;
@@ -257,8 +276,6 @@ impl Field {
                 continue;
             }
             let start = sign + 1;
-            let compact = separator.is_none() && self.min > 2;
-            let max = if compact { 4 } else { 2 };
             for len in (1..=max).rev() {
                 let end = start + len;
                 if !text
@@ -267,10 +284,9 @@ impl Field {
                 {
                     continue;
                 }
-                if adjacent && separator.is_none() && matches!(self.min, 2 | 4) && len != self.min {
+                if exact && len != self.min {
                     continue;
                 }
-                let sep = separator.as_deref().unwrap_or(":");
                 let after = end + sep.len();
                 if !compact
                     && text.split_at(end).1.starts_with(sep.as_bytes())
@@ -282,12 +298,19 @@ impl Field {
                     *cell = after + 2;
                     break;
                 }
-                if separator.is_none() && matches!(next.get(end), Some(1..)) {
+                if bare && matches!(next.get(end), Some(1..)) {
                     *cell = end;
                     break;
                 }
             }
         }
+    }
+
+    // The separator between a timezone's hours and minutes, as it appears in
+    // the canonical text.
+    fn zone_separator(&self) -> Option<String> {
+        let &(_, ch) = self.separators.last()?;
+        Some(canonical(ch.encode_utf8(&mut [0; 4])))
     }
 
     fn parse(&self, value: &str) -> Option<i32> {
@@ -303,10 +326,9 @@ impl Field {
                 let value = value.strip_prefix("gmt").unwrap_or(value);
                 let sign = if value.starts_with('-') { -1 } else { 1 };
                 let digits = &value[1..];
-                let separator = self
-                    .separator
-                    .map_or_else(|| ":".to_owned(), |(_, ch)| canonical(&ch.to_string()));
-                let (hours, minutes) = if let Some(pair) = digits.split_once(&separator) {
+                let separator = self.zone_separator();
+                let separator = separator.as_deref().unwrap_or(":");
+                let (hours, minutes) = if let Some(pair) = digits.split_once(separator) {
                     pair
                 } else if let Some(split) = digits.len().checked_sub(2).filter(|&n| n > 0) {
                     digits.split_at(split)
@@ -316,6 +338,13 @@ impl Field {
                 return Some(
                     sign * (hours.parse::<i32>().ok()? * 60 + minutes.parse::<i32>().ok()?),
                 );
+            }
+            'P' => {
+                return match value {
+                    "am" => Some(0),
+                    "pm" => Some(1),
+                    _ => None,
+                }
             }
             _ => {}
         }
@@ -328,32 +357,13 @@ impl Field {
                 };
                 digits.parse().ok()
             }
-            Presentation::Letters => value.bytes().try_fold(0i32, |n, b| {
-                n.checked_mul(26)?.checked_add(i32::from(b - b'a' + 1))
-            }),
+            Presentation::Letters => numbers::parse_letters(value),
             Presentation::Roman => numbers::parse_roman(value),
             Presentation::Words => numbers::parse_words(value),
-            Presentation::Name => {
-                let names: &[&str] = match self.component {
-                    'M' | 'x' => &MONTHS,
-                    'F' => &DAYS,
-                    'P' => {
-                        return match value {
-                            "am" => Some(0),
-                            "pm" => Some(1),
-                            _ => None,
-                        }
-                    }
-                    _ => return None,
-                };
-                names
-                    .iter()
-                    .position(|name| {
-                        name[..name.len().min(self.max.unwrap_or(name.len()))]
-                            .eq_ignore_ascii_case(value)
-                    })
-                    .map(|index| index as i32 + 1)
-            }
+            Presentation::Name => self
+                .names()
+                .position(|name| name.eq_ignore_ascii_case(value))
+                .map(|index| index as i32 + 1),
         }
     }
 }

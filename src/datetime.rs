@@ -16,7 +16,7 @@ enum Part<'a> {
     Field(Field),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Presentation {
     Decimal,
     Name,
@@ -33,7 +33,8 @@ struct Field {
     min: usize,
     max: Option<usize>,
     zero: char,
-    separator: Option<(usize, char)>,
+    /// Grouping separators with the number of digits to their right, rightmost first.
+    separators: Vec<(usize, char)>,
 }
 
 fn width(value: &str) -> Result<Option<usize>> {
@@ -68,11 +69,8 @@ impl Field {
             Some((p, w)) => (p, Some(w)),
             None => (chars.as_str(), None),
         };
-        let (min_width, mut max) = match widths {
-            Some(w) => match w.split_once('-') {
-                Some((a, b)) => (width(a)?, width(b)?),
-                None => (width(w)?, None),
-            },
+        let (min_width, mut max) = match widths.map(|w| w.split_once('-').unwrap_or((w, "*"))) {
+            Some((a, b)) => (width(a)?, width(b)?),
             None => (None, None),
         };
         let mut modifier = None;
@@ -93,7 +91,7 @@ impl Field {
         let mut mandatory = 0;
         let mut optional = 0;
         let mut zero = '0';
-        let mut separator = None;
+        let mut separators = Vec::new();
         if presentation == Presentation::Decimal {
             for ch in pattern.chars().rev() {
                 if let Some(base) = numbers::digit_zero(ch) {
@@ -105,12 +103,12 @@ impl Field {
                 } else if ch == '#' {
                     optional += 1;
                 } else {
-                    separator = Some((mandatory + optional, ch));
+                    separators.push((mandatory + optional, ch));
                 }
             }
-        }
-        if presentation == Presentation::Decimal && mandatory == 0 && component != 'f' {
-            return Err(Error::D3130UnsupportedSequence(pattern.to_owned()));
+            if mandatory == 0 && component != 'f' {
+                return Err(Error::D3130UnsupportedSequence(pattern.to_owned()));
+            }
         }
         let mut min = mandatory.max(min_width.unwrap_or(0));
         if component == 'f' {
@@ -123,10 +121,10 @@ impl Field {
         } else if component == 'Y' {
             if let Some(n) = max {
                 min = n;
-            } else if separator.is_some() {
+            } else if !separators.is_empty() {
                 // Grouped years retain all significant digits, including years before 1000.
                 min = min_width.unwrap_or(1);
-            } else if min + optional >= 2 {
+            } else if presentation == Presentation::Decimal && min + optional >= 2 {
                 max = Some(min + optional);
             }
         }
@@ -138,8 +136,33 @@ impl Field {
             min,
             max,
             zero,
-            separator,
+            separators,
         })
+    }
+
+    /// The spacing of the separators when they repeat: all the same character,
+    /// at every multiple of one interval, as in `#,###,##0`.
+    fn regular_interval(&self) -> Option<usize> {
+        let &(interval, ch) = self.separators.first()?;
+        let regular = interval > 0
+            && self
+                .separators
+                .iter()
+                .enumerate()
+                .all(|(i, &s)| s == ((i + 1) * interval, ch));
+        regular.then_some(interval)
+    }
+
+    /// The month or day names of a name field, cut to the field's maximum width.
+    fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let names: &[&str] = match self.component {
+            'M' | 'x' => &MONTHS,
+            'F' => &DAYS,
+            _ => &[],
+        };
+        names
+            .iter()
+            .map(|name| self.max.and_then(|max| name.get(..max)).unwrap_or(name))
     }
 }
 
