@@ -1,0 +1,5 @@
+{
+  "comment": "Offsets are UTF-16 code units, including earlier matches and the text between them",
+  "expr": "$match('é😀a--a', /a/).index",
+  "result": [3, 6]
+}
