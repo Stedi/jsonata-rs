@@ -1582,6 +1582,20 @@ pub fn fn_sort<'a, 'e>(
             Ok(result.is_truthy())
         })?
     } else {
+        let mut all_valid_numbers = true;
+        let mut all_strings = true;
+        for item in &unsorted {
+            if !item.is_valid_number()? {
+                all_valid_numbers = false;
+            }
+            if !item.is_string() {
+                all_strings = false;
+            }
+        }
+        if !all_valid_numbers && !all_strings {
+            return Err(Error::D3070InvalidDefaultSort(context.char_index));
+        }
+
         merge_sort(
             unsorted,
             &|a: &'a Value<'a>, b: &'a Value<'a>| match (a, b) {
