@@ -520,13 +520,18 @@ pub fn fn_lowercase<'a>(
     })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
 pub fn fn_type<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 1);
-    max_args!(context, args, 1);
-    let name = match args[0] {
+    let [value] = args else {
+        bad_arg!(context, 1);
+    };
+    let name = match value {
         Value::Undefined => return Ok(Value::undefined()),
         Value::Null => "null",
         Value::Number(_) => "number",
