@@ -70,7 +70,7 @@ impl Expression {
     ) -> Result<&'a Value<'a>> {
         let input = wrap_root_input(arena, input);
         let evaluator = Evaluator::new(arena, input, max_depth, time_limit);
-        let frame = Frame::new();
+        let frame = Frame::new_in(arena);
         evaluator.evaluate(&self.ast, input, &frame)
     }
 
@@ -87,7 +87,7 @@ impl Expression {
     pub fn bind<'a>(&'a self, arena: &'a Bump) -> JsonAta<'a> {
         JsonAta {
             ast: AstRef::Borrowed(&self.ast),
-            frame: Frame::new(),
+            frame: Frame::new_in(arena),
             arena,
         }
     }
@@ -121,7 +121,7 @@ impl<'a> JsonAta<'a> {
     pub fn new(expr: &str, arena: &'a Bump) -> Result<JsonAta<'a>> {
         Ok(Self {
             ast: AstRef::Owned(Box::new(parser::parse(expr)?)),
-            frame: Frame::new(),
+            frame: Frame::new_in(arena),
             arena,
         })
     }

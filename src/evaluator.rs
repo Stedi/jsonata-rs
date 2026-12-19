@@ -6,10 +6,12 @@ use frame::Frame;
 use functions::*;
 use value::{ArrayFlags, Value};
 
-use bumpalo::collections::Vec as BumpVec;
+use bumpalo::collections::{String as BumpString, Vec as BumpVec};
 use bumpalo::Bump;
+use hashbrown::hash_map::Entry as HashEntry;
+use hashbrown::{DefaultHashBuilder, HashMap as ArenaHashMap};
 use std::cell::RefCell;
-use std::collections::{hash_map, HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -75,7 +77,7 @@ impl<'a> Evaluator<'a> {
             name,
             char_index,
             input,
-            frame: frame.clone(),
+            frame: *frame,
             arena: self.arena,
             evaluator: self,
         }
@@ -129,12 +131,8 @@ impl<'a> Evaluator<'a> {
                 ref falsy,
             } => self.evaluate_ternary(cond, truthy, falsy.as_deref(), input, frame)?,
             AstKind::Path(ref steps) => self.evaluate_path(node, steps, input, frame)?,
-            AstKind::Name(ref name) => fn_lookup_internal(
-                self.fn_context("lookup", node.char_index, input, frame),
-                input,
-                name,
-            ),
-            AstKind::Lambda { .. } => Value::lambda(self.arena, node, input, frame.clone()),
+            AstKind::Name(ref name) => fn_lookup_internal(self.arena, input, name),
+            AstKind::Lambda { .. } => Value::lambda(self.arena, node, input, *frame),
             AstKind::Function {
                 ref proc,
                 ref args,
@@ -236,7 +234,7 @@ impl<'a> Evaluator<'a> {
         } else if let Some(value) = frame.lookup(name) {
             value
         } else if let Some((builtin_name, arity, func)) = lookup_builtin(name) {
-            Value::nativefn(self.arena, builtin_name, arity, func)
+            Value::nativefn_static(self.arena, builtin_name, arity, func)
         } else {
             Value::undefined()
         })
@@ -299,7 +297,8 @@ impl<'a> Evaluator<'a> {
             pub index: usize,
         }
 
-        let mut groups: HashMap<String, Group> = HashMap::new();
+        let mut groups: ArenaHashMap<&'a str, Group<'a>, DefaultHashBuilder, &'a Bump> =
+            ArenaHashMap::with_capacity_in(object.len(), self.arena);
         let reduce = input.has_flags(ArrayFlags::TUPLE_STREAM);
 
         let input = if input.is_array() && input.is_empty() && !reduce {
@@ -330,34 +329,32 @@ impl<'a> Evaluator<'a> {
                 if key.is_undefined() {
                     continue;
                 }
-                if !key.is_string() {
-                    return Err(Error::T1003NonStringKey(char_index, key.to_string()));
-                }
+                let key_str = match key {
+                    Value::String(ref s) => s.as_str(),
+                    _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
+                };
 
-                let key = key.as_str();
-
-                match groups.entry(key.to_string()) {
-                    hash_map::Entry::Occupied(mut entry) => {
+                match groups.entry(key_str) {
+                    HashEntry::Occupied(mut entry) => {
                         let group = entry.get_mut();
                         if group.index != index {
-                            return Err(Error::D1009MultipleKeys(char_index, key.to_string()));
+                            return Err(Error::D1009MultipleKeys(char_index, key_str.to_string()));
                         }
                         group.data = fn_append(
                             self.fn_context("append", char_index, input, frame),
                             &[group.data, item],
                         )?;
                     }
-                    hash_map::Entry::Vacant(entry) => {
+                    HashEntry::Vacant(entry) => {
                         entry.insert(Group { data: item, index });
                     }
                 };
             }
         }
 
-        let result = Value::object(self.arena);
+        let result = Value::object_with_capacity(self.arena, groups.len());
 
-        for key in groups.keys() {
-            let group = groups.get(key).unwrap();
+        for (key, group) in groups {
             let value = if reduce {
                 let tuple = self.reduce_tuple_stream(char_index, group.data, input, frame)?;
                 let context = &tuple["@"];
@@ -571,26 +568,40 @@ impl<'a> Evaluator<'a> {
 
             BinaryOp::Concat => {
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
-                let mut result = String::new();
-                if !lhs.is_undefined() {
-                    result.push_str(
-                        &fn_string(
-                            self.fn_context("string", node.char_index, input, frame),
-                            &[lhs],
-                        )?
-                        .as_str(),
-                    );
+                let lhs_str = if lhs.is_undefined() {
+                    None
+                } else if lhs.is_string() {
+                    Some(lhs)
+                } else {
+                    Some(fn_string(
+                        self.fn_context("string", node.char_index, input, frame),
+                        &[lhs],
+                    )?)
+                };
+                let rhs_str = if rhs.is_undefined() {
+                    None
+                } else if rhs.is_string() {
+                    Some(rhs)
+                } else {
+                    Some(fn_string(
+                        self.fn_context("string", node.char_index, input, frame),
+                        &[rhs],
+                    )?)
+                };
+                match (lhs_str, rhs_str) {
+                    (Some(l), Some(r)) => {
+                        let ls = l.as_str();
+                        let rs = r.as_str();
+                        let mut result =
+                            BumpString::with_capacity_in(ls.len() + rs.len(), self.arena);
+                        result.push_str(&ls);
+                        result.push_str(&rs);
+                        Ok(self.arena.alloc(Value::String(result)))
+                    }
+                    (Some(l), None) => Ok(l),
+                    (None, Some(r)) => Ok(r),
+                    (None, None) => Ok(Value::string(self.arena, "")),
                 }
-                if !rhs.is_undefined() {
-                    result.push_str(
-                        &fn_string(
-                            self.fn_context("string", node.char_index, input, frame),
-                            &[rhs],
-                        )?
-                        .as_str(),
-                    );
-                }
-                Ok(Value::string(self.arena, &result))
             }
 
             BinaryOp::And => Ok(Value::bool(
@@ -700,19 +711,13 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
-        // Turn the input into an array if it's not already.
-        //
-        // If the first step is a variable reference, then the path is absolute rather than
-        // relative.
-        let mut input = if input.is_array() && !matches!(steps[0].kind, AstKind::Var(..)) {
-            input
-        } else {
-            Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
-        };
+        let mut input = input;
+        let first_step_is_var = matches!(steps[0].kind, AstKind::Var(..));
 
         let mut result = Value::undefined();
         let mut is_tuple_stream = false;
         let mut tuple_bindings = Value::undefined();
+        let last_step_index = steps.len() - 1;
 
         for (step_index, step) in steps.iter().enumerate() {
             // If any step is marked as a tuple, then we have to deal with a tuple stream
@@ -723,11 +728,29 @@ impl<'a> Evaluator<'a> {
             // If the first step is an explicit array constructor, then just evaluate that
             // (i.e. don't iterate over a context array)
             if step_index == 0 && step.cons_array {
-                result = self.evaluate(step, input, frame)?;
+                let step_input = if input.is_array() {
+                    input
+                } else {
+                    Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
+                };
+                result = self.evaluate(step, step_input, frame)?;
             } else if is_tuple_stream {
-                tuple_bindings = self.evaluate_tuple_step(step, input, tuple_bindings, frame)?;
+                let step_input = if tuple_bindings.is_undefined()
+                    && (!input.is_array() || (step_index == 0 && first_step_is_var))
+                {
+                    Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
+                } else {
+                    input
+                };
+                tuple_bindings =
+                    self.evaluate_tuple_step(step, step_input, tuple_bindings, frame)?;
             } else {
-                result = self.evaluate_step(step, input, frame, step_index == steps.len() - 1)?;
+                let last_step = step_index == last_step_index;
+                let next_is_sort =
+                    !last_step && matches!(steps[step_index + 1].kind, AstKind::Sort(..));
+                let single_item = step_index == 0 && first_step_is_var;
+                result =
+                    self.evaluate_step(step, input, frame, last_step, next_is_sort, single_item)?;
             }
 
             // If any step results in undefined or an empty array, we can break out as
@@ -758,18 +781,32 @@ impl<'a> Evaluator<'a> {
         }
 
         if node.keep_singleton_array {
-            if let Value::Array(_, flags) = result {
-                if flags.contains(ArrayFlags::CONS) && !flags.contains(ArrayFlags::SEQUENCE) {
+            if !result.is_undefined() {
+                if let Value::Array(_, flags) = result {
+                    if flags.contains(ArrayFlags::CONS) && !flags.contains(ArrayFlags::SEQUENCE) {
+                        result = Value::wrap_in_array(
+                            self.arena,
+                            result,
+                            ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON),
+                        );
+                    } else {
+                        result = result
+                            .clone_array_with_flags(self.arena, flags.union(ArrayFlags::SINGLETON));
+                    }
+                } else {
                     result = Value::wrap_in_array(
                         self.arena,
                         result,
-                        ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON),
+                        ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
                     );
-                } else {
-                    result = result
-                        .clone_array_with_flags(self.arena, flags.union(ArrayFlags::SINGLETON));
                 }
             }
+        } else if node.keep_array && !result.is_undefined() && !result.is_array() {
+            result = Value::wrap_in_array(
+                self.arena,
+                result,
+                ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
+            );
         }
 
         if let Some((char_index, ref object)) = node.group_by {
@@ -794,20 +831,43 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: &Frame<'a>,
         last_step: bool,
+        next_is_sort: bool,
+        single_item: bool,
     ) -> Result<&'a Value<'a>> {
         if let AstKind::Sort(ref sort_terms) = step.kind {
-            let mut result = self.evaluate_sort(step.char_index, sort_terms, input, frame)?;
+            let sort_input = if !input.is_array() {
+                Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
+            } else {
+                input
+            };
+            let mut result = self.evaluate_sort(step.char_index, sort_terms, sort_input, frame)?;
             if let Some(ref stages) = step.stages {
                 result = self.evaluate_stages(stages, result, frame)?;
             }
             return Ok(result);
         }
 
-        if !input.is_array() {
-            return Ok(Value::array(self.arena, ArrayFlags::SEQUENCE));
+        if single_item || !input.is_array() {
+            return self.evaluate_step_single(step, input, frame, last_step, next_is_sort);
         }
 
-        let mut result: Vec<&'a Value<'a>> = Vec::new();
+        let input_len = input.len();
+        if input_len == 0 {
+            return Ok(Value::undefined());
+        }
+        if input_len == 1 {
+            return self.evaluate_step_single(
+                step,
+                input.get_member(0),
+                frame,
+                last_step,
+                next_is_sort,
+            );
+        }
+
+        let mut result: BumpVec<'a, &'a Value<'a>> =
+            BumpVec::with_capacity_in(input_len, self.arena);
+        let mut needs_flatten = false;
 
         // Evaluate the step on each member of the input
         for (item_index, item) in input.members().enumerate() {
@@ -826,6 +886,9 @@ impl<'a> Evaluator<'a> {
             }
 
             if !item_result.is_undefined() {
+                if item_result.is_array() && !item_result.has_flags(ArrayFlags::CONS) {
+                    needs_flatten = true;
+                }
                 result.push(item_result);
             }
         }
@@ -836,7 +899,11 @@ impl<'a> Evaluator<'a> {
                 && result[0].is_array()
                 && !result[0].has_flags(ArrayFlags::SEQUENCE)
             {
-                result.remove(0)
+                result[0]
+            } else if result.is_empty() {
+                Value::undefined()
+            } else if !needs_flatten {
+                Value::array_from(self.arena, result, ArrayFlags::SEQUENCE)
             } else {
                 // Flatten the result sequence
                 let result_sequence =
@@ -854,6 +921,65 @@ impl<'a> Evaluator<'a> {
                 result_sequence
             },
         )
+    }
+
+    fn evaluate_step_single(
+        &self,
+        step: &Ast,
+        item: &'a Value<'a>,
+        frame: &Frame<'a>,
+        last_step: bool,
+        next_is_sort: bool,
+    ) -> Result<&'a Value<'a>> {
+        if let Some(ref index_var) = step.index {
+            frame.bind(index_var, Value::number(self.arena, 0.0));
+        }
+
+        let mut item_result = self.evaluate(step, item, frame)?;
+
+        if let Some(ref stages) = step.stages {
+            for stage in stages {
+                if let AstKind::Filter(ref expr) = stage.kind {
+                    item_result = self.evaluate_filter(expr, item_result, frame)?;
+                }
+            }
+        }
+
+        if item_result.is_undefined() || !item_result.is_array() {
+            return Ok(item_result);
+        }
+
+        if last_step && !item_result.has_flags(ArrayFlags::SEQUENCE) {
+            return Ok(item_result);
+        }
+
+        if item_result.has_flags(ArrayFlags::CONS) {
+            return Ok(Value::wrap_in_array(
+                self.arena,
+                item_result,
+                ArrayFlags::SEQUENCE,
+            ));
+        }
+
+        if item_result.is_empty() {
+            return Ok(Value::undefined());
+        }
+
+        if matches!(
+            item_result,
+            Value::Array(_, flags)
+                if *flags == ArrayFlags::SEQUENCE
+                    || (*flags == ArrayFlags::empty() && !last_step && !next_is_sort)
+        ) {
+            return Ok(item_result);
+        }
+
+        let result_sequence =
+            Value::array_with_capacity(self.arena, item_result.len(), ArrayFlags::SEQUENCE);
+        for member in item_result.members() {
+            result_sequence.push(member);
+        }
+        Ok(result_sequence)
     }
 
     fn evaluate_tuple_step(
@@ -970,7 +1096,8 @@ impl<'a> Evaluator<'a> {
             ));
         }
 
-        let unsorted = input.members().collect::<Vec<&'a Value<'a>>>();
+        let mut items = BumpVec::with_capacity_in(input.len(), self.arena);
+        items.extend(input.members());
         let is_tuple_sort = input.has_flags(ArrayFlags::TUPLE_STREAM);
 
         let comp = |a: &'a Value<'a>, b: &'a Value<'a>| {
@@ -1048,11 +1175,8 @@ impl<'a> Evaluator<'a> {
             Ok(result == 1)
         };
 
-        let sorted = merge_sort(unsorted, &comp)?;
-        let result = Value::array_with_capacity(self.arena, sorted.len(), input.get_flags());
-        sorted.iter().for_each(|member| result.push(member));
-
-        Ok(result)
+        merge_sort(self.arena, &mut items, &comp)?;
+        Ok(Value::array_from(self.arena, items, input.get_flags()))
     }
 
     fn evaluate_stages(
@@ -1135,7 +1259,7 @@ impl<'a> Evaluator<'a> {
             }
             _ => {
                 for (item_index, item) in input.members().enumerate() {
-                    let mut index = if input.has_flags(ArrayFlags::TUPLE_STREAM) {
+                    let index = if input.has_flags(ArrayFlags::TUPLE_STREAM) {
                         let tuple_frame = Frame::from_tuple(frame, item);
                         self.evaluate(predicate, &item["@"], &tuple_frame)?
                     } else {
@@ -1143,10 +1267,10 @@ impl<'a> Evaluator<'a> {
                     };
 
                     if index.is_valid_number()? {
-                        index = Value::wrap_in_array(self.arena, index, ArrayFlags::empty());
-                    }
-
-                    if index.is_array_of_valid_numbers()? {
+                        if get_index(index.as_f64()) == item_index {
+                            result.push(item);
+                        }
+                    } else if index.is_array_of_valid_numbers()? {
                         index.members().for_each(|v| {
                             let index = get_index(v.as_f64());
                             if index == item_index {
@@ -1335,24 +1459,47 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        let mut evaluated_args = Vec::with_capacity(args.len());
+        let total_args = args.len() + usize::from(context.is_some());
+        let result = if total_args <= 8 {
+            let mut stack_args = [Value::undefined(); 8];
+            let mut len = 0;
 
-        if let Some(context) = context {
-            evaluated_args.push(context);
-        }
+            if let Some(context) = context {
+                stack_args[len] = context;
+                len += 1;
+            }
 
-        for arg in args {
-            let arg = self.evaluate(arg, input, frame)?;
-            evaluated_args.push(arg);
-        }
+            for arg in args {
+                stack_args[len] = self.evaluate(arg, input, frame)?;
+                len += 1;
+            }
 
-        let result = self.apply_function(
-            proc.char_index,
-            input,
-            evaluated_proc,
-            &evaluated_args,
-            frame,
-        )?;
+            self.apply_function(
+                proc.char_index,
+                input,
+                evaluated_proc,
+                &stack_args[..len],
+                frame,
+            )?
+        } else {
+            let mut evaluated_args = BumpVec::with_capacity_in(total_args, self.arena);
+
+            if let Some(context) = context {
+                evaluated_args.push(context);
+            }
+
+            for arg in args {
+                evaluated_args.push(self.evaluate(arg, input, frame)?);
+            }
+
+            self.apply_function(
+                proc.char_index,
+                input,
+                evaluated_proc,
+                &evaluated_args,
+                frame,
+            )?
+        };
 
         let result = self.trampoline_evaluate_value(result, input, frame)?;
 
@@ -1386,20 +1533,31 @@ impl<'a> Evaluator<'a> {
                 } = body.kind
                 {
                     let next = self.evaluate(proc, lambda_input, lambda_frame)?;
-                    let mut evaluated_args = Vec::with_capacity(args.len());
-
-                    for arg in args {
-                        let arg = self.evaluate(arg, lambda_input, lambda_frame)?;
-                        evaluated_args.push(arg);
+                    if args.len() <= 8 {
+                        let mut stack_args = [Value::undefined(); 8];
+                        for (i, arg) in args.iter().enumerate() {
+                            stack_args[i] = self.evaluate(arg, lambda_input, lambda_frame)?;
+                        }
+                        result = self.apply_function(
+                            proc.char_index,
+                            lambda_input,
+                            next,
+                            &stack_args[..args.len()],
+                            lambda_frame,
+                        )?;
+                    } else {
+                        let mut evaluated_args = BumpVec::with_capacity_in(args.len(), self.arena);
+                        for arg in args {
+                            evaluated_args.push(self.evaluate(arg, lambda_input, lambda_frame)?);
+                        }
+                        result = self.apply_function(
+                            proc.char_index,
+                            lambda_input,
+                            next,
+                            &evaluated_args,
+                            lambda_frame,
+                        )?;
                     }
-
-                    result = self.apply_function(
-                        proc.char_index,
-                        lambda_input,
-                        next,
-                        &evaluated_args,
-                        lambda_frame,
-                    )?;
                 } else {
                     unreachable!()
                 }
@@ -1467,9 +1625,7 @@ impl<'a> Evaluator<'a> {
                     unreachable!()
                 }
             }
-            Value::NativeFn {
-                ref name, ref func, ..
-            } => {
+            Value::NativeFn { name, func, .. } => {
                 let context = self.fn_context(name, char_index, input, frame);
                 func(context, evaluated_args)
             }
