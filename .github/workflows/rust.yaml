@@ -59,6 +59,11 @@ jobs:
         run: mise exec -- arbitre --no-online --no-hints --shellcheck=shellcheck --pyflakes= --changed-since "$BASE_REF" --strict-exit --format=github
       - name: Cargo fmt
         run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path ci/Cargo.toml --check
+      - run: cargo clippy --manifest-path ci/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo test --manifest-path ci/Cargo.toml --locked
+      - name: Check additional Rust lints on changed lines
+        run: cargo run --manifest-path ci/Cargo.toml --locked -- "$BASE_REF"
       - name: Cargo clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Cargo shear
