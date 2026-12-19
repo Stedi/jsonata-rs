@@ -42,6 +42,7 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
         ("$split(',', -1)", "D3020"),
         ("$match(/a/, -1)", "D3040"),
         ("$replace('abc', /a/, /b/)", "D3012"),
+        ("$replace('abc', 'b', /x/, 1)", "D3012"),
         ("$split('abc', /(?:)/)", "D1004"),
         ("$split('a b', /\\b/)", "D1004"),
         ("$split('abc', /(?:)/, 1)", "D1004"),
@@ -52,7 +53,7 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
         ("$replace('abc', /b/, |$|{'x':1}|)", "D3012"),
         ("$replace('abc', /b/, |$|1|)", "T2011"),
     ] {
-        let result = JsonAta::new(expr, &arena)?.evaluate(Some("'abc'"), None);
+        let result = JsonAta::new(expr, &arena)?.evaluate(Some("\"abc\""), None);
         assert!(
             matches!(&result, Err(e) if e.code() == code),
             "{expr}: {result:?}"
