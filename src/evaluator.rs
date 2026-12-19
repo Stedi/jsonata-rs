@@ -28,6 +28,76 @@ fn chain_ast() -> Result<&'static Ast> {
     Ok(CHAIN_AST.get_or_init(|| ast))
 }
 
+fn is_plain_ast(ast: &Ast) -> bool {
+    ast.predicates.is_none()
+        && ast.stages.is_none()
+        && ast.group_by.is_none()
+        && !ast.keep_array
+        && !ast.keep_singleton_array
+        && !ast.cons_array
+}
+
+fn eval_literal_cmp(
+    op: &BinaryOp,
+    lhs: &Value<'_>,
+    rhs_ast: &Ast,
+    char_index: usize,
+) -> Option<Result<bool>> {
+    if !is_plain_ast(rhs_ast) {
+        return None;
+    }
+    match rhs_ast.kind {
+        AstKind::Number(rhs) => match lhs {
+            Value::Number(l) => Some(Ok(match op {
+                BinaryOp::LessThan => *l < rhs,
+                BinaryOp::LessThanEqual => *l <= rhs,
+                BinaryOp::GreaterThan => *l > rhs,
+                BinaryOp::GreaterThanEqual => *l >= rhs,
+                _ => unreachable!(),
+            })),
+            Value::String(_) => Some(Err(Error::T2009BinaryOpMismatch(
+                char_index,
+                lhs.to_string(),
+                rhs.to_string(),
+                op.to_string(),
+            ))),
+            _ => Some(Err(Error::T2010BinaryOpTypes(char_index, op.to_string()))),
+        },
+        AstKind::String(ref rhs) => match lhs {
+            Value::String(l) => Some(Ok(match op {
+                BinaryOp::LessThan => l.as_str() < rhs.as_str(),
+                BinaryOp::LessThanEqual => l.as_str() <= rhs.as_str(),
+                BinaryOp::GreaterThan => l.as_str() > rhs.as_str(),
+                BinaryOp::GreaterThanEqual => l.as_str() >= rhs.as_str(),
+                _ => unreachable!(),
+            })),
+            Value::Number(_) => Some(Err(Error::T2009BinaryOpMismatch(
+                char_index,
+                lhs.to_string(),
+                rhs.clone(),
+                op.to_string(),
+            ))),
+            _ => Some(Err(Error::T2010BinaryOpTypes(char_index, op.to_string()))),
+        },
+        _ => None,
+    }
+}
+
+fn eval_literal_eq(lhs: &Value<'_>, rhs_ast: &Ast) -> Option<bool> {
+    if !is_plain_ast(rhs_ast) {
+        return None;
+    }
+    match rhs_ast.kind {
+        AstKind::String(ref rhs) => {
+            Some(matches!(lhs, Value::String(l) if l.as_str() == rhs.as_str()))
+        }
+        AstKind::Number(rhs) => Some(matches!(lhs, Value::Number(l) if *l == rhs)),
+        AstKind::Bool(rhs) => Some(matches!(lhs, Value::Bool(l) if *l == rhs)),
+        AstKind::Null => Some(matches!(lhs, Value::Null)),
+        _ => None,
+    }
+}
+
 #[derive(Debug)]
 struct EvaluatorInternal {
     depth: usize,
@@ -469,6 +539,16 @@ impl<'a> Evaluator<'a> {
             | BinaryOp::LessThanEqual
             | BinaryOp::GreaterThan
             | BinaryOp::GreaterThanEqual => {
+                if lhs.is_undefined() {
+                    if is_plain_ast(rhs_ast)
+                        && matches!(rhs_ast.kind, AstKind::Number(_) | AstKind::String(_))
+                    {
+                        return Ok(Value::undefined());
+                    }
+                } else if let Some(res) = eval_literal_cmp(op, lhs, rhs_ast, node.char_index) {
+                    return Ok(Value::bool(res?));
+                }
+
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
 
                 for operand in [lhs, rhs] {
@@ -515,9 +595,33 @@ impl<'a> Evaluator<'a> {
             }
 
             BinaryOp::Equal | BinaryOp::NotEqual => {
+                if lhs.is_undefined() {
+                    if is_plain_ast(rhs_ast)
+                        && matches!(
+                            rhs_ast.kind,
+                            AstKind::String(_)
+                                | AstKind::Number(_)
+                                | AstKind::Bool(_)
+                                | AstKind::Null
+                        )
+                    {
+                        return Ok(Value::bool(false));
+                    }
+                    let _ = self.evaluate(rhs_ast, input, frame)?;
+                    return Ok(Value::bool(false));
+                }
+
+                if let Some(is_eq) = eval_literal_eq(lhs, rhs_ast) {
+                    return Ok(Value::bool(match op {
+                        BinaryOp::Equal => is_eq,
+                        BinaryOp::NotEqual => !is_eq,
+                        _ => unreachable!(),
+                    }));
+                }
+
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
 
-                if lhs.is_undefined() || rhs.is_undefined() {
+                if rhs.is_undefined() {
                     return Ok(Value::bool(false));
                 }
 
@@ -1237,7 +1341,8 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
-        let flags = if input.has_flags(ArrayFlags::TUPLE_STREAM) {
+        let is_tuple_stream = input.has_flags(ArrayFlags::TUPLE_STREAM);
+        let flags = if is_tuple_stream {
             ArrayFlags::SEQUENCE | ArrayFlags::TUPLE_STREAM
         } else {
             ArrayFlags::SEQUENCE
@@ -1260,7 +1365,7 @@ impl<'a> Evaluator<'a> {
         };
 
         match predicate.kind {
-            AstKind::Number(n) => {
+            AstKind::Number(n) if is_plain_ast(predicate) => {
                 let index = get_index(n);
                 let item = input.get_member(index);
                 if !item.is_undefined() {
@@ -1271,28 +1376,95 @@ impl<'a> Evaluator<'a> {
                     }
                 }
             }
+            AstKind::Var(ref name)
+                if !is_tuple_stream && !name.is_empty() && is_plain_ast(predicate) =>
+            {
+                let val = self.evaluate_var(name, input, frame)?;
+                if val.is_valid_number()? {
+                    let index = get_index(val.as_f64());
+                    let item = input.get_member(index);
+                    if !item.is_undefined() {
+                        result.push(item);
+                    }
+                } else if val.is_array_of_valid_numbers()? {
+                    for (item_index, item) in input.members().enumerate() {
+                        val.members().for_each(|v| {
+                            if get_index(v.as_f64()) == item_index {
+                                result.push(item);
+                            }
+                        });
+                    }
+                } else if val.is_truthy() {
+                    for item in input.members() {
+                        result.push(item);
+                    }
+                }
+            }
             _ => {
+                if !is_tuple_stream {
+                    if let Value::Array(items, _) = input {
+                        for (item_index, &item) in items.iter().enumerate() {
+                            let index = self.evaluate(predicate, item, frame)?;
+                            match index {
+                                Value::Bool(b) => {
+                                    if *b {
+                                        result.push(item);
+                                    }
+                                }
+                                Value::Undefined | Value::Null => {}
+                                _ if index.is_valid_number()? => {
+                                    if get_index(index.as_f64()) == item_index {
+                                        result.push(item);
+                                    }
+                                }
+                                _ if index.is_array_of_valid_numbers()? => {
+                                    index.members().for_each(|v| {
+                                        if get_index(v.as_f64()) == item_index {
+                                            result.push(item);
+                                        }
+                                    });
+                                }
+                                _ if index.is_truthy() => {
+                                    result.push(item);
+                                }
+                                _ => {}
+                            }
+                        }
+                        return Ok(result);
+                    }
+                }
                 for (item_index, item) in input.members().enumerate() {
-                    let index = if input.has_flags(ArrayFlags::TUPLE_STREAM) {
+                    let index = if is_tuple_stream {
                         let tuple_frame = Frame::from_tuple(frame, item);
                         self.evaluate(predicate, &item["@"], &tuple_frame)?
                     } else {
                         self.evaluate(predicate, item, frame)?
                     };
 
-                    if index.is_valid_number()? {
-                        if get_index(index.as_f64()) == item_index {
-                            result.push(item);
-                        }
-                    } else if index.is_array_of_valid_numbers()? {
-                        index.members().for_each(|v| {
-                            let index = get_index(v.as_f64());
-                            if index == item_index {
+                    match index {
+                        Value::Bool(b) => {
+                            if *b {
                                 result.push(item);
                             }
-                        });
-                    } else if index.is_truthy() {
-                        result.push(item);
+                        }
+                        Value::Undefined | Value::Null => {}
+                        _ if index.is_valid_number()? => {
+                            if get_index(index.as_f64()) == item_index {
+                                result.push(item);
+                            }
+                        }
+                        _ if index.is_array_of_valid_numbers()? => {
+                            index.members().for_each(|v| {
+                                let index = get_index(v.as_f64());
+                                if index == item_index {
+                                    result.push(item);
+                                }
+                            });
+                        }
+                        _ if index.is_truthy() => {
+                            result.push(item);
+                        }
+                        _ => {}
                     }
                 }
             }
