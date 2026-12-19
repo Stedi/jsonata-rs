@@ -46,6 +46,7 @@ pub enum Error {
     D3012InvalidReplacementType(usize),
     D3020NegativeLimit(usize),
     D3030NonNumericCast(usize, String),
+    D3040NegativeLimit(usize),
     D3050SecondArguement(String),
     D3060SqrtNegative(usize, String),
     D3061PowUnrepresentable(usize, String, String),
@@ -170,6 +171,7 @@ impl Error {
             Error::D3012InvalidReplacementType(..) => "D3012",
             Error::D3020NegativeLimit(..) => "D3020",
             Error::D3030NonNumericCast(..) => "D3030",
+            Error::D3040NegativeLimit(..) => "D3040",
             Error::D3050SecondArguement(..) => "D3050",
             Error::D3060SqrtNegative(..) => "D3060",
             Error::D3061PowUnrepresentable(..) => "D3061",
@@ -322,6 +324,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: Third argument of split function must evaluate to a positive number", p),
             D3030NonNumericCast(ref p, ref n) =>
                 write!(f, "{}: Unable to cast value to a number: {}", p, n),
+            D3040NegativeLimit(p) =>
+                write!(f, "{p}: Third argument of match function must evaluate to a positive number"),
             D3050SecondArguement(ref p) =>
                 write!(f, "{}: The second argument of reduce function must be a function with at least two arguments", p),
             D3060SqrtNegative(ref p, ref n) =>
@@ -461,7 +465,6 @@ impl fmt::Display for Error {
 // "D3011": "Fourth argument of replace function must evaluate to a positive number",
 // "D3012": "Attempted to replace a matched string with a non-string value",
 // "D3020": "Third argument of split function must evaluate to a positive number",
-// "D3040": "Third argument of match function must evaluate to a positive number",
 // "D3050": "The second argument of reduce function must be a function with at least two arguments",
 // "D3080": "The picture string must only contain a maximum of two sub-pictures",
 // "D3081": "The sub-picture must not contain more than one instance of the 'decimal-separator' character",

@@ -21,6 +21,7 @@ use super::value::{ArrayFlags, Value};
 use super::Evaluator;
 
 mod arguments;
+use arguments::Pattern;
 
 macro_rules! min_args {
     ($context:ident, $args:ident, $min:literal) => {
@@ -577,103 +578,57 @@ pub fn fn_contains<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 2);
-
-    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
-    let token_value = args.get(1).copied().unwrap_or_else(Value::undefined);
-
-    if str_value.is_undefined() {
+    let (Value::String(text), pattern) = arguments::string(&context, args, |a| a.pattern())? else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(str_value.is_string(), context, 1);
-
-    if token_value.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
-    let str_value = str_value.as_str();
-
-    // Check if token_value is a regex or string
-    let contains_result = match token_value {
-        Value::Regex(ref regex_literal) => {
-            let regex = regex_literal.get_regex();
-            regex.find_iter(&str_value).next().is_some()
-        }
-        Value::String(_) => {
-            let token_value = token_value.as_str();
-            str_value.contains(&token_value.to_string())
-        }
-        _ => {
-            return Err(Error::T0410ArgumentNotValid(
-                context.char_index,
-                2,
-                context.name.to_string(),
-            ));
-        }
     };
-
-    Ok(Value::bool(contains_result))
+    Ok(Value::bool(match pattern {
+        Pattern::Undefined => return Ok(Value::undefined()),
+        Pattern::Text(token) => text.contains(token),
+        Pattern::Regex(regex) => regex.find(text).is_some(),
+    }))
 }
 
 pub fn fn_replace<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 3);
-
-    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
-    let pattern_value = args.get(1).copied().unwrap_or_else(Value::undefined);
-    let replacement_value = args.get(2).copied().unwrap_or_else(Value::undefined);
-    let limit_value = args.get(3).copied().unwrap_or_else(Value::undefined);
-
-    if str_value.is_undefined() {
+    let (text_input @ Value::String(text), (pattern, replacement_value, limit)) =
+        arguments::string(&context, args, |a| {
+            Ok((a.pattern()?, a.replacement()?, a.optional_number()?))
+        })?
+    else {
         return Ok(Value::undefined());
-    }
-
-    if pattern_value.is_string() && pattern_value.as_str().is_empty() {
-        return Err(Error::D3010EmptyPattern(context.char_index));
-    }
-
-    assert_arg!(str_value.is_string(), context, 1);
-
-    if pattern_value.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
-    let str_value = str_value.as_str();
-    let limit_value = if limit_value.is_undefined() {
-        None
-    } else {
-        assert_arg!(limit_value.is_number(), context, 4);
-        if limit_value.as_isize().is_negative() {
-            return Err(Error::D3011NegativeLimit(context.char_index));
-        }
-        Some(limit_value.as_isize() as usize)
     };
-
-    // Check if pattern_value is a Regex or String and handle appropriately
-    let regex = match pattern_value {
-        Value::Regex(ref regex_literal) => regex_literal.get_regex(),
-        Value::String(ref pattern_str) => {
-            assert_arg!(replacement_value.is_string(), context, 3);
-            let replacement_str = replacement_value.as_str();
-
-            let replaced_string = if let Some(limit) = limit_value {
-                str_value.replacen(&pattern_str.to_string(), &replacement_str, limit)
-            } else {
-                str_value.replace(&pattern_str.to_string(), &replacement_str)
-            };
-
-            return Ok(Value::string(context.arena, &replaced_string));
+    let limit_value = limit.map(|n| n.ceil() as usize);
+    let str_value = text.as_str();
+    let regex = match pattern {
+        Pattern::Undefined => return Ok(Value::undefined()),
+        Pattern::Text("") => return Err(Error::D3010EmptyPattern(context.char_index)),
+        _ if limit.is_some_and(|n| n < 0.0) => {
+            return Err(Error::D3011NegativeLimit(context.char_index))
         }
-        _ => bad_arg!(context, 2),
+        Pattern::Regex(regex) => regex,
+        Pattern::Text(pattern) => {
+            let replacement = match replacement_value {
+                Value::String(s) => s.as_str(),
+                Value::Undefined => "undefined",
+                _ if limit_value == Some(0) || !str_value.contains(pattern) => {
+                    return Ok(text_input)
+                }
+                _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
+            };
+            let result = match limit_value {
+                Some(limit) => str_value.replacen(pattern, replacement, limit),
+                None => str_value.replace(pattern, replacement),
+            };
+            return Ok(Value::string(context.arena, &result));
+        }
     };
 
     let mut result = String::new();
     let mut last_end = 0;
 
-    for (replacements, m) in regex.find_iter(&str_value).enumerate() {
+    for (replacements, m) in regex.find_iter(str_value).enumerate() {
         if m.range().is_empty() {
             return Err(Error::D1004ZeroLengthMatch(context.char_index));
         }
@@ -690,19 +645,7 @@ pub fn fn_replace<'a>(
 
         // Process replacement based on the replacement_value type
         let replacement_text = match replacement_value {
-            Value::NativeFn { func, .. } => {
-                let match_list = evaluate_match(context.arena, regex, match_str, None);
-
-                let func_result = func(context.clone(), &[match_list])?;
-
-                if let Value::String(ref s) = func_result {
-                    s.as_str().to_string()
-                } else {
-                    return Err(Error::D3012InvalidReplacementType(context.char_index));
-                }
-            }
-
-            func @ Value::Lambda { .. } => {
+            func @ (Value::NativeFn { .. } | Value::Lambda { .. }) => {
                 let match_list = evaluate_match(context.arena, regex, match_str, None);
 
                 let args = &[match_list];
@@ -717,10 +660,10 @@ pub fn fn_replace<'a>(
             }
 
             Value::String(replacement_str) => {
-                evaluate_replacement_string(replacement_str.as_str(), &str_value, &m)
+                evaluate_replacement_string(replacement_str.as_str(), str_value, &m)
             }
 
-            _ => bad_arg!(context, 3),
+            _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
         };
 
         result.push_str(&replacement_text);
@@ -860,102 +803,50 @@ pub fn fn_split<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 2);
-
-    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
-    let separator_value = args.get(1).copied().unwrap_or_else(Value::undefined);
-    let limit_value = args.get(2).copied().unwrap_or_else(Value::undefined);
-
-    if str_value.is_undefined() {
+    let (Value::String(text), (separator, limit)) =
+        arguments::string(&context, args, |a| Ok((a.pattern()?, a.optional_number()?)))?
+    else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(str_value.is_string(), context, 1);
-
-    if separator_value.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
-    let str_value = str_value.as_str();
-    let separator_is_regex = match separator_value {
-        Value::Regex(_) => true,
-        Value::String(_) => false,
-        _ => {
-            return Err(Error::T0410ArgumentNotValid(
-                context.char_index,
-                2,
-                context.name.to_string(),
-            ));
-        }
     };
+    let negative = limit.is_some_and(|n| n < 0.0);
+    let limit = limit.map_or(usize::MAX, |n| n as usize);
+    let str_value = text.as_str();
+    let substrings: Vec<String> = match separator {
+        Pattern::Undefined => return Ok(Value::undefined()),
+        _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
+        Pattern::Regex(regex) => {
+            let mut results = Vec::new();
+            let mut last_end = 0;
 
-    // Handle optional limit
-    let limit = if limit_value.is_undefined() {
-        None
-    } else {
-        assert_arg!(limit_value.is_number(), context, 3);
-        if limit_value.as_f64() < 0.0 {
-            return Err(Error::D3020NegativeLimit(context.char_index));
-        }
-        Some(limit_value.as_f64() as usize)
-    };
+            for m in regex.find_iter(str_value) {
+                if results.len() >= limit {
+                    break;
+                }
 
-    let substrings: Vec<String> = if separator_is_regex {
-        // Regex-based split using find_iter to find matches
-        let regex = match separator_value {
-            Value::Regex(ref regex_literal) => regex_literal.get_regex(),
-            _ => unreachable!(),
-        };
+                if m.start() > last_end {
+                    let substring = str_value[last_end..m.start()].to_string();
+                    results.push(substring);
+                }
 
-        let mut results = Vec::new();
-        let mut last_end = 0;
-        let effective_limit = limit.unwrap_or(usize::MAX);
-
-        for m in regex.find_iter(&str_value) {
-            if results.len() >= effective_limit {
-                break;
+                last_end = m.end();
             }
 
-            if m.start() > last_end {
-                let substring = str_value[last_end..m.start()].to_string();
-                results.push(substring);
+            if results.len() < limit {
+                let remaining = str_value[last_end..].to_string();
+                results.push(remaining);
             }
-
-            last_end = m.end();
+            results
         }
-
-        if results.len() < effective_limit {
-            let remaining = str_value[last_end..].to_string();
-            results.push(remaining);
-        }
-        results
-    } else {
-        // Convert separator_value to &str
-        let separator_str = separator_value.as_str().to_string();
-        let separator_str = separator_str.as_str();
-        if separator_str.is_empty() {
-            // Split into individual characters, collecting directly into a Vec<String>
-            if let Some(limit) = limit {
-                str_value
-                    .chars()
-                    .take(limit)
-                    .map(|c| c.to_string())
-                    .collect()
-            } else {
-                str_value.chars().map(|c| c.to_string()).collect()
-            }
-        } else if let Some(limit) = limit {
-            str_value
-                .split(separator_str)
-                .take(limit)
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            str_value
-                .split(separator_str)
-                .map(|s| s.to_string())
-                .collect()
-        }
+        Pattern::Text("") => str_value
+            .chars()
+            .take(limit)
+            .map(|c| c.to_string())
+            .collect(),
+        Pattern::Text(separator) => str_value
+            .split(separator)
+            .take(limit)
+            .map(str::to_owned)
+            .collect(),
     };
 
     let result = Value::array_with_capacity(context.arena, substrings.len(), ArrayFlags::empty());
@@ -1815,40 +1706,19 @@ pub fn fn_match<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let value_to_validate = match args.first().copied() {
-        Some(val) if !val.is_undefined() => val,
-        _ => return Ok(Value::undefined()),
+    let (Value::String(text), (regex, limit)) =
+        arguments::string(&context, args, |a| Ok((a.regex()?, a.optional_number()?)))?
+    else {
+        return Ok(Value::undefined());
     };
-    assert_arg!(value_to_validate.is_string(), context, 1);
-
-    let pattern_value = match args.get(1).copied() {
-        Some(val) => val,
-        _ => return Err(Error::D3010EmptyPattern(context.char_index)),
-    };
-
-    let regex_literal = match pattern_value {
-        Value::Regex(ref regex_literal) => regex_literal,
-        Value::String(ref s) => {
-            let regex = RegexLiteral::new(s.as_str(), false, false)
-                .map_err(|_| Error::D3010EmptyPattern(context.char_index))?;
-            &*context.arena.alloc(regex)
-        }
-        _ => return Err(Error::D3010EmptyPattern(context.char_index)),
-    };
-
-    let limit = args.get(2).and_then(|val| {
-        if val.is_number() {
-            Some(val.as_f64() as usize)
-        } else {
-            None
-        }
-    });
-
+    if limit.is_some_and(|n| n < 0.0) {
+        return Err(Error::D3040NegativeLimit(context.char_index));
+    }
     Ok(evaluate_match(
         context.arena,
-        regex_literal.get_regex(),
-        &value_to_validate.as_str(),
-        limit,
+        regex.get_regex(),
+        text,
+        limit.map(|n| n.ceil() as usize),
     ))
 }
 

@@ -18,6 +18,11 @@ fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
         ("$string(missing, 'yes')", 2),
         ("$join()", 1),
         ("$join('abc', 1)", 2),
+        ("$contains('abc', 'a', 1)", 3),
+        ("$match('abc', 'b')", 2),
+        ("$match('abc', /a/, '1')", 3),
+        ("$replace('abc', 'z', 3, 1)", 4),
+        ("$split(missing, ',', false)", 3),
         ("$each()", 1),
     ] {
         let result = JsonAta::new(expr, &arena)?.evaluate(Some("\"abc\""), None);
@@ -30,9 +35,34 @@ fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
 }
 
 #[test]
+fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
+    let arena = Bump::new();
+    for (expr, code) in [
+        ("$replace('a', 'b', -0.5)", "D3011"),
+        ("$split(',', -1)", "D3020"),
+        ("$match(/a/, -1)", "D3040"),
+        ("$replace('abc', /a/, /b/)", "D3012"),
+    ] {
+        let result = JsonAta::new(expr, &arena)?.evaluate(Some("'abc'"), None);
+        assert!(
+            matches!(&result, Err(e) if e.code() == code),
+            "{expr}: {result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn incompatible_context_is_distinct_from_invalid_arguments() -> Result<()> {
     let arena = Bump::new();
-    for expr in ["$length()", "$trim()", "$substring(1)", "$pad(4, 'x')"] {
+    for expr in [
+        "$length()",
+        "$trim()",
+        "$substring(1)",
+        "$pad(4, 'x')",
+        "$contains('a')",
+        "$match(/a/)",
+    ] {
         let result = JsonAta::new(expr, &arena)?.evaluate(Some("42"), None);
         assert!(
             matches!(result, Err(Error::T0411IncompatibleContext(_, 1, _))),

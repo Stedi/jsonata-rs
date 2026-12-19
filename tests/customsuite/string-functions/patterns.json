@@ -1,0 +1,10 @@
+[
+  { "expr": "$contains('b')", "data": "abc", "result": true },
+  { "expr": "$match(/b/).index", "data": "abc", "result": 1 },
+  { "expr": "$match(/a/, 1.5).index", "data": "aaa", "result": [0, 1] },
+  { "expr": "$split(',', 2)", "data": "a,b,c", "result": ["a","b"] },
+  { "expr": "$replace('a', 'x', 1)", "data": "aba", "result": "xba" },
+  { "expr": "$replace('abc', 'a', 'x')", "data": "aaa", "result": "xbc" },
+  { "expr": "$replace('abc', 'z', /a/)", "result": "abc" },
+  { "expr": "$replace('a', 'a', missing)", "result": "undefined" }
+]
