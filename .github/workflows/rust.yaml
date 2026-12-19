@@ -91,6 +91,12 @@ jobs:
           KACHE_CACHE_DIR: ${{ runner.temp }}/kache
           KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
         run: mise exec -- cargo clippy --all-targets --all-features -- -D warnings
+      - name: Check the upstream fixture importer
+        working-directory: xtask
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
       - name: Cargo shear
         run: mise exec -- cargo shear
       - name: Check for diffs

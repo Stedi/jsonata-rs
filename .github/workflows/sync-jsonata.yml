@@ -52,17 +52,11 @@ jobs:
           cargo test --locked --all-features
           cargo test --locked --target wasm32-wasip1
 
-      - if: steps.release.outputs.tag != ''
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '26'
-          package-manager-cache: false
-
       - name: Import and classify upstream fixtures
         if: steps.release.outputs.tag != ''
         env:
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
-        run: node scripts/sync-jsonata.mts "$RUNNER_TEMP/jsonata-upstream" "$UPSTREAM_TAG"
+        run: cargo xtask sync-jsonata "$RUNNER_TEMP/jsonata-upstream" "$UPSTREAM_TAG"
 
       - name: Publish the classified fixtures
         id: publish

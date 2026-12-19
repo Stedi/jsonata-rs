@@ -50,10 +50,12 @@ The importer identifies a built-in from the case's `function` field, its group n
 
 The importer preserves existing cases in both directories. It appends new cases from an existing fixture to a sibling `*.upstream.json` file. `UPSTREAM.md` records the release commit, built-in functions missing in Rust, and existing cases whose expected results changed upstream. If upstream changes a shared dataset or expression file, the import stops and names the file to reconcile.
 
-To reproduce the import in a clean local checkout, use Node.js 26 and install Wasmtime and the Rust WASI target. Run the importer with a checked-out upstream release tag.
+To reproduce the import in a clean local checkout, install Wasmtime and the Rust WASI target. Run the importer from the repository root with a checked-out upstream release tag.
 
 ```sh
 rustup target add wasm32-wasip1
 git clone --depth 1 --branch v2.3.3 https://github.com/jsonata-js/jsonata.git /tmp/jsonata-upstream
-node scripts/sync-jsonata.mts /tmp/jsonata-upstream v2.3.3
+cargo xtask sync-jsonata /tmp/jsonata-upstream v2.3.3
 ```
+
+Run `cargo test --locked --manifest-path xtask/Cargo.toml` to test the importer independently of the JSONata suite.
