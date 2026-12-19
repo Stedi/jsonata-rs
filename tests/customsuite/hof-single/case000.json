@@ -1,0 +1,57 @@
+[
+  {
+    "comment": "single evaluates tail-call thunks returned by predicate",
+    "expr": "$single([1, 2], function($x) { $boolean($x = 1) })",
+    "result": 1
+  },
+  {
+    "comment": "single evaluates tail-call thunks for scalar input",
+    "expr": "$single(5, function($x) { $boolean($x = 5) })",
+    "result": 5
+  },
+  {
+    "comment": "single respects 1-arity built-in predicate",
+    "expr": "$single([0, 1], $boolean)",
+    "result": 1
+  },
+  {
+    "comment": "single scalar input with built-in predicate matching",
+    "expr": "$single(5, $boolean)",
+    "result": 5
+  },
+  {
+    "comment": "single scalar input with built-in predicate not matching",
+    "expr": "$single(0, $boolean)",
+    "code": "D3139"
+  },
+  {
+    "comment": "single passes index and wrapped array to 3-arg predicate for scalar input",
+    "expr": "$single(5, function($v, $i, $arr) { $i = 0 and $arr = [5] })",
+    "result": 5
+  },
+  {
+    "comment": "single uses effective boolean value of non-boolean predicate results",
+    "expr": "$single([1, 2], function($x) { $x = 1 ? \"yes\" : \"\" })",
+    "result": 1
+  },
+  {
+    "comment": "single handles undefined predicate results without panicking",
+    "expr": "$single([1, 2], function($x) { $x.missing })",
+    "code": "D3139"
+  },
+  {
+    "comment": "single validates second argument is a function",
+    "expr": "$single([1], 42)",
+    "code": "T0410"
+  },
+  {
+    "comment": "single validates second argument even when first argument is undefined",
+    "expr": "$single(missing, 42)",
+    "code": "T0410"
+  },
+  {
+    "comment": "single with 0 arguments fails with T0410",
+    "expr": "$single()",
+    "code": "T0410"
+  }
+]

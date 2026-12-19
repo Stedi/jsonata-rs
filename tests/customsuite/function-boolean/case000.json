@@ -1,0 +1,27 @@
+[
+  {
+    "comment": "boolean of NaN is false",
+    "expr": "$boolean(0 / 0)",
+    "result": false
+  },
+  {
+    "comment": "boolean of single zero range is false",
+    "expr": "$boolean([0..0])",
+    "result": false
+  },
+  {
+    "comment": "boolean of single non-zero range is true",
+    "expr": "$boolean([1..1])",
+    "result": true
+  },
+  {
+    "comment": "boolean of multi-element range containing zero is true",
+    "expr": "$boolean([0..1])",
+    "result": true
+  },
+  {
+    "comment": "boolean of negative-to-zero range is true",
+    "expr": "$boolean([-1..0])",
+    "result": true
+  }
+]

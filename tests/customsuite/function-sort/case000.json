@@ -1,0 +1,47 @@
+[
+  {
+    "comment": "sort validates comparator even for single-element arrays",
+    "expr": "$sort([1], 42)",
+    "code": "T0410"
+  },
+  {
+    "comment": "sort validates comparator even for empty arrays",
+    "expr": "$sort([], \"bad\")",
+    "code": "T0410"
+  },
+  {
+    "comment": "sort validates comparator even for scalar input",
+    "expr": "$sort(5, 42)",
+    "code": "T0410"
+  },
+  {
+    "comment": "sort validates comparator even for undefined input",
+    "expr": "$sort(missing, 42)",
+    "code": "T0410"
+  },
+  {
+    "comment": "sort rejects explicit undefined comparator",
+    "expr": "$sort([2, 1], missing)",
+    "code": "T0410"
+  },
+  {
+    "comment": "sort returns undefined for undefined input with valid comparator",
+    "expr": "$sort(missing, function($a, $b) { $a > $b })",
+    "undefinedResult": true
+  },
+  {
+    "comment": "sort with 0 arguments fails with T0410",
+    "expr": "$sort()",
+    "code": "T0410"
+  },
+  {
+    "comment": "sort evaluates tail-call thunks returned by comparator",
+    "expr": "$sort([2, 1], function($a, $b) { $boolean($a > $b) })",
+    "result": [1, 2]
+  },
+  {
+    "comment": "sort descending with tail-call thunk comparator",
+    "expr": "$sort([3, 1, 2], function($a, $b) { $boolean($a < $b) })",
+    "result": [3, 2, 1]
+  }
+]
