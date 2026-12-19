@@ -520,6 +520,28 @@ pub fn fn_lowercase<'a>(
     })
 }
 
+pub fn fn_type<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    min_args!(context, args, 1);
+    max_args!(context, args, 1);
+    let name = match args[0] {
+        Value::Undefined => return Ok(Value::undefined()),
+        Value::Null => "null",
+        Value::Number(_) => "number",
+        Value::Bool(_) => "boolean",
+        Value::String(_) => "string",
+        Value::Array(..) | Value::Range(_) => "array",
+        Value::Object(_) => "object",
+        Value::Lambda { .. }
+        | Value::NativeFn { .. }
+        | Value::Transformer { .. }
+        | Value::Regex(_) => "function",
+    };
+    Ok(Value::string(context.arena, name))
+}
+
 pub fn fn_uppercase<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
