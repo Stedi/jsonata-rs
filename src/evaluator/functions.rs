@@ -2087,15 +2087,14 @@ fn evaluate_match<'a>(
     let mut matches: bumpalo::collections::Vec<&Value<'a>> =
         bumpalo::collections::Vec::new_in(arena);
 
-    for (i, m) in regex.find_iter(input_str).enumerate() {
-        if i >= limit {
-            break;
-        }
-
-        let matched_text = &input_str[m.start()..m.end()];
-        let match_str = arena.alloc(Value::string(arena, matched_text));
-
-        let index_val = arena.alloc(Value::number(arena, i as f64));
+    // Regex ranges are byte offsets, but JavaScript match indices count UTF-16 units.
+    let mut previous = 0;
+    let mut index = 0;
+    for m in regex.find_iter(input_str).take(limit) {
+        index += input_str[previous..m.start()].encode_utf16().count();
+        previous = m.start();
+        let match_str = Value::string(arena, &input_str[m.range()]);
+        let index_val = Value::number(arena, index as f64);
 
         // Extract capture groups as values
         let capture_groups = m
