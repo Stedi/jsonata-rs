@@ -301,6 +301,24 @@ mod tests {
     }
 
     #[test]
+    fn number_rejects_non_finite_string_conversions() -> Result<()> {
+        let arena = Bump::new();
+        for expr in [
+            "$number('10e500')",
+            "$number('-1e500')",
+            "$number('NaN')",
+            "$number('Infinity')",
+        ] {
+            let result = JsonAta::new(expr, &arena)?.evaluate(None, None);
+            assert!(
+                matches!(result, Err(Error::D3030NonNumericCast(..))),
+                "{expr}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn evaluate_with_random() {
         let arena = Bump::new();
         let jsonata = JsonAta::new("$random()", &arena).unwrap();
