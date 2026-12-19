@@ -1,3 +1,5 @@
 [tools]
 "github:Boshen/cargo-shear" = "1.14.1"
+"github:jdx/arbitre" = { version = "3.0.0", attestations_since = "3.0.0" }
+shellcheck = "0.12.0"
 wasmtime = "51.0.2"
