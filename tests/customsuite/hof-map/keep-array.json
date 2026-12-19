@@ -1,0 +1,14 @@
+[
+  {
+    "expr": "[1][] ~> $map(function($n){$n + 1})",
+    "result": [2]
+  },
+  {
+    "expr": "[1] ~> $map(function($n){$n + 1})",
+    "result": 2
+  },
+  {
+    "expr": "[1] ~> $filter(function($n){true})[]",
+    "result": [1]
+  }
+]

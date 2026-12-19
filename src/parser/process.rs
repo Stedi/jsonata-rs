@@ -160,9 +160,12 @@ fn process_binary(node: Ast) -> Result<Ast> {
         AstKind::Binary(BinaryOp::IndexBind, ref mut lhs, ref mut rhs) => {
             process_index_bind(node.char_index, lhs, rhs)
         }
-        AstKind::Binary(_, ref mut lhs, ref mut rhs) => {
+        AstKind::Binary(ref op, ref mut lhs, ref mut rhs) => {
             **lhs = process_ast(take(lhs))?;
             **rhs = process_ast(take(rhs))?;
+            if *op == BinaryOp::Apply {
+                node.keep_array |= lhs.keep_array || rhs.keep_array;
+            }
             Ok(node)
         }
         _ => unreachable!(),
