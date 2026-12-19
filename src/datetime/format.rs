@@ -23,7 +23,10 @@ pub fn format_date(
     let minutes = offset.map(|z| z.local_minus_utc() / 60);
     let date = minutes.and_then(|m| Date::new(millis + f64::from(m) * 60_000.0));
     let mut output = String::new();
-    // PANICS: The fixed ISO picture is exercised by the default formatting tests.
+    #[expect(
+        clippy::expect_used,
+        reason = "Default formatting tests parse the fixed ISO picture"
+    )]
     static DEFAULT: LazyLock<Vec<Part<'static>>> =
         LazyLock::new(|| picture(ISO, usize::MAX).expect("valid ISO picture"));
     let custom;
@@ -107,6 +110,10 @@ impl Field {
         Ok(result)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "An ASCII digit offset stays within the selected decimal block"
+    )]
     fn digit(&self, ascii: u8) -> char {
         // PANICS: digit_zero selects the start of a contiguous ten-digit Unicode block.
         char::from_u32(self.zero as u32 + u32::from(ascii - b'0')).expect("decimal digit")
