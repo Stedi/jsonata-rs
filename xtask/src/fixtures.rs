@@ -10,6 +10,7 @@ use walkdir::WalkDir;
 
 pub struct Pending {
     pub case: Case,
+    pub upstream_path: String,
     pub index: usize,
     pub destination: PathBuf,
     pub dataset: Option<PathBuf>,
@@ -113,6 +114,7 @@ impl Plan {
                 && !relative.ends_with(".upstream.json"),
             "Unsupported upstream fixture path {relative}"
         );
+        let upstream_path = relative;
         let relative = relative
             .strip_prefix("boolean-expresssions/")
             .map(|name| Path::new("boolean-expressions").join(name))
@@ -170,6 +172,7 @@ impl Plan {
             }
             self.pending.push(Pending {
                 case,
+                upstream_path: upstream_path.to_owned(),
                 index: index + 1,
                 destination: destination.clone(),
                 dataset,

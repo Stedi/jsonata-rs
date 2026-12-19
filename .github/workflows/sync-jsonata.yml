@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency: sync-jsonata
 
@@ -31,7 +32,11 @@ jobs:
           existing_branch=$(git ls-remote --heads origin "refs/heads/$branch")
           if [[ -n "$existing_branch" ]]; then
             echo "[$tag already has an update branch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$branch)." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            # A rerun can finish interrupted issue reporting without replacing the branch.
+            if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+              exit 0
+            fi
+            echo 'existing=true' >> "$GITHUB_OUTPUT"
           fi
           git clone --quiet --depth 1 --branch "$tag" https://github.com/jsonata-js/jsonata.git "$RUNNER_TEMP/jsonata-upstream"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -53,14 +58,16 @@ jobs:
           cargo test --locked --target wasm32-wasip1
 
       - name: Import and classify upstream fixtures
+        id: classify
         if: steps.release.outputs.tag != ''
         env:
+          JSONATA_FAILURES: ${{ runner.temp }}/jsonata-failures.json
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
         run: cargo xtask sync-jsonata "$RUNNER_TEMP/jsonata-upstream" "$UPSTREAM_TAG"
 
       - name: Publish the classified fixtures
         id: publish
-        if: steps.release.outputs.tag != ''
+        if: steps.release.outputs.tag != '' && steps.release.outputs.existing != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -100,10 +107,27 @@ jobs:
           echo 'published=true' >> "$GITHUB_OUTPUT"
           echo "[Update branch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$UPDATE_BRANCH)" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Report new failures by function
+        if: github.repository == 'Stedi/jsonata-rs' && (steps.publish.outputs.published == 'true' || steps.release.outputs.existing == 'true')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          cargo xtask report-failures "$RUNNER_TEMP/jsonata-failures.json" "$UPSTREAM_TAG" > "$RUNNER_TEMP/updates.jsonl"
+          while IFS= read -r update; do
+            endpoint="repos/$GITHUB_REPOSITORY/issues"
+            number=$(jq -r '.number // empty' <<< "$update")
+            if [[ -n "$number" ]]; then
+              endpoint="$endpoint/$number/comments"
+            fi
+            jq 'del(.number)' <<< "$update" | gh api "$endpoint" --method POST --input - --jq .html_url
+          done < "$RUNNER_TEMP/updates.jsonl"
+
       - name: Test imported fixtures on native Rust
-        if: steps.publish.outputs.published == 'true'
+        if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
         run: cargo test --locked --all-features
 
       - name: Test imported fixtures on WASI
-        if: ${{ !cancelled() && steps.publish.outputs.published == 'true' }}
+        if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
         run: cargo test --locked --target wasm32-wasip1 -- --nocapture

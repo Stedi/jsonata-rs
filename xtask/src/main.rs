@@ -1,6 +1,7 @@
 mod cases;
 mod classify;
 mod fixtures;
+mod issues;
 mod probe;
 #[cfg(test)]
 mod tests;
@@ -9,6 +10,7 @@ use anyhow::{ensure, Context, Result};
 use cases::{write_cases, Case};
 use classify::{Builtins, Outcome};
 use fixtures::{checked, copy_asset, Pending, Plan};
+use issues::Failures;
 use probe::Probe;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -23,6 +25,7 @@ struct Summary {
     passing: usize,
     skipped: usize,
     failures: Vec<String>,
+    by_function: Failures,
 }
 
 fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Summary> {
@@ -35,6 +38,7 @@ fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Su
     let mut expressions = BTreeMap::new();
     for Pending {
         mut case,
+        upstream_path,
         index,
         destination,
         dataset,
@@ -59,12 +63,23 @@ fn import(suite: &Path, builtins: &Builtins, pending: Vec<Pending>) -> Result<Su
         let path = suite.join(category).join(destination);
         match outcome {
             Outcome::Passed => summary.passing += 1,
-            Outcome::Failed(reason) => {
+            Outcome::Failed { function, reason } => {
                 println!("{} (upstream case {index}): {reason}", path.display());
                 summary.failures.push(format!(
-                    "- `{}` (upstream case {index}) {reason}",
+                    "- `${function}` · `{}` (upstream case {index}) {reason}",
                     path.display()
                 ));
+                summary
+                    .by_function
+                    .entry(function)
+                    .or_default()
+                    .push(issues::Failure::new(
+                        &case,
+                        expression.as_deref(),
+                        upstream_path,
+                        index,
+                        reason,
+                    )?);
             }
             Outcome::Skipped(reason) => {
                 println!("{} (upstream case {index}): {reason}", path.display());
@@ -132,6 +147,11 @@ fn report(tag: &str, sha: &str, builtins: &Builtins, conflicts: &BTreeSet<PathBu
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().collect();
+    if let [_, command, path, tag] = args.as_slice() {
+        if command == "report-failures" {
+            return issues::report(Path::new(path), tag);
+        }
+    }
     let usage = "Usage: cargo xtask sync-jsonata <upstream-checkout> <release-tag>";
     if matches!(args.last().map(String::as_str), Some("--help" | "-h")) {
         println!("{usage}");
@@ -151,6 +171,9 @@ fn main() -> Result<()> {
     let builtins = Builtins::read(checked(&checkout.join("src/jsonata.js"))?)?;
     let plan = Plan::discover(&checkout.join("test/test-suite"), suite)?;
     let summary = import(suite, &builtins, plan.pending)?;
+    if let Some(path) = env::var_os("JSONATA_FAILURES") {
+        fs::write(path, serde_json::to_vec(&summary.by_function)?)?;
+    }
     let text = report(tag, &sha, &builtins, &plan.conflicts);
     fs::write(suite.join("UPSTREAM.md"), &text)?;
     let counts = format!(

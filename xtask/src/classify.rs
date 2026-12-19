@@ -42,20 +42,27 @@ impl Builtins {
         ))
     }
 
-    fn implemented(&self, case: &Case, group: &str, expression: Option<&Path>) -> Result<bool> {
+    fn implemented(
+        &self,
+        case: &Case,
+        group: &str,
+        expression: Option<&Path>,
+    ) -> Result<Option<String>> {
         if let Some(name) = case.text("function") {
-            if let Some(&implemented) = self.0.get(name.trim_start_matches(['#', '$'])) {
-                return Ok(implemented);
+            if let Some((name, &implemented)) =
+                self.0.get_key_value(name.trim_start_matches(['#', '$']))
+            {
+                return Ok(implemented.then(|| name.clone()));
             }
         }
         if let Some(name) = group
             .strip_prefix("function-")
             .or_else(|| group.strip_prefix("hof-"))
         {
-            if let Some((_, &implemented)) =
+            if let Some((name, &implemented)) =
                 self.0.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
             {
-                return Ok(implemented);
+                return Ok(implemented.then(|| name.clone()));
             }
         }
         static CALL: LazyLock<Regex> =
@@ -67,7 +74,8 @@ impl Builtins {
             .unwrap_or_default();
         Ok(CALL
             .captures(expr)
-            .is_some_and(|m| self.0.get(&m[1]) == Some(&true)))
+            .filter(|m| self.0.get(&m[1]) == Some(&true))
+            .map(|m| m[1].to_owned()))
     }
 
     pub fn classify(
@@ -83,8 +91,10 @@ impl Builtins {
         case.require_expected_error();
         Ok(match check(case)? {
             None => Outcome::Passed,
-            Some(reason) if self.implemented(case, group, expression)? => Outcome::Failed(reason),
-            Some(reason) => Outcome::Skipped(reason),
+            Some(reason) => match self.implemented(case, group, expression)? {
+                Some(function) => Outcome::Failed { function, reason },
+                None => Outcome::Skipped(reason),
+            },
         })
     }
 }
@@ -92,6 +102,6 @@ impl Builtins {
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
     Passed,
-    Failed(String),
+    Failed { function: String, reason: String },
     Skipped(String),
 }

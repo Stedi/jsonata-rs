@@ -32,7 +32,15 @@ fn implemented_function_failures_stay_active() -> Result<()> {
     ] {
         assert_eq!(
             builtins().classify(&mut case(json), group, None, fails)?,
-            Outcome::Failed("failed on WASI".into())
+            Outcome::Failed {
+                function: if group == "function-tomillis" {
+                    "toMillis"
+                } else {
+                    "sum"
+                }
+                .into(),
+                reason: "failed on WASI".into(),
+            }
         );
     }
     Ok(())
@@ -45,7 +53,7 @@ fn expression_file_can_identify_the_function() -> Result<()> {
     let mut fixture = case(r#"{"expr-file":"example.jsonata","result":5}"#);
     assert!(matches!(
         builtins().classify(&mut fixture, "other", Some(file.path()), fails)?,
-        Outcome::Failed(_)
+        Outcome::Failed { function, .. } if function == "sum"
     ));
     Ok(())
 }

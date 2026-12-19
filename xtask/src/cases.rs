@@ -100,6 +100,17 @@ impl Case {
         (full, inputs)
     }
 
+    pub fn expected(&self) -> String {
+        let key = OUTCOMES.iter().find(|&&k| self.0.contains_key(k)).unwrap();
+        let value = serde_json::to_string(&self.0[*key]).expect("serializing expected outcome");
+        match *key {
+            "undefinedResult" => "undefined".into(),
+            "code" | "error" => format!("error {value}"),
+            "result_re" => format!("match {value}"),
+            _ => value,
+        }
+    }
+
     pub fn unsupported(&self) -> Option<String> {
         let unknown: Vec<_> = self
             .0

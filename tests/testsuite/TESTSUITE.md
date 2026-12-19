@@ -48,6 +48,8 @@ New cases that pass both native Rust and WASI go in `groups`. A failing case for
 
 The importer identifies a built-in from the case's `function` field, its group name, or a call at the start of the expression. Other failures and assertions the Rust test suite cannot check go in `skip`.
 
+In `Stedi/jsonata-rs`, the workflow opens one issue per affected built-in after publishing the branch. It comments on the open sync issue when additional cases fail. Each report links to the release, the run summary and one example. The workflow uses a hidden marker to recognize cases already reported, including those on closed issues. Rerun an interrupted workflow to finish reporting. Local imports never open issues.
+
 The importer preserves existing cases in both directories. It appends new cases from an existing fixture to a sibling `*.upstream.json` file. `UPSTREAM.md` records the release commit, built-in functions missing in Rust, and existing cases whose expected results changed upstream. If upstream changes a shared dataset or expression file, the import stops and names the file to reconcile.
 
 To reproduce the import in a clean local checkout, install Wasmtime and the Rust WASI target. Run the importer from the repository root with a checked-out upstream release tag.
