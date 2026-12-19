@@ -104,6 +104,21 @@ impl<'a, 'e> FunctionContext<'a, 'e> {
         self.evaluator
             .trampoline_evaluate_value(value, self.input, &self.frame)
     }
+
+    fn apply_callback(
+        &self,
+        func: &'a Value<'a>,
+        value: &'a Value<'a>,
+        key: impl FnOnce() -> &'a Value<'a>,
+        collection: &'a Value<'a>,
+    ) -> Result<&'a Value<'a>> {
+        let result = match func.arity() {
+            0 | 1 => self.evaluate_function(func, &[value]),
+            2 => self.evaluate_function(func, &[value, key()]),
+            _ => self.evaluate_function(func, &[value, key(), collection]),
+        }?;
+        self.trampoline_evaluate_value(result)
+    }
 }
 
 /// Extend the given values with value.
@@ -220,18 +235,12 @@ pub fn fn_map<'a>(
     let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
 
     for (index, item) in arr.members().enumerate() {
-        let mut args = Vec::new();
-        let arity = func.arity();
-
-        args.push(item);
-        if arity >= 2 {
-            args.push(Value::number(context.arena, index as f64));
-        }
-        if arity >= 3 {
-            args.push(arr);
-        }
-
-        let mapped = context.trampoline_evaluate_value(context.evaluate_function(func, &args)?)?;
+        let mapped = context.apply_callback(
+            func,
+            item,
+            || Value::number(context.arena, index as f64),
+            arr,
+        )?;
 
         if !mapped.is_undefined() {
             result.push(mapped);
@@ -259,18 +268,12 @@ pub fn fn_filter<'a>(
     let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
 
     for (index, item) in arr.members().enumerate() {
-        let mut args = Vec::new();
-        let arity = func.arity();
-
-        args.push(item);
-        if arity >= 2 {
-            args.push(Value::number(context.arena, index as f64));
-        }
-        if arity >= 3 {
-            args.push(arr);
-        }
-
-        let include = context.evaluate_function(func, &args)?;
+        let include = context.apply_callback(
+            func,
+            item,
+            || Value::number(context.arena, index as f64),
+            arr,
+        )?;
 
         if include.is_truthy() {
             result.push(item);
@@ -306,14 +309,12 @@ pub fn fn_each<'a>(
     let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
 
     for (key, value) in obj.entries() {
-        let key = Value::string(context.arena, key);
-
-        let mapped = context.evaluate_function(func, &[value, key])?;
+        let mapped =
+            context.apply_callback(func, value, || Value::string(context.arena, key), obj)?;
         if !mapped.is_undefined() {
             result.push(mapped);
         }
     }
-
     Ok(result)
 }
 
