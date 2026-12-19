@@ -37,7 +37,7 @@ impl<'a> Parser<'a> {
     pub fn expect(&mut self, expected: TokenKind) -> Result<()> {
         if self.token.kind == TokenKind::End {
             return Err(Error::S0203ExpectedTokenBeforeEnd(
-                self.token.byte_index,
+                self.token.char_index,
                 expected.to_string(),
             ));
         }
@@ -76,7 +76,7 @@ pub fn parse(source: &str) -> Result<Ast> {
     let ast = parser.expression(0)?;
     if !matches!(parser.token().kind, TokenKind::End) {
         return Err(Error::S0201SyntaxError(
-            parser.token().byte_index,
+            parser.token().char_index,
             parser.tokenizer.string_from_token(parser.token()),
         ));
     }
@@ -273,5 +273,58 @@ mod tests {
     )]
     fn parser_tests(source: &str) {
         parse(source).expect("failed to parse");
+    }
+
+    #[test]
+    fn s0208_invalid_function_param_reports_param_token() {
+        assert_eq!(
+            parse("function(x) { $x }").unwrap_err(),
+            Error::S0208InvalidFunctionParam(9, "x".to_string())
+        );
+        assert_eq!(
+            parse("function($x, 1) { $x }").unwrap_err(),
+            Error::S0208InvalidFunctionParam(13, "1".to_string())
+        );
+        assert_eq!(
+            parse("function($x, \"foo\") { $x }").unwrap_err(),
+            Error::S0208InvalidFunctionParam(13, "\"foo\"".to_string())
+        );
+        assert_eq!(
+            parse("function($x, ?) { $x }").unwrap_err(),
+            Error::S0208InvalidFunctionParam(13, "?".to_string())
+        );
+        assert_eq!(
+            parse("function($x, $a + $b) { $x }").unwrap_err(),
+            Error::S0208InvalidFunctionParam(16, "+".to_string())
+        );
+        assert_eq!(
+            parse("λ(foo) { $x }").unwrap_err(),
+            Error::S0208InvalidFunctionParam(2, "foo".to_string())
+        );
+    }
+
+    #[test]
+    fn comment_token_display() {
+        assert_eq!(TokenKind::Comment.to_string(), "(comment)");
+    }
+
+    #[test]
+    fn multibyte_prefix_reports_char_index() {
+        assert_eq!(
+            parse("\"é\" + (1").unwrap_err(),
+            Error::S0203ExpectedTokenBeforeEnd(8, ")".to_string())
+        );
+        assert_eq!(
+            parse("\"é\" 1").unwrap_err(),
+            Error::S0201SyntaxError(4, "1".to_string())
+        );
+        assert_eq!(
+            parse("\"é\" ** 1").unwrap_err(),
+            Error::S0201SyntaxError(4, "**".to_string())
+        );
+        assert_eq!(
+            parse("\"é\" + 1e999").unwrap_err(),
+            Error::S0102LexedNumberOutOfRange(6, "1e999".to_string())
+        );
     }
 }

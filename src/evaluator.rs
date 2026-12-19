@@ -405,27 +405,26 @@ impl<'a> Evaluator<'a> {
             | BinaryOp::Modulus => {
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
 
-                let lhs = if lhs.is_undefined() {
-                    return Ok(Value::undefined());
-                } else if lhs.is_valid_number()? {
-                    lhs.as_f64()
-                } else {
+                if !lhs.is_undefined() && !lhs.is_valid_number()? {
                     return Err(Error::T2001LeftSideNotNumber(
                         node.char_index,
                         op.to_string(),
                     ));
-                };
+                }
 
-                let rhs = if rhs.is_undefined() {
-                    return Ok(Value::undefined());
-                } else if rhs.is_valid_number()? {
-                    rhs.as_f64()
-                } else {
+                if !rhs.is_undefined() && !rhs.is_valid_number()? {
                     return Err(Error::T2002RightSideNotNumber(
                         node.char_index,
                         op.to_string(),
                     ));
-                };
+                }
+
+                if lhs.is_undefined() || rhs.is_undefined() {
+                    return Ok(Value::undefined());
+                }
+
+                let lhs = lhs.as_f64();
+                let rhs = rhs.as_f64();
 
                 let result = match op {
                     BinaryOp::Add => lhs + rhs,
