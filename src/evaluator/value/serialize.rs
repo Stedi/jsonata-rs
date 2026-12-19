@@ -256,10 +256,11 @@ impl<T: Formatter> Serializer<T> {
             Value::Null => self.write(b"null"),
             Value::String(ref string) => self.write_string(string),
             Value::Number(n) => {
-                if self.fail_on_invalid_numbers {
-                    value.is_valid_number()?;
+                if self.fail_on_invalid_numbers && !value.is_valid_number()? {
+                    self.write(b"null");
+                } else {
+                    self.write_number(*n);
                 }
-                self.write_number(*n);
             }
             Value::Bool(true) => self.write(b"true"),
             Value::Bool(false) => self.write(b"false"),
@@ -523,5 +524,42 @@ mod tests {
             escaped.serialize(false),
             r#""pre\"mid\\a\nb\tc\rd\be\ff\u0000\u001fpost""#
         );
+    }
+
+    #[test]
+    fn strict_serializer_handles_nan_and_infinity_in_containers() {
+        let arena = Bump::new();
+
+        let arr_nan = Value::array(&arena, ArrayFlags::empty());
+        arr_nan.push(Value::number(&arena, f64::NAN));
+        assert_eq!(
+            Serializer::new(DumpFormatter, true)
+                .serialize(arr_nan)
+                .unwrap(),
+            "[null]"
+        );
+
+        let obj_nan = Value::object(&arena);
+        obj_nan.insert("a", Value::number(&arena, f64::NAN));
+        assert_eq!(
+            Serializer::new(DumpFormatter, true)
+                .serialize(obj_nan)
+                .unwrap(),
+            r#"{"a":null}"#
+        );
+
+        let arr_inf = Value::array(&arena, ArrayFlags::empty());
+        arr_inf.push(Value::number(&arena, f64::INFINITY));
+        assert!(matches!(
+            Serializer::new(DumpFormatter, true).serialize(arr_inf),
+            Err(crate::Error::D1001NumberOfOutRange(_))
+        ));
+
+        let obj_neg_inf = Value::object(&arena);
+        obj_neg_inf.insert("a", Value::number(&arena, f64::NEG_INFINITY));
+        assert!(matches!(
+            Serializer::new(DumpFormatter, true).serialize(obj_neg_inf),
+            Err(crate::Error::D1001NumberOfOutRange(_))
+        ));
     }
 }

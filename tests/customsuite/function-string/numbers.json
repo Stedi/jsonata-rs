@@ -102,5 +102,25 @@
   {
     "expr": "$string([/\\d+/, /\"/])",
     "result": "[\"\\\\d+\",\"\\\"\"]"
+  },
+  {
+    "expr": "$string([0 / 0])",
+    "result": "[null]"
+  },
+  {
+    "expr": "$string({\"a\": 0 / 0})",
+    "result": "{\"a\":null}"
+  },
+  {
+    "expr": "$string([1 / 0])",
+    "code": "D1001"
+  },
+  {
+    "expr": "$string({\"a\": 1 / 0})",
+    "code": "D1001"
+  },
+  {
+    "expr": "$string(0 / 0)",
+    "code": "D3001"
   }
 ]
