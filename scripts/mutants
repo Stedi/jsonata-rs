@@ -11,7 +11,7 @@ export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=none
 export CARGO_PROFILE_TEST_CODEGEN_UNITS=16
 export RUST_TEST_THREADS=1
 export JSONATA_TESTS_DIR="$PWD/tests"
-if [[ -z "${RUSTC_WRAPPER:-}" ]] && command -v kache >/dev/null; then
+if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v kache >/dev/null; then
     export RUSTC_WRAPPER=kache
 fi
 pattern="${1:-.*}"
