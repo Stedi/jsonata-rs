@@ -54,7 +54,14 @@ run_mutants() {
 run_mutants --dir "$scratch" --output "$output/lib" -e 'src/bin/**' -C=--lib \
     -j "${CARGO_MUTANTS_JOBS:-8}" --jobserver-tasks "${MUTANTS_TASKS:-14}"
 if [[ -n "$(cargo mutants --list -f 'src/bin/**' --re "$pattern")" ]]; then
-    RUST_TEST_THREADS=2 run_mutants --output "$output/bin" -f 'src/bin/**' -j 1
+    bin_targets=(-C=--bins)
+    for test_file in tests/*.rs; do
+        [[ -f "$test_file" ]] || continue
+        name=$(basename "$test_file" .rs)
+        [[ "$name" == "testsuite" ]] && continue
+        bin_targets+=(-C="--test=$name")
+    done
+    RUST_TEST_THREADS=2 run_mutants --output "$output/bin" -f 'src/bin/**' "${bin_targets[@]}" -j 1
 else
     rm -rf "$output/bin"
 fi
