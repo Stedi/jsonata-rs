@@ -19,12 +19,19 @@ output="$PWD/target/mutants"
 mkdir -p "$output"
 
 # Compile the fail-fast fixture runner and unit tests into one executable per
-# library mutant without generating 1,200+ individual #[test] functions or
-# copying the tests/ tree into every worker directory.
+# library mutant without generating 1,200+ individual #[test] functions,
+# copying tests/, or building CLI/build-script dependencies (clap, glob).
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cp -R .cargo Cargo.toml Cargo.lock README.md src "$scratch/"
-printf 'fn main() {}\n' > "$scratch/build.rs"
+rm -rf "$scratch/src/bin"
+awk '
+    /^\[build-dependencies\]/ { skip = 1; next }
+    /^\[/ { skip = 0 }
+    skip { next }
+    /^clap[[:space:]]*=/ { next }
+    { print }
+' Cargo.toml > "$scratch/Cargo.toml"
 cp scripts/mutants-fixtures.rs "$scratch/"
 cat >> "$scratch/src/lib.rs" <<'RUST'
 
@@ -34,6 +41,7 @@ extern crate self as jsonata_rs;
 #[path = "../mutants-fixtures.rs"]
 mod mutants_fixtures;
 RUST
+cargo metadata --offline --manifest-path "$scratch/Cargo.toml" --format-version=1 >/dev/null
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 cp scripts/mutants-runner "$scratch/"
