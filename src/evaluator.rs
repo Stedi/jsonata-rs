@@ -1322,13 +1322,26 @@ impl<'a> Evaluator<'a> {
             Value::Lambda {
                 ref ast,
                 ref frame,
-                input,
+                input: lambda_input,
                 ..
             } => {
                 if let AstKind::Lambda {
-                    ref body, ref args, ..
+                    ref name,
+                    ref body,
+                    ref args,
+                    ref signature,
+                    ..
                 } = ast.kind
                 {
+                    let validated;
+                    let bound_args: &[&'a Value<'a>] = if let Some(sig) = signature.as_deref() {
+                        validated =
+                            sig.validate(self.arena, char_index, name, evaluated_args, input)?;
+                        validated.as_slice()
+                    } else {
+                        evaluated_args
+                    };
+
                     // Create a new frame for use in the lambda, so it can have locals
                     let frame = Frame::new_with_parent(frame);
 
@@ -1337,7 +1350,7 @@ impl<'a> Evaluator<'a> {
                         if let AstKind::Var(ref name) = arg.kind {
                             frame.bind(
                                 name,
-                                evaluated_args
+                                bound_args
                                     .get(index)
                                     .copied()
                                     .unwrap_or_else(Value::undefined),
@@ -1348,7 +1361,7 @@ impl<'a> Evaluator<'a> {
                     }
 
                     // Evaluate the lambda!
-                    self.evaluate(body, input, &frame)
+                    self.evaluate(body, lambda_input, &frame)
                 } else {
                     unreachable!()
                 }

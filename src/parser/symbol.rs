@@ -230,6 +230,27 @@ impl Symbol for Token {
                 let func: Ast;
 
                 if is_lambda {
+                    let signature = if parser.token().kind == TokenKind::LeftAngleBracket {
+                        let sig_pos = parser.token().char_index;
+                        let mut depth = 1usize;
+                        let mut sig = String::from("<");
+                        while depth > 0
+                            && parser.token().kind != TokenKind::LeftBrace
+                            && parser.token().kind != TokenKind::End
+                        {
+                            parser.next_token()?;
+                            match parser.token().kind {
+                                TokenKind::RightAngleBracket => depth -= 1,
+                                TokenKind::LeftAngleBracket => depth += 1,
+                                _ => {}
+                            }
+                            sig.push_str(&parser.token().kind.to_string());
+                        }
+                        parser.expect(TokenKind::RightAngleBracket)?;
+                        Some(Box::new(Signature::parse(&sig, sig_pos)?))
+                    } else {
+                        None
+                    };
                     parser.expect(TokenKind::LeftBrace)?;
                     let body = Box::new(parser.expression(0)?);
                     func = Ast::new(
@@ -237,6 +258,7 @@ impl Symbol for Token {
                             name,
                             args,
                             body,
+                            signature,
                             thunk: false,
                         },
                         self.char_index,

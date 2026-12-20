@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod expressions;
 mod process;
+pub mod signature;
 mod symbol;
 mod tokenizer;
 

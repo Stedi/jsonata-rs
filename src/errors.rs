@@ -29,6 +29,8 @@ pub enum Error {
     S0302UnterminatedRegex(usize),
     // This variant is not present in the JS implementation
     S0303InvalidRegex(usize, String),
+    S0401InvalidTypeParameter(usize, String),
+    S0402ChoiceWithParameterizedType(usize, String),
 
     // Runtime errors
     D1001NumberOfOutRange(f64),
@@ -142,6 +144,8 @@ impl Error {
             Error::S0301EmptyRegex(..) => "S0301",
             Error::S0302UnterminatedRegex(..) => "S0302",
             Error::S0303InvalidRegex(..) => "S0303",
+            Error::S0401InvalidTypeParameter(..) => "S0401",
+            Error::S0402ChoiceWithParameterizedType(..) => "S0402",
 
             // Runtime errors
             Error::D1001NumberOfOutRange(..) => "D1001",
@@ -270,6 +274,10 @@ impl fmt::Display for Error {
             S0303InvalidRegex(ref p, ref message) =>
                 // The error message from `regress::Regex` a "regex parse error: " prefix, so don't be redundant here.
                 write!(f, "{}: {}", p, message),
+            S0401InvalidTypeParameter(ref p, _) =>
+                write!(f, "{}: Type parameters can only be applied to functions and arrays", p),
+            S0402ChoiceWithParameterizedType(ref p, _) =>
+                write!(f, "{}: Choice groups containing parameterized types are not supported", p),
 
             // Runtime errors
             D1001NumberOfOutRange(ref n) => write!(f, "Number out of range: {}", n),
