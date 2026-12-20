@@ -38,6 +38,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
           pin="$RUNNER_TEMP/sync/revision"
           if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
             tag=$(gh api repos/jsonata-js/jsonata/releases/latest --jq .tag_name)
@@ -88,9 +89,11 @@ jobs:
         run: rustup target add wasm32-wasip1
 
       - if: steps.release.outputs.tag != ''
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          tool: wasmtime
+          version: 2026.12.13
+          install_args: wasmtime
+          add_shims_to_path: false
 
       - name: Verify the existing test suite
         if: steps.release.outputs.tag != ''
@@ -106,6 +109,7 @@ jobs:
           REPLAY: ${{ steps.release.outputs.replay }}
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
         run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
           if [[ "$REPLAY" == true ]]; then
             git apply --allow-empty --index --include='tests/testsuite/**' "$RESULTS/fixtures.patch"
           else
@@ -136,6 +140,7 @@ jobs:
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
           UPDATE_BRANCH: ${{ steps.release.outputs.branch }}
         run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
           if git diff --cached --quiet; then
             exit 0
           fi
@@ -175,6 +180,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
         run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
           cargo xtask report-failures "$RUNNER_TEMP/sync/failures.json" "$UPSTREAM_TAG" > "$RUNNER_TEMP/updates.jsonl"
           while IFS= read -r update; do
             endpoint="repos/$GITHUB_REPOSITORY/issues"
