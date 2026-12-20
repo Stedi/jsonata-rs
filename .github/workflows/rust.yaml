@@ -123,7 +123,7 @@ jobs:
     name: Mutation tests (diff)
     env:
       BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha || github.event.before }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest-16-cores
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,8 +147,9 @@ jobs:
           RUSTC_WRAPPER: kache
           KACHE_CACHE_DIR: ${{ runner.temp }}/kache
           KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
-          CARGO_MUTANTS_JOBS: "2"
-          MUTANTS_TASKS: "4"
+          KACHE_CACHE_EXECUTABLES: "0"
+          CARGO_MUTANTS_JOBS: "8"
+          MUTANTS_TASKS: "14"
         run: mise exec -- ./scripts/mutants --in-diff "${RUNNER_TEMP}/pr.diff"
         shell: bash
 

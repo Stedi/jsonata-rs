@@ -1,6 +1,6 @@
 {
-  "comment": "partial application returns an error instead of panicking",
-  "expr": "function($v){$v}(?)",
+  "comment": "partial application of lambda",
+  "expr": "function($v){$v}(?)(42)",
   "bindings": {},
-  "code": "U2000"
+  "result": 42
 }

@@ -1,0 +1,44 @@
+[
+  {
+    "comment": "undefined lhs still validates rhs is numeric (+)",
+    "expr": "$x + true",
+    "data": {},
+    "code": "T2002"
+  },
+  {
+    "comment": "undefined lhs still validates rhs is numeric (*)",
+    "expr": "$x * 'a'",
+    "data": {},
+    "code": "T2002"
+  },
+  {
+    "comment": "undefined rhs still validates lhs is numeric (*)",
+    "expr": "'a' * $x",
+    "data": {},
+    "code": "T2001"
+  },
+  {
+    "comment": "undefined lhs still surfaces rhs non-finite number error",
+    "expr": "$x + (1 / 0)",
+    "data": {},
+    "code": "D1001"
+  },
+  {
+    "comment": "lhs non-numeric error takes precedence over rhs non-finite number check",
+    "expr": "true + (1 / 0)",
+    "data": {},
+    "code": "T2001"
+  },
+  {
+    "comment": "rhs evaluation errors propagate when lhs is undefined",
+    "expr": "$x + $error('boom')",
+    "data": {},
+    "code": "D3137"
+  },
+  {
+    "comment": "both operands undefined yields undefined",
+    "expr": "$x + $y",
+    "data": {},
+    "undefinedResult": true
+  }
+]

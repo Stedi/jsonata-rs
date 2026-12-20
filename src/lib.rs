@@ -125,6 +125,7 @@ impl<'a> JsonAta<'a> {
         bind_native!("abs", 1, fn_abs);
         bind_native!("append", 2, fn_append);
         bind_native!("assert", 2, fn_assert);
+        bind_native!("average", 1, fn_average);
         bind_native!("base64decode", 1, fn_base64_decode);
         bind_native!("base64encode", 1, fn_base64_encode);
         bind_native!("boolean", 1, fn_boolean);
@@ -134,12 +135,14 @@ impl<'a> JsonAta<'a> {
         bind_native!("distinct", 1, fn_distinct);
         bind_native!("each", 2, fn_each);
         bind_native!("error", 1, fn_error);
+        bind_native!("eval", 2, fn_eval);
         bind_native!("exists", 1, fn_exists);
         bind_native!("fromMillis", 3, from_millis);
         bind_native!("toMillis", 2, to_millis);
         bind_native!("single", 2, single);
         bind_native!("filter", 2, fn_filter);
         bind_native!("floor", 1, fn_floor);
+        bind_native!("formatBase", 2, fn_format_base);
         bind_native!("formatNumber", 3, fn_format_number);
         bind_native!("join", 2, fn_join);
         bind_native!("keys", 1, fn_keys);
@@ -161,8 +164,10 @@ impl<'a> JsonAta<'a> {
         bind_native!("replace", 4, fn_replace);
         bind_native!("reverse", 1, fn_reverse);
         bind_native!("round", 2, fn_round);
+        bind_native!("shuffle", 1, fn_shuffle);
         bind_native!("sort", 2, fn_sort);
         bind_native!("split", 3, fn_split);
+        bind_native!("spread", 1, fn_spread);
         bind_native!("sqrt", 1, fn_sqrt);
         bind_native!("string", 1, fn_string);
         bind_native!("substring", 3, fn_substring);
@@ -186,7 +191,6 @@ impl<'a> JsonAta<'a> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Datelike, Offset, Utc};
     use regress::Regex;
 
     use bumpalo::collections::String as BumpString;
@@ -352,20 +356,23 @@ mod tests {
     #[test]
     fn test_now_default_utc() {
         let arena = Bump::new();
+        let before = datetime::now_millis();
         let jsonata = JsonAta::new("$now()", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
+        let after = datetime::now_millis();
         let result_str = result.as_str();
 
-        println!("test_now_default_utc {}", result_str);
-
-        // Check for valid ISO 8601 format and ensure it's in UTC
-        let parsed_result = DateTime::parse_from_rfc3339(&result_str)
-            .expect("Should parse valid ISO 8601 timestamp");
-
-        assert_eq!(
-            parsed_result.offset().fix().local_minus_utc(),
-            0,
-            "Should be UTC"
+        let utc_iso = Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$").unwrap();
+        assert!(
+            utc_iso.find(&result_str).is_some(),
+            "Expected UTC ISO 8601 timestamp, got: {result_str}"
+        );
+        let parsed_millis = datetime::to_millis(&result_str, None)
+            .expect("Should parse valid ISO 8601 timestamp")
+            .expect("Should produce timestamp millis");
+        assert!(
+            (before..=after).contains(&parsed_millis),
+            "Expected {parsed_millis} within {before}..={after}"
         );
     }
 
@@ -431,7 +438,7 @@ mod tests {
             // We expect a T0410ArgumentNotValid error
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 2: Argument 1 of function now does not match function signature"
+                "T0410 @ 0: Argument 2 of function now does not match function signature"
             );
         }
     }
@@ -542,7 +549,7 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "T0410 @ 2: Argument 1 of function now does not match function signature"
+            "T0410 @ 0: Argument 2 of function now does not match function signature"
         );
     }
 
@@ -559,7 +566,7 @@ mod tests {
         if let Err(err) = result {
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 2: Argument 1 of function now does not match function signature"
+                "T0410 @ 0: Argument 2 of function now does not match function signature"
             );
         }
     }
@@ -577,9 +584,68 @@ mod tests {
         if let Err(err) = result {
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 2: Argument 1 of function now does not match function signature"
+                "T0410 @ 0: Argument 2 of function now does not match function signature"
             );
         }
+    }
+
+    #[test]
+    fn test_now_non_string_and_undefined_args() {
+        let arena = Bump::new();
+
+        for (expr, arg_index) in [
+            ("$now(123)", 1),
+            ("$now(true)", 1),
+            ("$now(null)", 1),
+            ("$now('[H]', 123)", 2),
+            ("$now(missing, 123)", 2),
+        ] {
+            let err = JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(Some("{}"), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::T0410ArgumentNotValid(_, idx, ref name) if idx == arg_index && name == "now"),
+                "Expected T0410 for arg {arg_index} on {expr}, got: {err:?}"
+            );
+        }
+
+        let utc_missing = JsonAta::new("$now(missing)", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        let utc_missing_str = utc_missing.as_str();
+        assert!(utc_missing_str.ends_with('Z'), "got {utc_missing_str}");
+        assert!(datetime::to_millis(&utc_missing_str, None)
+            .unwrap()
+            .is_some());
+
+        let tz_only = JsonAta::new("$now(missing, '+0100')", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        let tz_only_str = tz_only.as_str();
+        assert!(tz_only_str.ends_with("+01:00"), "got {tz_only_str}");
+        assert!(datetime::to_millis(&tz_only_str, None).unwrap().is_some());
+
+        let hour_only = JsonAta::new("$now('[H]', missing)", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        let hour: u32 = hour_only.as_str().parse().unwrap();
+        assert!(hour < 24);
+
+        let empty_pic = JsonAta::new("$now('')", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        assert_eq!(empty_pic.as_str(), "");
+
+        let empty_pic_tz = JsonAta::new("$now('', '+0100')", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        assert_eq!(empty_pic_tz.as_str(), "");
     }
 
     #[test]
@@ -848,6 +914,22 @@ mod tests {
 
             assert_eq!(err.code(), "T0410", "Expected type error from {expr}");
         }
+
+        let arena = Bump::new();
+        let bad_tz = JsonAta::new("$now('[Y0001]', 'badtz')", &arena).unwrap();
+        let err = bad_tz.evaluate(None, None).unwrap_err();
+        assert!(
+            matches!(err, Error::T0410ArgumentNotValid(0, 2, ref name) if name == "now"),
+            "Expected T0410 arg 2 at pos 0 for $now bad timezone, got {err:?}"
+        );
+
+        let zero_hour = JsonAta::new(
+            "$toMillis('2024-06-15 00:00am', '[Y0001]-[M01]-[D01] [h01]:[m01][P]')",
+            &arena,
+        )
+        .unwrap();
+        let err = zero_hour.evaluate(None, None).unwrap_err();
+        assert_eq!(err.code(), "D3136");
     }
 
     #[test]
@@ -861,29 +943,21 @@ mod tests {
 
     #[test]
     fn test_from_millis_formats_date() {
-        // Initialize the arena (memory pool) for JSONata
         let arena = Bump::new();
-
-        // Define the JSONata expression for formatting the date
+        let before = datetime::now_millis();
         let jsonata = JsonAta::new("$fromMillis($millis(),'[Y01][M01][D01]')", &arena).unwrap();
-
-        // Evaluate the expression
         let result = jsonata.evaluate(None, None).unwrap();
+        let after = datetime::now_millis();
 
-        // Dynamically compute the expected result
-        let now = Utc::now();
-        let expected = format!(
-            "{:02}{:02}{:02}",
-            now.year() % 100, // Last two digits of the year
-            now.month(),
-            now.day()
+        let expected_before =
+            datetime::format_date(before as f64, Some("[Y01][M01][D01]"), Some(0)).unwrap();
+        let expected_after =
+            datetime::format_date(after as f64, Some("[Y01][M01][D01]"), Some(0)).unwrap();
+
+        let actual = result.as_str();
+        assert!(
+            actual == expected_before || actual == expected_after,
+            "Expected {expected_before} or {expected_after}, got {actual}"
         );
-
-        // Store the result of `to_string` in a variable to ensure it lives long enough
-        let result_string = result.to_string();
-        let actual = result_string.trim_matches('"'); // Trim quotes if present
-
-        // Verify the result matches the expected value
-        assert_eq!(actual, expected);
     }
 }

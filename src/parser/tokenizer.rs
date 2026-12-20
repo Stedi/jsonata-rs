@@ -79,7 +79,7 @@ impl std::fmt::Display for TokenKind {
             Start => write!(f, "(start)"),
             End => write!(f, "(end)"),
             Whitespace => write!(f, "(whitespace)"),
-            Comment => write!(f, "(comment"),
+            Comment => write!(f, "(comment)"),
             Period => write!(f, "."),
             LeftBracket => write!(f, "["),
             RightBracket => write!(f, "]"),
@@ -715,7 +715,7 @@ impl<'a> Tokenizer<'a> {
 
         match n.classify() {
             std::num::FpCategory::Infinite | std::num::FpCategory::Nan => Err(
-                Error::S0102LexedNumberOutOfRange(self.start_byte_index, self.token_string()),
+                Error::S0102LexedNumberOutOfRange(self.start_char_index, self.token_string()),
             ),
             _ => Ok(TokenKind::Number(n)),
         }

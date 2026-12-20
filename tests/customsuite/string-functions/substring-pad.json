@@ -1,0 +1,10 @@
+[
+  { "expr": "['abc'].$substring(1)", "result": "bc" },
+  { "expr": "$substring(1, 2)", "data": "abcd", "result": "bc" },
+  { "expr": "$substring(missing, 1)", "data": "abc", "undefinedResult": true },
+  { "expr": "$substring('abc', missing)", "result": "" },
+  { "expr": "$substringBefore(':')", "data": "abc:def", "result": "abc" },
+  { "expr": "$substringAfter(':')", "data": "abc:def", "result": "def" },
+  { "expr": "$pad(-4, 'x')", "data": "ab", "result": "xxab" },
+  { "expr": "$pad('ab', missing)", "data": "ignored", "result": "ab" }
+]

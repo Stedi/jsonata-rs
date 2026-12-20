@@ -1,0 +1,65 @@
+[
+    {
+        "comment": "apply operator trampolines tail-call thunk returned by lambda",
+        "expr": "\"hello\" ~> (function($x) { $uppercase($x) })",
+        "data": {},
+        "bindings": {},
+        "result": "HELLO"
+    },
+    {
+        "comment": "chained apply operators trampoline tail-call thunks",
+        "expr": "\"hello\" ~> (function($x) { $uppercase($x) }) ~> (function($y) { $lowercase($y) })",
+        "data": {},
+        "bindings": {},
+        "result": "hello"
+    },
+    {
+        "comment": "applying composed function chain trampolines result",
+        "expr": "($f := function($x) { $uppercase($x) }; $g := function($y) { $lowercase($y) }; \"HeLLo\" ~> ($f ~> $g))",
+        "data": {},
+        "bindings": {},
+        "result": "hello"
+    },
+    {
+        "comment": "apply operator trampolines tail-recursive lambda",
+        "expr": "($f := function($n) { $n = 0 ? \"done\" : $f($n - 1) }; 10 ~> $f)",
+        "data": {},
+        "bindings": {},
+        "result": "done"
+    },
+    {
+        "comment": "function chaining with builtins",
+        "expr": "($f := $uppercase ~> $trim; $f(\"  hi  \"))",
+        "data": {},
+        "bindings": {},
+        "result": "HI"
+    },
+    {
+        "comment": "function chaining with lambdas bound to variable",
+        "expr": "($add1 := function($x) { $x + 1 }; $double := function($x) { $x * 2 }; $f := $add1 ~> $double; $f(3))",
+        "data": {},
+        "bindings": {},
+        "result": 8
+    },
+    {
+        "comment": "function chaining with lambdas invoked directly",
+        "expr": "($add1 := function($x) { $x + 1 }; $double := function($x) { $x * 2 }; ($add1 ~> $double)(3))",
+        "data": {},
+        "bindings": {},
+        "result": 8
+    },
+    {
+        "comment": "empty block lambda body returns undefined without underflow",
+        "expr": "($f := function() { () }; $f())",
+        "data": {},
+        "bindings": {},
+        "undefinedResult": true
+    },
+    {
+        "comment": "tail-position function call with predicate preserves predicate",
+        "expr": "($f := function() { $split(\"a,b,c\", \",\")[1] }; $f())",
+        "data": {},
+        "bindings": {},
+        "result": "b"
+    }
+]

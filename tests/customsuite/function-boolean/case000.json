@@ -1,0 +1,12 @@
+[
+  {
+    "comment": "boolean of NaN is false",
+    "expr": "$boolean(0 / 0)",
+    "result": false
+  },
+  {
+    "comment": "boolean of single zero range is false",
+    "expr": "$boolean([0..0])",
+    "result": false
+  }
+]

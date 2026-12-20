@@ -1,0 +1,28 @@
+[
+    {
+        "comment": "leading array constructor after nested array preserves inner array constructor",
+        "expr": "[[10, 20]].([1, 2].$)",
+        "data": {},
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "comment": "leading array constructor after empty nested array preserves inner array constructor",
+        "expr": "[[]].([1, 2].$)",
+        "data": {},
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "comment": "trailing array constructor wraps each element",
+        "expr": "a.[$]",
+        "data": {
+            "a": [1, 2]
+        },
+        "bindings": {},
+        "result": [
+            [1],
+            [2]
+        ]
+    }
+]

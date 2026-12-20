@@ -9,7 +9,7 @@ use value::{ArrayFlags, Value};
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 use std::cell::RefCell;
-use std::collections::{hash_map, HashMap};
+use std::collections::{hash_map, HashMap, HashSet};
 use std::time::Instant;
 
 use super::parser::ast::*;
@@ -127,6 +127,10 @@ impl<'a> Evaluator<'a> {
             } => self.evaluate_function(input, proc, args, is_partial, frame, None)?,
             AstKind::Wildcard => self.evaluate_wildcard(input)?,
             AstKind::Descendent => self.evaluate_descendants(input)?,
+            AstKind::Parent(ref ancestor) => ancestor
+                .as_deref()
+                .and_then(|label| frame.lookup(label))
+                .unwrap_or_else(Value::undefined),
             AstKind::Transform {
                 ref pattern,
                 ref update,
@@ -147,6 +151,12 @@ impl<'a> Evaluator<'a> {
                 if let AstKind::Filter(ref expr) = filter.kind {
                     result = self.evaluate_filter(expr, result, frame)?
                 }
+            }
+        }
+
+        if !matches!(node.kind, AstKind::Path(..)) {
+            if let Some((char_index, ref object)) = node.group_by {
+                result = self.evaluate_group_expression(char_index, object, result, frame)?;
             }
         }
 
@@ -272,7 +282,7 @@ impl<'a> Evaluator<'a> {
         let mut groups: HashMap<String, Group> = HashMap::new();
         let reduce = input.has_flags(ArrayFlags::TUPLE_STREAM);
 
-        let input = if input.is_array() && input.is_empty() {
+        let input = if input.is_array() && input.is_empty() && !reduce {
             let input = Value::array_with_capacity(self.arena, 1, input.get_flags());
             input.push(Value::undefined());
             input
@@ -405,27 +415,26 @@ impl<'a> Evaluator<'a> {
             | BinaryOp::Modulus => {
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
 
-                let lhs = if lhs.is_undefined() {
-                    return Ok(Value::undefined());
-                } else if lhs.is_valid_number()? {
-                    lhs.as_f64()
-                } else {
+                if !lhs.is_undefined() && !lhs.is_valid_number()? {
                     return Err(Error::T2001LeftSideNotNumber(
                         node.char_index,
                         op.to_string(),
                     ));
-                };
+                }
 
-                let rhs = if rhs.is_undefined() {
-                    return Ok(Value::undefined());
-                } else if rhs.is_valid_number()? {
-                    rhs.as_f64()
-                } else {
+                if !rhs.is_undefined() && !rhs.is_valid_number()? {
                     return Err(Error::T2002RightSideNotNumber(
                         node.char_index,
                         op.to_string(),
                     ));
-                };
+                }
+
+                if lhs.is_undefined() || rhs.is_undefined() {
+                    return Ok(Value::undefined());
+                }
+
+                let lhs = lhs.as_f64();
+                let rhs = rhs.as_f64();
 
                 let result = match op {
                     BinaryOp::Add => lhs + rhs,
@@ -517,17 +526,25 @@ impl<'a> Evaluator<'a> {
                     return Ok(Value::undefined());
                 }
 
-                let lhs = lhs.as_isize();
-                let rhs = rhs.as_isize();
+                let lhs_f = lhs.as_f64();
+                let rhs_f = rhs.as_f64();
 
-                if lhs > rhs {
+                if lhs_f > rhs_f {
                     return Ok(Value::undefined());
                 }
 
-                let size = rhs - lhs + 1;
-                if size > 10_000_000 {
-                    return Err(Error::D2014RangeOutOfBounds(node.char_index, size));
+                let size_f = rhs_f - lhs_f + 1.0;
+                if size_f > 10_000_000.0 {
+                    return Err(Error::D2014RangeOutOfBounds(
+                        node.char_index,
+                        size_f as isize,
+                    ));
                 }
+
+                let lhs = isize::try_from(lhs_f as i128)
+                    .map_err(|_| Error::D1001NumberOfOutRange(lhs_f))?;
+                let rhs = isize::try_from(rhs_f as i128)
+                    .map_err(|_| Error::D1001NumberOfOutRange(rhs_f))?;
 
                 Ok(Value::range(self.arena, lhs, rhs))
             }
@@ -568,12 +585,12 @@ impl<'a> Evaluator<'a> {
                 if let AstKind::Function {
                     ref proc,
                     ref args,
-                    is_partial,
+                    is_partial: false,
                     ..
                 } = rhs_ast.kind
                 {
                     // Function invocation with lhs as the first argument
-                    Ok(self.evaluate_function(input, proc, args, is_partial, frame, Some(lhs))?)
+                    Ok(self.evaluate_function(input, proc, args, false, frame, Some(lhs))?)
                 } else {
                     let rhs = self.evaluate(rhs_ast, input, frame)?;
 
@@ -597,13 +614,14 @@ impl<'a> Evaluator<'a> {
                             frame,
                         )?)
                     } else {
-                        Ok(self.apply_function(
+                        let result = self.apply_function(
                             rhs_ast.char_index,
                             Value::undefined(),
                             rhs,
                             &[lhs],
                             frame,
-                        )?)
+                        )?;
+                        self.trampoline_evaluate_value(result, Value::undefined(), frame)
                     }
                 }
             }
@@ -618,7 +636,7 @@ impl<'a> Evaluator<'a> {
                 let rhs = Value::wrap_in_array_if_needed(self.arena, rhs, ArrayFlags::empty());
 
                 for item in rhs.members() {
-                    if item == lhs {
+                    if Self::strict_eq(item, lhs) {
                         return Ok(Value::bool(true));
                     }
                 }
@@ -627,6 +645,17 @@ impl<'a> Evaluator<'a> {
             }
 
             _ => unimplemented!("TODO: binary op not supported yet: {:#?}", *op),
+        }
+    }
+
+    fn strict_eq(lhs: &'a Value<'a>, rhs: &'a Value<'a>) -> bool {
+        match (lhs, rhs) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::NativeFn { name: a, .. }, Value::NativeFn { name: b, .. }) => a == b,
+            _ => std::ptr::eq(lhs, rhs),
         }
     }
 
@@ -713,15 +742,18 @@ impl<'a> Evaluator<'a> {
         }
 
         if node.keep_singleton_array {
-            let flags = result.get_flags();
-            if flags.contains(ArrayFlags::CONS) && !flags.contains(ArrayFlags::SEQUENCE) {
-                result = Value::wrap_in_array(
-                    self.arena,
-                    result,
-                    flags | ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
-                );
+            if let Value::Array(_, flags) = result {
+                if flags.contains(ArrayFlags::CONS) && !flags.contains(ArrayFlags::SEQUENCE) {
+                    result = Value::wrap_in_array(
+                        self.arena,
+                        result,
+                        ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON),
+                    );
+                } else {
+                    result = result
+                        .clone_array_with_flags(self.arena, flags.union(ArrayFlags::SINGLETON));
+                }
             }
-            result = result.clone_array_with_flags(self.arena, flags | ArrayFlags::SINGLETON);
         }
 
         if let Some((char_index, ref object)) = node.group_by {
@@ -753,6 +785,10 @@ impl<'a> Evaluator<'a> {
                 result = self.evaluate_stages(stages, result, frame)?;
             }
             return Ok(result);
+        }
+
+        if !input.is_array() {
+            return Ok(Value::array(self.arena, ArrayFlags::SEQUENCE));
         }
 
         let mut result: Vec<&'a Value<'a>> = Vec::new();
@@ -837,6 +873,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let tuple_bindings = if tuple_bindings.is_undefined() {
+            let input = Value::wrap_in_array_if_needed(self.arena, input, ArrayFlags::empty());
             let tuple_bindings =
                 Value::array_with_capacity(self.arena, input.len(), ArrayFlags::empty());
             for member in input.members() {
@@ -855,11 +892,12 @@ impl<'a> Evaluator<'a> {
             let step_frame = Frame::from_tuple(frame, tuple);
             let mut binding_sequence = self.evaluate(step, &tuple["@"], &step_frame)?;
             if !binding_sequence.is_undefined() {
-                binding_sequence = Value::wrap_in_array_if_needed(
-                    self.arena,
-                    binding_sequence,
-                    ArrayFlags::empty(),
-                );
+                if !binding_sequence.is_array()
+                    || (binding_sequence.has_flags(ArrayFlags::CONS) && step.stages.is_none())
+                {
+                    binding_sequence =
+                        Value::wrap_in_array(self.arena, binding_sequence, ArrayFlags::empty());
+                }
                 for (binding_index, binding) in binding_sequence.members().enumerate() {
                     let output_tuple = Value::object(self.arena);
                     for (key, value) in tuple.entries() {
@@ -879,6 +917,9 @@ impl<'a> Evaluator<'a> {
                         if let Some(ref index_var) = step.index {
                             output_tuple
                                 .insert(index_var, Value::number(self.arena, binding_index as f64));
+                        }
+                        if let Some(ref ancestor_label) = step.ancestor {
+                            output_tuple.insert(ancestor_label, tuple.get_entry("@"));
                         }
                     }
                     result.push(output_tuple);
@@ -935,13 +976,16 @@ impl<'a> Evaluator<'a> {
                 };
 
                 if aa.is_undefined() {
-                    result = if bb.is_undefined() { 0 } else { 1 };
-                    continue;
+                    if bb.is_undefined() {
+                        continue;
+                    }
+                    result = 1;
+                    break;
                 }
 
                 if bb.is_undefined() {
                     result = -1;
-                    continue;
+                    break;
                 }
 
                 if !(aa.is_string() || aa.is_number()) || !(bb.is_string() || bb.is_number()) {
@@ -978,6 +1022,10 @@ impl<'a> Evaluator<'a> {
 
                 if *descending {
                     result = -result;
+                }
+
+                if result != 0 {
+                    break;
                 }
             }
 
@@ -1101,21 +1149,31 @@ impl<'a> Evaluator<'a> {
 
     fn evaluate_wildcard(&self, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
         let mut values = BumpVec::new_in(self.arena);
+        let mut flags = ArrayFlags::SEQUENCE;
 
         let input = input.unwrap_wrapped();
 
+        let mut push_value = |value: &'a Value<'a>| {
+            if value.is_array() {
+                let value = value.flatten(self.arena);
+                fn_append_internal(&mut values, value);
+                flags = ArrayFlags::empty();
+            } else {
+                values.push(value);
+            }
+        };
+
         if input.is_object() {
             for (_key, value) in input.entries() {
-                if value.is_array() {
-                    let value = value.flatten(self.arena);
-                    fn_append_internal(&mut values, value);
-                } else {
-                    values.push(value)
-                }
+                push_value(value);
+            }
+        } else if input.is_array() {
+            for value in input.members() {
+                push_value(value);
             }
         }
 
-        Ok(Value::array_from(self.arena, values, ArrayFlags::SEQUENCE))
+        Ok(Value::array_from(self.arena, values, flags))
     }
 
     fn evaluate_descendants(&self, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
@@ -1158,15 +1216,93 @@ impl<'a> Evaluator<'a> {
         result_sequence
     }
 
+    fn evaluate_partial_application(
+        &self,
+        input: &'a Value<'a>,
+        proc: &Ast,
+        args: &[Ast],
+        frame: &Frame<'a>,
+    ) -> Result<&'a Value<'a>> {
+        let evaluated_proc = self.evaluate(proc, input, frame)?;
+
+        if evaluated_proc.is_undefined() {
+            if let AstKind::Path(ref steps) = proc.kind {
+                if let Some(AstKind::Name(ref name)) = steps.first().map(|s| &s.kind) {
+                    if frame.lookup(name).is_some() {
+                        return Err(Error::T1007PartialNonFunctionSuggest(
+                            proc.char_index,
+                            name.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !evaluated_proc.is_function() && !matches!(evaluated_proc, Value::Regex(_)) {
+            return Err(Error::T1008PartialNonFunction(proc.char_index));
+        }
+
+        let partial_frame = Frame::new_with_parent(frame);
+        let proc_var = "\0proc";
+        partial_frame.bind(proc_var, evaluated_proc);
+
+        let mut lambda_params = Vec::new();
+        let mut call_args = Vec::with_capacity(args.len());
+        let mut placeholder_idx = 0usize;
+
+        for (i, arg) in args.iter().enumerate() {
+            if matches!(arg.kind, AstKind::PartialArg) {
+                let param_name = format!("\0p{placeholder_idx}");
+                placeholder_idx += 1;
+                lambda_params.push(Ast::new(AstKind::Var(param_name.clone()), arg.char_index));
+                call_args.push(Ast::new(AstKind::Var(param_name), arg.char_index));
+            } else {
+                let val = self.evaluate(arg, input, frame)?;
+                let arg_name = format!("\0a{i}");
+                partial_frame.bind(&arg_name, val);
+                call_args.push(Ast::new(AstKind::Var(arg_name), arg.char_index));
+            }
+        }
+
+        let body = Ast::new(
+            AstKind::Function {
+                name: String::new(),
+                proc: Box::new(Ast::new(
+                    AstKind::Var(proc_var.to_string()),
+                    proc.char_index,
+                )),
+                args: call_args,
+                is_partial: false,
+            },
+            proc.char_index,
+        );
+        let lambda_ast = Ast::new(
+            AstKind::Lambda {
+                name: String::new(),
+                args: lambda_params,
+                body: Box::new(body),
+                signature: None,
+                thunk: false,
+            },
+            proc.char_index,
+        );
+
+        Ok(Value::lambda(self.arena, &lambda_ast, input, partial_frame))
+    }
+
     fn evaluate_function(
         &self,
         input: &'a Value<'a>,
         proc: &Ast,
         args: &[Ast],
-        _is_partial: bool,
+        is_partial: bool,
         frame: &Frame<'a>,
         context: Option<&'a Value<'a>>,
     ) -> Result<&'a Value<'a>> {
+        if is_partial {
+            return self.evaluate_partial_application(input, proc, args, frame);
+        }
+
         let evaluated_proc = self.evaluate(proc, input, frame)?;
 
         // Help the user out if they forgot a '$'
@@ -1211,8 +1347,8 @@ impl<'a> Evaluator<'a> {
     fn trampoline_evaluate_value(
         &self,
         mut result: &'a Value<'a>,
-        input: &'a Value<'a>,
-        frame: &Frame<'a>,
+        _input: &'a Value<'a>,
+        _frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         // Trampoline loop for tail-call optimization
         // TODO: This loop needs help
@@ -1241,8 +1377,13 @@ impl<'a> Evaluator<'a> {
                         evaluated_args.push(arg);
                     }
 
-                    result =
-                        self.apply_function(proc.char_index, input, next, &evaluated_args, frame)?;
+                    result = self.apply_function(
+                        proc.char_index,
+                        lambda_input,
+                        next,
+                        &evaluated_args,
+                        lambda_frame,
+                    )?;
                 } else {
                     unreachable!()
                 }
@@ -1266,13 +1407,26 @@ impl<'a> Evaluator<'a> {
             Value::Lambda {
                 ref ast,
                 ref frame,
-                input,
+                input: lambda_input,
                 ..
             } => {
                 if let AstKind::Lambda {
-                    ref body, ref args, ..
+                    ref name,
+                    ref body,
+                    ref args,
+                    ref signature,
+                    ..
                 } = ast.kind
                 {
+                    let validated;
+                    let bound_args: &[&'a Value<'a>] = if let Some(sig) = signature.as_deref() {
+                        validated =
+                            sig.validate(self.arena, char_index, name, evaluated_args, input)?;
+                        validated.as_slice()
+                    } else {
+                        evaluated_args
+                    };
+
                     // Create a new frame for use in the lambda, so it can have locals
                     let frame = Frame::new_with_parent(frame);
 
@@ -1281,7 +1435,7 @@ impl<'a> Evaluator<'a> {
                         if let AstKind::Var(ref name) = arg.kind {
                             frame.bind(
                                 name,
-                                evaluated_args
+                                bound_args
                                     .get(index)
                                     .copied()
                                     .unwrap_or_else(Value::undefined),
@@ -1292,7 +1446,7 @@ impl<'a> Evaluator<'a> {
                     }
 
                     // Evaluate the lambda!
-                    self.evaluate(body, input, &frame)
+                    self.evaluate(body, lambda_input, &frame)
                 } else {
                     unreachable!()
                 }
@@ -1308,7 +1462,23 @@ impl<'a> Evaluator<'a> {
                 ref update,
                 ref delete,
             } => {
-                let input = &evaluated_args[0];
+                let input = match evaluated_args {
+                    [] => {
+                        return Err(Error::T0410ArgumentNotValid(
+                            char_index,
+                            1,
+                            "transform".to_string(),
+                        ));
+                    }
+                    [input] => input,
+                    _ => {
+                        return Err(Error::T0410ArgumentNotValid(
+                            char_index,
+                            2,
+                            "transform".to_string(),
+                        ));
+                    }
+                };
                 self.apply_transformer(input, pattern, update, delete, frame)
             }
             _ => Err(Error::T1006InvokedNonFunction(char_index)),
@@ -1335,16 +1505,31 @@ impl<'a> Evaluator<'a> {
             ));
         }
 
-        let result = input.clone(self.arena);
+        let mut owned = HashSet::new();
+        let result: &'a Value<'a> = deep_clone_value(input, self.arena, &mut owned);
 
-        let matches = self.evaluate(
-            pattern_ast,
-            Value::wrap_in_array(self.arena, result, ArrayFlags::empty()),
-            frame,
-        )?;
+        let pattern_input = if result.is_array() {
+            Value::wrap_in_array(self.arena, result, ArrayFlags::WRAPPED)
+        } else {
+            result
+        };
+        let matches = self.evaluate(pattern_ast, pattern_input, frame)?;
 
         if !matches.is_undefined() {
             let matches = Value::wrap_in_array_if_needed(self.arena, matches, ArrayFlags::empty());
+            for m in matches.members() {
+                if !matches!(
+                    m,
+                    Value::Undefined
+                        | Value::Null
+                        | Value::Number(_)
+                        | Value::Bool(_)
+                        | Value::String(_)
+                ) && !owned.contains(&(m as *const Value<'a>))
+                {
+                    return Err(Error::D1014TransformOutsideCopy(pattern_ast.char_index));
+                }
+            }
             for m in matches.members() {
                 let update = self.evaluate(update_ast, m, frame)?;
                 if !update.is_undefined() {
@@ -1353,8 +1538,14 @@ impl<'a> Evaluator<'a> {
                             update_ast.char_index,
                             update.to_string(),
                         ));
-                    } else {
+                    } else if !std::ptr::eq(update, m) {
                         for (key, value) in update.entries() {
+                            if !m.is_object() {
+                                return Err(Error::T2011UpdateNotObject(
+                                    update_ast.char_index,
+                                    m.to_string(),
+                                ));
+                            }
                             m.__very_unsafe_make_mut().insert(key, value);
                         }
                     }
@@ -1385,5 +1576,424 @@ impl<'a> Evaluator<'a> {
         }
 
         Ok(result)
+    }
+}
+
+fn deep_clone_value<'a>(
+    value: &'a Value<'a>,
+    arena: &'a Bump,
+    owned: &mut HashSet<*const Value<'a>>,
+) -> &'a mut Value<'a> {
+    match value {
+        Value::Array(items, flags) => {
+            let cloned = Value::array_with_capacity(arena, items.len(), *flags);
+            for item in items.iter() {
+                cloned.push(deep_clone_value(item, arena, owned));
+            }
+            owned.insert(cloned as *const Value<'a>);
+            cloned
+        }
+        Value::Object(entries) => {
+            let cloned = Value::object_with_capacity(arena, entries.len());
+            for (key, val) in entries.iter() {
+                cloned.insert(key.as_str(), deep_clone_value(val, arena, owned));
+            }
+            owned.insert(cloned as *const Value<'a>);
+            cloned
+        }
+        Value::Range(_) => {
+            let cloned = value.clone(arena);
+            owned.insert(cloned as *const Value<'a>);
+            cloned
+        }
+        _ => value.clone(arena),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta, Value};
+
+    fn eval_timeboxed<'a>(
+        arena: &'a Bump,
+        expr: &str,
+        input: Option<&str>,
+        max_depth: Option<usize>,
+        time_limit: Option<usize>,
+    ) -> crate::Result<&'a Value<'a>> {
+        let jsonata = JsonAta::new(expr, arena)?;
+        jsonata.evaluate_timeboxed(input, max_depth, time_limit)
+    }
+
+    #[test]
+    fn check_limits_exact_max_depth_boundary() {
+        let arena = Bump::new();
+
+        // Literal expression reaches depth 1
+        assert_eq!(
+            *eval_timeboxed(&arena, "1", None, Some(1), None).unwrap(),
+            1_isize
+        );
+        assert_eq!(
+            eval_timeboxed(&arena, "1", None, Some(0), None),
+            Err(Error::U1001StackOverflow)
+        );
+
+        // Binary expression reaches depth 2
+        assert_eq!(
+            *eval_timeboxed(&arena, "1 + 2", None, Some(2), None).unwrap(),
+            3_isize
+        );
+        assert_eq!(
+            eval_timeboxed(&arena, "1 + 2", None, Some(1), None),
+            Err(Error::U1001StackOverflow)
+        );
+
+        // Sibling expressions in a block decrement depth between evaluations (max depth 2)
+        assert_eq!(
+            *eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(2), None).unwrap(),
+            5_isize
+        );
+        assert_eq!(
+            eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(1), None),
+            Err(Error::U1001StackOverflow)
+        );
+    }
+
+    #[test]
+    fn check_limits_time_limit() {
+        let arena = Bump::new();
+
+        // time_limit = 0 triggers timeout on the second evaluate() call
+        assert_eq!(
+            eval_timeboxed(&arena, "1 + 2", None, None, Some(0)),
+            Err(Error::U1001Timeout)
+        );
+
+        // Generous time limit allows normal evaluation to succeed
+        assert_eq!(
+            *eval_timeboxed(&arena, "1 + 2", None, None, Some(5_000)).unwrap(),
+            3_isize
+        );
+
+        // Infinite tail-recursive loop with bounded max_depth hits time_limit = 1ms cleanly
+        let expr = "($loop := function($n) { $loop($n + 1) }; $loop(0))";
+        assert_eq!(
+            eval_timeboxed(&arena, expr, None, Some(100), Some(1)),
+            Err(Error::U1001Timeout)
+        );
+
+        // Jumping strictly past time_limit (5ms > 1ms) kills `>= -> ==`
+        let jsonata = JsonAta::new("($pause(); 1)", &arena).unwrap();
+        jsonata.register_function("pause", 0, |_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(Value::undefined())
+        });
+        assert_eq!(
+            jsonata.evaluate_timeboxed(None, None, Some(1)),
+            Err(Error::U1001Timeout)
+        );
+    }
+
+    #[test]
+    fn tail_call_optimize_ternary_branches() {
+        let arena = Bump::new();
+
+        let falsy_tail =
+            "($countdown := function($n) { $n <= 0 ? 0 : $countdown($n - 1) }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, falsy_tail, None, Some(20), None).unwrap(),
+            0_isize
+        );
+
+        let truthy_tail =
+            "($countdown := function($n) { $n > 0 ? $countdown($n - 1) : 0 }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, truthy_tail, None, Some(20), None).unwrap(),
+            0_isize
+        );
+    }
+
+    #[test]
+    fn tail_call_optimize_block_bodies() {
+        let arena = Bump::new();
+
+        // Tail call as last statement of a block inside a ternary branch
+        let block_branch = "($countdown := function($n) { $n <= 0 ? 0 : ($next := $n - 1; $countdown($next)) }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, block_branch, None, Some(25), None).unwrap(),
+            0_isize
+        );
+
+        // Tail call inside a block directly as the lambda body
+        let block_body = "($countdown := function($n) { ($next := $n - 1; $next < 0 ? 0 : $countdown($next)) }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, block_body, None, Some(25), None).unwrap(),
+            0_isize
+        );
+    }
+
+    #[test]
+    fn transformer_does_not_mutate_input_or_bound_vars() {
+        let arena = Bump::new();
+
+        // Nested object update must not mutate $orig
+        let expr = JsonAta::new(
+            r#"($orig := $; $t := $ ~> |a|{"x": 9}|; [$orig.a.x, $t.a.x])"#,
+            &arena,
+        )
+        .unwrap();
+        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
+        assert_eq!(out.serialize(false), "[1,9]");
+
+        // Array of objects deletion must not mutate $orig
+        let expr = JsonAta::new(
+            r#"($orig := $; $t := $ ~> |a|{}, ["x"]|; [$orig, $t])"#,
+            &arena,
+        )
+        .unwrap();
+        let out = expr
+            .evaluate(Some(r#"{"a": [{"x": 1}, {"x": 2}]}"#), None)
+            .unwrap();
+        assert_eq!(
+            out.serialize(false),
+            r#"[{"a":[{"x":1},{"x":2}]},{"a":[{},{}]}]"#
+        );
+
+        // Deeply nested object inside array of arrays must not mutate caller-owned Value
+        let inner = Value::object(&arena);
+        inner.insert("x", Value::number(&arena, 1.0));
+        let inner_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        inner_arr.push(inner);
+        let outer_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        outer_arr.push(inner_arr);
+        let root = Value::object(&arena);
+        root.insert("a", outer_arr);
+
+        let expr = JsonAta::new(r#"$v ~> |a[0]|{"x": 9}|"#, &arena).unwrap();
+        expr.assign_var("v", root);
+        let transformed = expr.evaluate(None, None).unwrap();
+        assert_eq!(transformed.serialize(false), r#"{"a":[[{"x":9}]]}"#);
+        assert_eq!(root.serialize(false), r#"{"a":[[{"x":1}]]}"#);
+    }
+
+    #[test]
+    fn trampoline_preserves_thunk_input_and_frame() {
+        let arena = Bump::new();
+
+        // Tail-called $keys() must read the lambda's captured input ({"k": 1}), not the caller's outer input
+        let expr = JsonAta::new(r#"($f := inner.(function() { $keys() }); $f())"#, &arena).unwrap();
+        let out = expr
+            .evaluate(Some(r#"{"inner": {"k": 1}, "outer": 2}"#), None)
+            .unwrap();
+        assert_eq!(out.serialize(false), r#""k""#);
+
+        // Tail-called transformer must see bindings from the lambda's frame, not just the caller's frame
+        let expr = JsonAta::new(
+            r#"($f := function($n) { (|a|{"x": $n}|)($) }; $f(9))"#,
+            &arena,
+        )
+        .unwrap();
+        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
+        assert_eq!(out.serialize(false), r#"{"a":{"x":9}}"#);
+    }
+
+    #[test]
+    fn path_step_after_filtered_array_constructor_does_not_panic() {
+        let arena = Bump::new();
+        for (expr_src, input) in [
+            ("[a][0].a", r#"[[{"a":1}]]"#),
+            ("[a][b=1].a", r#"[{"a":{"b":1}}]"#),
+            (r#"[a][b=1].{"k":b}"#, r#"{"a":{"b":1}}"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert!(
+                out.is_undefined(),
+                "expected undefined for {expr_src} on {input}, got {}",
+                out.serialize(false)
+            );
+        }
+    }
+
+    #[test]
+    fn wildcard_preserves_array_wrapping_for_array_values() {
+        let arena = Bump::new();
+        for (expr_src, input, expected) in [
+            ("*", r#"{"a":[{"b":1}]}"#, r#"[{"b":1}]"#),
+            ("*", r#"{"a":[[{"b":1}],[]]}"#, r#"[{"b":1}]"#),
+            ("*", r#"[[{"a":1}]]"#, r#"[{"a":1}]"#),
+            ("*", r#"{"a":[]}"#, r#"[]"#),
+            ("*", r#"[1]"#, r#"1"#),
+            ("a[0].*", r#"{"a":[{"b":[1]},{"b":[2,3]}]}"#, r#"[1]"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+        }
+    }
+
+    #[test]
+    fn transformer_rejects_external_var_match_with_d1014() {
+        let arena = Bump::new();
+        for (expr_src, input) in [
+            (r#"($ext := {"x": 1}; {} ~> |$ext|{"x": 9}|)"#, "{}"),
+            (r#"($ext := {"x": 1}; {} ~> |$ext|{}, ["x"]|)"#, "{}"),
+            (r#"{} ~> |$sum|{}|"#, "{}"),
+            (r#"{} ~> |function($x){$x}|{}|"#, "{}"),
+            (r#"($r := /foo/; {} ~> |$r|{}|)"#, "{}"),
+            (r#"$ ~> |$$.a|{"x":9}|"#, r#"{"a":{"x":1}}"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let err = expr.evaluate(Some(input), None).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "D1014",
+                "expected D1014 for {expr_src}, got {err}"
+            );
+        }
+
+        // Nested Value::Range inside an array in input belongs to the cloned copy and must not falsely trigger D1014
+        let range_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        range_arr.push(Value::range(&arena, 1, 3));
+        let root_with_range = Value::object(&arena);
+        root_with_range.insert("r", range_arr);
+        let expr = JsonAta::new(r#"$v ~> |r|{}|"#, &arena).unwrap();
+        expr.assign_var("v", root_with_range);
+        let out = expr.evaluate(None, None).unwrap();
+        assert_eq!(out.serialize(false), r#"{"r":[[1,2,3]]}"#);
+
+        // Transformer argument count errors report the exact offending argument index
+        let no_args = JsonAta::new(r#"(|$|{"b": 2}|)()"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(
+            matches!(no_args, Error::T0410ArgumentNotValid(_, 1, _)),
+            "expected T0410 arg 1, got {no_args}"
+        );
+        let too_many_args = JsonAta::new(r#"(|$|{"b": 2}|)({}, {})"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(
+            matches!(too_many_args, Error::T0410ArgumentNotValid(_, 2, _)),
+            "expected T0410 arg 2, got {too_many_args}"
+        );
+
+        // Self-aliasing update `|a|$|` must not panic or corrupt the object
+        let expr = JsonAta::new(r#"$ ~> |a|$|"#, &arena).unwrap();
+        let out = expr
+            .evaluate(Some(r#"{"a": {"x": 1, "y": 2}}"#), None)
+            .unwrap();
+        assert_eq!(*out.get_entry("a").get_entry("x"), 1_isize);
+        assert_eq!(*out.get_entry("a").get_entry("y"), 2_isize);
+
+        // Transforming root array elements with `|$|...|` and `|a|...|`
+        let expr = JsonAta::new(r#"$ ~> |$|{"root": true}|"#, &arena).unwrap();
+        let out = expr.evaluate(Some(r#"[{"x":1},{"x":2}]"#), None).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(*out.get_member(0).get_entry("root"), true);
+        assert_eq!(*out.get_member(1).get_entry("root"), true);
+
+        let expr = JsonAta::new(r#"$ ~> |a|{"x": 9}|"#, &arena).unwrap();
+        let out = expr
+            .evaluate(Some(r#"[{"a":{"x":1}},{"a":{"x":2}}]"#), None)
+            .unwrap();
+        assert_eq!(*out.get_member(0).get_entry("a").get_entry("x"), 9_isize);
+        assert_eq!(*out.get_member(1).get_entry("a").get_entry("x"), 9_isize);
+    }
+
+    #[test]
+    fn group_by_applies_to_non_path_expressions_and_skips_empty_tuple_streams() {
+        let arena = Bump::new();
+        for (expr_src, input, expected) in [
+            (r#"[1, 2]{"a": $}"#, "{}", r#"{"a":[1,2]}"#),
+            (r#"[{"k":"x","v":1}]{k: v}"#, "{}", r#"{"x":1}"#),
+            (r#"(a){k: v}"#, r#"{"a":[{"k":"x","v":1}]}"#, r#"{"x":1}"#),
+            (
+                r#"$append([{"k":"x","v":1}], []){k: v}"#,
+                "{}",
+                r#"{"x":1}"#,
+            ),
+            (r#"[a][0]{k: v}"#, r#"{"a":[]}"#, r#"{}"#),
+            (r#"[a][0]{"k": "v"}"#, r#"{"a":[]}"#, r#"{"k":"v"}"#),
+            (r#"a@$x.missing{"k": "v"}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
+            (r#"a@$x.missing{"k": $x}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+        }
+    }
+
+    #[test]
+    fn tuple_step_after_filtered_array_constructor_does_not_panic() {
+        let arena = Bump::new();
+        for (expr_src, expected) in [
+            ("[a][0].b@$y", r#"{"b":1}"#),
+            ("[a][0].b#$j", "1"),
+            ("[a][0].b@$y.$y", "1"),
+            ("[a][0].b#$j.$j", "0"),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(r#"{"a":{"b":1}}"#), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
+
+        for (expr_src, expected) in [
+            ("a#$i.[$i, k]", r#"[[0,"a1"],[1,"a2"]]"#),
+            ("a#$i.[$i, k][0]", "0"),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr
+                .evaluate(Some(r#"{"a":[{"k":"a1"},{"k":"a2"}]}"#), None)
+                .unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
+    }
+
+    #[test]
+    fn inclusion_operator_uses_strict_equality_for_non_primitives() {
+        let arena = Bump::new();
+        for (expr_src, input, expected) in [
+            (r#"{} in {}"#, "{}", "false"),
+            (r#"{"a":1} in [{"a":1}]"#, "{}", "false"),
+            (r#"[1] in [[1]]"#, "{}", "false"),
+            (r#"a in b"#, r#"{"a":{"k":1},"b":[{"k":1}]}"#, "false"),
+            (r#"($x := {"a":1}; $x in [$x])"#, "{}", "true"),
+            (r#"a in [a]"#, r#"{"a":{"k":1}}"#, "true"),
+            (r#"a in a"#, r#"{"a":{"k":1}}"#, "true"),
+            (r#"$abs in [$abs]"#, "{}", "true"),
+            (r#"({"f": $abs} ~> |$|{}|).f in [$abs]"#, "{}", "true"),
+            (r#"({"f": $abs} ~> |$|{}|).f in [$floor]"#, "{}", "false"),
+            (r#"({"flag": true} ~> |$|{}|).flag in [true]"#, "{}", "true"),
+            (r#"true in [false]"#, "{}", "false"),
+            (r#"($f := function(){1}; $f in [$f])"#, "{}", "true"),
+            (r#"-0 in [0]"#, "{}", "true"),
+            (r#"null in [null]"#, "{}", "true"),
+            (r#"1 in [1..3]"#, "{}", "true"),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+        }
+    }
+
+    #[test]
+    fn range_operator_exact_size_limit_boundary() {
+        let arena = Bump::new();
+
+        // Size past the 10,000,000 limit reports the exact inclusive count (rhs - lhs + 1)
+        let over_limit = JsonAta::new("[0..10000002]", &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(
+            matches!(over_limit, Error::D2014RangeOutOfBounds(_, 10_000_003)),
+            "expected D2014 with size 10_000_003, got {over_limit}"
+        );
     }
 }

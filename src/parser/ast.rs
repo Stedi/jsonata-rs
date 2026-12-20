@@ -1,5 +1,6 @@
 // Re-export for use in evaluator.
 pub use super::expressions::RegexLiteral;
+pub use super::signature::Signature;
 
 // Object constructor, represented by tuples of (key, value)
 pub type Object = Vec<(Ast, Ast)>;
@@ -86,7 +87,7 @@ pub enum AstKind {
     Block(Vec<Ast>),
     Wildcard,
     Descendent,
-    Parent,
+    Parent(Option<String>),
     Function {
         name: String,
         proc: Box<Ast>,
@@ -98,6 +99,7 @@ pub enum AstKind {
         name: String,
         args: Vec<Ast>,
         body: Box<Ast>,
+        signature: Option<Box<Signature>>,
         thunk: bool,
     },
     Ternary {
@@ -148,6 +150,8 @@ pub struct Ast {
 
     // A variable to bind the context of a step to
     pub focus: Option<String>,
+
+    pub ancestor: Option<String>,
 }
 
 impl Default for Ast {
@@ -170,6 +174,7 @@ impl Ast {
             tuple: false,
             index: None,
             focus: None,
+            ancestor: None,
         }
     }
 }

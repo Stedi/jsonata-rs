@@ -7,14 +7,11 @@
         "result": ["a", "b"]
     },
     {
-        "comment": "$merge() on unwrapped array context",
+        "comment": "$merge() requires explicit argument (no implicit array context)",
         "expr": "[[{\"a\": 1}, {\"b\": 2}]].$merge()",
         "data": {},
         "bindings": {},
-        "result": {
-            "a": 1,
-            "b": 2
-        }
+        "code": "T0410"
     },
     {
         "comment": "$string() on unwrapped array context",
@@ -41,17 +38,14 @@
         "result": ["a", "b"]
     },
     {
-        "comment": "$merge() on top-level wrapped array input",
+        "comment": "$merge() requires explicit argument on top-level wrapped array input",
         "expr": "$merge()",
         "data": [
             {"a": 1},
             {"b": 2}
         ],
         "bindings": {},
-        "result": {
-            "a": 1,
-            "b": 2
-        }
+        "code": "T0410"
     },
     {
         "comment": "$string() on top-level wrapped array input",

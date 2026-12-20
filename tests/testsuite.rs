@@ -99,9 +99,10 @@ fn test_case(resource: &str) {
 
                 match result {
                     Ok(result) => {
+                        // A case that expects an error must not pass by evaluating to undefined.
                         assert!(
-                            case["strictExpectedError"] != true || expected_code.is_undefined(),
-                            "Expected error {expected_code}, but evaluation succeeded"
+                            expected_code.is_undefined(),
+                            "Expected error {expected_code}, but evaluation succeeded with {result}",
                         );
                         let expected_result = &case["result"];
 

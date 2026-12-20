@@ -1,0 +1,7 @@
+{
+  "comment": "non-partial function call in tail position uses tail-call optimization",
+  "expr": "($countdown := function($n) { $n = 0 ? 0 : $countdown($n - 1) }; $countdown(50))",
+  "depth": 20,
+  "bindings": {},
+  "result": 0
+}
