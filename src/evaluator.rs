@@ -1438,3 +1438,129 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta, Value};
+
+    fn eval_timeboxed<'a>(
+        arena: &'a Bump,
+        expr: &str,
+        input: Option<&str>,
+        max_depth: Option<usize>,
+        time_limit: Option<usize>,
+    ) -> crate::Result<&'a Value<'a>> {
+        let jsonata = JsonAta::new(expr, arena)?;
+        jsonata.evaluate_timeboxed(input, max_depth, time_limit)
+    }
+
+    #[test]
+    fn check_limits_exact_max_depth_boundary() {
+        let arena = Bump::new();
+
+        // Literal expression reaches depth 1
+        assert_eq!(
+            *eval_timeboxed(&arena, "1", None, Some(1), None).unwrap(),
+            1_isize
+        );
+        assert_eq!(
+            eval_timeboxed(&arena, "1", None, Some(0), None),
+            Err(Error::U1001StackOverflow)
+        );
+
+        // Binary expression reaches depth 2
+        assert_eq!(
+            *eval_timeboxed(&arena, "1 + 2", None, Some(2), None).unwrap(),
+            3_isize
+        );
+        assert_eq!(
+            eval_timeboxed(&arena, "1 + 2", None, Some(1), None),
+            Err(Error::U1001StackOverflow)
+        );
+
+        // Sibling expressions in a block decrement depth between evaluations (max depth 2)
+        assert_eq!(
+            *eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(2), None).unwrap(),
+            5_isize
+        );
+        assert_eq!(
+            eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(1), None),
+            Err(Error::U1001StackOverflow)
+        );
+    }
+
+    #[test]
+    fn check_limits_time_limit() {
+        let arena = Bump::new();
+
+        // time_limit = 0 triggers timeout on the second evaluate() call
+        assert_eq!(
+            eval_timeboxed(&arena, "1 + 2", None, None, Some(0)),
+            Err(Error::U1001Timeout)
+        );
+
+        // Generous time limit allows normal evaluation to succeed
+        assert_eq!(
+            *eval_timeboxed(&arena, "1 + 2", None, None, Some(5_000)).unwrap(),
+            3_isize
+        );
+
+        // Infinite tail-recursive loop with bounded max_depth hits time_limit = 1ms cleanly
+        let expr = "($loop := function($n) { $loop($n + 1) }; $loop(0))";
+        assert_eq!(
+            eval_timeboxed(&arena, expr, None, Some(100), Some(1)),
+            Err(Error::U1001Timeout)
+        );
+
+        // Jumping strictly past time_limit (5ms > 1ms) kills `>= -> ==`
+        let jsonata = JsonAta::new("($pause(); 1)", &arena).unwrap();
+        jsonata.register_function("pause", 0, |_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(Value::undefined())
+        });
+        assert_eq!(
+            jsonata.evaluate_timeboxed(None, None, Some(1)),
+            Err(Error::U1001Timeout)
+        );
+    }
+
+    #[test]
+    fn tail_call_optimize_ternary_branches() {
+        let arena = Bump::new();
+
+        let falsy_tail =
+            "($countdown := function($n) { $n <= 0 ? 0 : $countdown($n - 1) }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, falsy_tail, None, Some(20), None).unwrap(),
+            0_isize
+        );
+
+        let truthy_tail =
+            "($countdown := function($n) { $n > 0 ? $countdown($n - 1) : 0 }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, truthy_tail, None, Some(20), None).unwrap(),
+            0_isize
+        );
+    }
+
+    #[test]
+    fn tail_call_optimize_block_bodies() {
+        let arena = Bump::new();
+
+        // Tail call as last statement of a block inside a ternary branch
+        let block_branch = "($countdown := function($n) { $n <= 0 ? 0 : ($next := $n - 1; $countdown($next)) }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, block_branch, None, Some(25), None).unwrap(),
+            0_isize
+        );
+
+        // Tail call inside a block directly as the lambda body
+        let block_body = "($countdown := function($n) { ($next := $n - 1; $next < 0 ? 0 : $countdown($next)) }; $countdown(50))";
+        assert_eq!(
+            *eval_timeboxed(&arena, block_body, None, Some(25), None).unwrap(),
+            0_isize
+        );
+    }
+}

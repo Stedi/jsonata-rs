@@ -26,5 +26,40 @@
         "data": {},
         "bindings": {},
         "result": "done"
+    },
+    {
+        "comment": "function chaining with builtins",
+        "expr": "($f := $uppercase ~> $trim; $f(\"  hi  \"))",
+        "data": {},
+        "bindings": {},
+        "result": "HI"
+    },
+    {
+        "comment": "function chaining with lambdas bound to variable",
+        "expr": "($add1 := function($x) { $x + 1 }; $double := function($x) { $x * 2 }; $f := $add1 ~> $double; $f(3))",
+        "data": {},
+        "bindings": {},
+        "result": 8
+    },
+    {
+        "comment": "function chaining with lambdas invoked directly",
+        "expr": "($add1 := function($x) { $x + 1 }; $double := function($x) { $x * 2 }; ($add1 ~> $double)(3))",
+        "data": {},
+        "bindings": {},
+        "result": 8
+    },
+    {
+        "comment": "empty block lambda body returns undefined without underflow",
+        "expr": "($f := function() { () }; $f())",
+        "data": {},
+        "bindings": {},
+        "undefinedResult": true
+    },
+    {
+        "comment": "tail-position function call with predicate preserves predicate",
+        "expr": "($f := function() { $split(\"a,b,c\", \",\")[1] }; $f())",
+        "data": {},
+        "bindings": {},
+        "result": "b"
     }
 ]

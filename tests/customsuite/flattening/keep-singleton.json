@@ -71,6 +71,13 @@
         ]
     },
     {
+        "comment": "path evaluation short-circuits when earlier step evaluates to undefined",
+        "expr": "[1, 2][false].a",
+        "data": {},
+        "bindings": {},
+        "undefinedResult": true
+    },
+    {
         "comment": "keep_singleton_array when earlier step evaluates to undefined does not panic",
         "expr": "[1, 2][false].a[]",
         "data": {},
