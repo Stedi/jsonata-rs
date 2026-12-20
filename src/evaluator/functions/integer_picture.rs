@@ -517,7 +517,11 @@ pub fn fn_format_integer<'a>(
     let picture_arg = args.get(1).copied().unwrap_or_else(Value::undefined);
     assert_arg!(picture_arg.is_string(), context, 2);
 
-    let value = value_arg.as_f64().floor();
+    let raw = value_arg.as_f64();
+    if !raw.is_finite() {
+        return Err(Error::D1001NumberOfOutRange(raw));
+    }
+    let value = raw.floor();
     let format = analyze_integer_picture(&picture_arg.as_str(), context.char_index)?;
 
     let negative = value < 0.0;
@@ -692,7 +696,51 @@ pub fn fn_parse_integer<'a>(
 
     if parsed.is_nan() {
         Ok(Value::undefined())
+    } else if !parsed.is_finite() {
+        Err(Error::D1001NumberOfOutRange(parsed))
     } else {
         Ok(Value::number(context.arena, parsed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta};
+
+    #[test]
+    fn format_integer_rejects_non_finite_numbers() {
+        let arena = Bump::new();
+        for expr in [
+            r#"$formatInteger(1 / 0, "1")"#,
+            r#"$formatInteger(-1 / 0, "1")"#,
+            r#"$formatInteger(0 / 0, "1")"#,
+            r#"$formatInteger(1 / 0, "A")"#,
+            r#"$formatInteger(1 / 0, "a")"#,
+            r#"$formatInteger(1 / 0, "W")"#,
+            r#"$formatInteger(0 / 0, "W")"#,
+            r#"$formatInteger(1 / 0, "I")"#,
+        ] {
+            let parsed = JsonAta::new(expr, &arena).unwrap();
+            let err = parsed.evaluate(None, None).unwrap_err();
+            assert!(
+                matches!(err, Error::D1001NumberOfOutRange(_)),
+                "expected D1001 for `{expr}`, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_integer_rejects_non_finite_overflow() {
+        let arena = Bump::new();
+        let huge = "9".repeat(400);
+        let expr = format!(r#"$parseInteger("{huge}", "1")"#);
+        let parsed = JsonAta::new(&expr, &arena).unwrap();
+        let err = parsed.evaluate(None, None).unwrap_err();
+        assert!(
+            matches!(err, Error::D1001NumberOfOutRange(_)),
+            "expected D1001 for overflow in $parseInteger, got {err:?}"
+        );
     }
 }
