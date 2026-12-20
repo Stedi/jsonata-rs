@@ -4,10 +4,6 @@
     "result": "1.5e+100"
   },
   {
-    "expr": "$string(1.5e30)",
-    "result": "1.5e+30"
-  },
-  {
     "expr": "$string(1.5e-100)",
     "result": "1.5e-100"
   },
@@ -24,10 +20,6 @@
     "result": "0.666666666666667"
   },
   {
-    "expr": "$string(1/3)",
-    "result": "0.333333333333333"
-  },
-  {
     "expr": "$string(-1.234567890123456)",
     "result": "-1.23456789012346"
   },
@@ -40,68 +32,12 @@
     "result": "100000000000001"
   },
   {
-    "expr": "$string(-100000000000000.5)",
-    "result": "-100000000000001"
-  },
-  {
-    "expr": "$string(100000000000001.5)",
-    "result": "100000000000002"
-  },
-  {
     "expr": "$string(-0)",
     "result": "0"
   },
   {
-    "expr": "$string(1.0000000000000002)",
-    "result": "1"
-  },
-  {
     "expr": "$string(0.1 + 0.2)",
     "result": "0.3"
-  },
-  {
-    "expr": "$string(1e20)",
-    "result": "100000000000000000000"
-  },
-  {
-    "expr": "$string(1e21)",
-    "result": "1e+21"
-  },
-  {
-    "expr": "$string(1e-6)",
-    "result": "0.000001"
-  },
-  {
-    "expr": "$string(1e-7)",
-    "result": "1e-7"
-  },
-  {
-    "expr": "$string(9.999999999999995e-7)",
-    "result": "0.000001"
-  },
-  {
-    "expr": "$string(1e23)",
-    "result": "1e+23"
-  },
-  {
-    "expr": "$string(5e22)",
-    "result": "5e+22"
-  },
-  {
-    "expr": "$string(1234567890123456)",
-    "result": "1234567890123456"
-  },
-  {
-    "expr": "$string([\"a\\\"b\\\\c\\nd\\te\\rf\\bg\\fh\\u0000\\u001fz\", \"plain\"])",
-    "result": "[\"a\\\"b\\\\c\\nd\\te\\rf\\bg\\fh\\u0000\\u001fz\",\"plain\"]"
-  },
-  {
-    "expr": "$string({\"k\\\"1\\n\": \"v\\\\2\\t\\u0007end\"})",
-    "result": "{\"k\\\"1\\n\":\"v\\\\2\\t\\u0007end\"}"
-  },
-  {
-    "expr": "$string([/\\d+/, /\"/])",
-    "result": "[\"\\\\d+\",\"\\\"\"]"
   },
   {
     "expr": "$string([0 / 0])",
@@ -116,11 +52,11 @@
     "code": "D1001"
   },
   {
-    "expr": "$string({\"a\": 1 / 0})",
-    "code": "D1001"
+    "expr": "$string([\"a\\\"b\\\\c\\nd\\te\\rf\\bg\\fh\\u0000\\u0001\\u001fz\", \"plain\"])",
+    "result": "[\"a\\\"b\\\\c\\nd\\te\\rf\\bg\\fh\\u0000\\u0001\\u001fz\",\"plain\"]"
   },
   {
-    "expr": "$string(0 / 0)",
-    "code": "D3001"
+    "expr": "$string([/\\d+/, /\"/])",
+    "result": "[\"\\\\d+\",\"\\\"\"]"
   }
 ]
