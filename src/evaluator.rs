@@ -908,6 +908,31 @@ impl<'a> Evaluator<'a> {
                 is_tuple_stream = true;
             }
 
+            // Fast path: plain field lookup on a single object with no limits, stages, or index binding.
+            if !is_tuple_stream
+                && !self.has_limits
+                && step.index.is_none()
+                && step.stages.is_none()
+                && step.predicates.is_none()
+                && !step.keep_array
+                && !step.keep_singleton_array
+            {
+                if let (AstKind::Name(ref name), Value::Object(obj)) = (&step.kind, input) {
+                    let found = obj
+                        .get(name.as_str())
+                        .copied()
+                        .unwrap_or_else(Value::undefined);
+                    if !found.is_array() {
+                        result = found;
+                        if result.is_undefined() {
+                            break;
+                        }
+                        input = result;
+                        continue;
+                    }
+                }
+            }
+
             // If the first step is an explicit array constructor, then just evaluate that
             // (i.e. don't iterate over a context array)
             if step_index == 0 && step.cons_array {
