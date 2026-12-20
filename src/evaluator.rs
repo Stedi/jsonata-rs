@@ -1242,8 +1242,8 @@ impl<'a> Evaluator<'a> {
     fn trampoline_evaluate_value(
         &self,
         mut result: &'a Value<'a>,
-        input: &'a Value<'a>,
-        frame: &Frame<'a>,
+        _input: &'a Value<'a>,
+        _frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         // Trampoline loop for tail-call optimization
         // TODO: This loop needs help
@@ -1272,8 +1272,13 @@ impl<'a> Evaluator<'a> {
                         evaluated_args.push(arg);
                     }
 
-                    result =
-                        self.apply_function(proc.char_index, input, next, &evaluated_args, frame)?;
+                    result = self.apply_function(
+                        proc.char_index,
+                        lambda_input,
+                        next,
+                        &evaluated_args,
+                        lambda_frame,
+                    )?;
                 } else {
                     unreachable!()
                 }
@@ -1380,7 +1385,7 @@ impl<'a> Evaluator<'a> {
             ));
         }
 
-        let result = input.clone(self.arena);
+        let result = deep_clone_value(input, self.arena);
 
         let matches = self.evaluate(
             pattern_ast,
@@ -1436,6 +1441,26 @@ impl<'a> Evaluator<'a> {
         }
 
         Ok(result)
+    }
+}
+
+fn deep_clone_value<'a>(value: &'a Value<'a>, arena: &'a Bump) -> &'a mut Value<'a> {
+    match value {
+        Value::Array(items, flags) => {
+            let cloned = Value::array_with_capacity(arena, items.len(), *flags);
+            for item in items.iter() {
+                cloned.push(deep_clone_value(item, arena));
+            }
+            cloned
+        }
+        Value::Object(entries) => {
+            let cloned = Value::object_with_capacity(arena, entries.len());
+            for (key, val) in entries.iter() {
+                cloned.insert(key.as_str(), deep_clone_value(val, arena));
+            }
+            cloned
+        }
+        _ => value.clone(arena),
     }
 }
 
@@ -1562,5 +1587,70 @@ mod tests {
             *eval_timeboxed(&arena, block_body, None, Some(25), None).unwrap(),
             0_isize
         );
+    }
+
+    #[test]
+    fn transformer_does_not_mutate_input_or_bound_vars() {
+        let arena = Bump::new();
+
+        // Nested object update must not mutate $orig
+        let expr = JsonAta::new(
+            r#"($orig := $; $t := $ ~> |a|{"x": 9}|; [$orig.a.x, $t.a.x])"#,
+            &arena,
+        )
+        .unwrap();
+        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
+        assert_eq!(out.serialize(false), "[1,9]");
+
+        // Array of objects deletion must not mutate $orig
+        let expr = JsonAta::new(
+            r#"($orig := $; $t := $ ~> |a|{}, ["x"]|; [$orig, $t])"#,
+            &arena,
+        )
+        .unwrap();
+        let out = expr
+            .evaluate(Some(r#"{"a": [{"x": 1}, {"x": 2}]}"#), None)
+            .unwrap();
+        assert_eq!(
+            out.serialize(false),
+            r#"[{"a":[{"x":1},{"x":2}]},{"a":[{},{}]}]"#
+        );
+
+        // Deeply nested object inside array of arrays must not mutate caller-owned Value
+        let inner = Value::object(&arena);
+        inner.insert("x", Value::number(&arena, 1.0));
+        let inner_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        inner_arr.push(inner);
+        let outer_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        outer_arr.push(inner_arr);
+        let root = Value::object(&arena);
+        root.insert("a", outer_arr);
+
+        let expr = JsonAta::new(r#"$v ~> |a[0]|{"x": 9}|"#, &arena).unwrap();
+        expr.assign_var("v", root);
+        let transformed = expr.evaluate(None, None).unwrap();
+        assert_eq!(transformed.serialize(false), r#"{"a":[[{"x":9}]]}"#);
+        assert_eq!(root.serialize(false), r#"{"a":[[{"x":1}]]}"#);
+    }
+
+    #[test]
+    fn trampoline_preserves_thunk_input_and_frame() {
+        let arena = Bump::new();
+
+        // Tail-called $keys() must read the lambda's captured input ({"k": 1}), not the caller's outer input
+        let expr = JsonAta::new(r#"($f := inner.(function() { $keys() }); $f())"#, &arena).unwrap();
+        let out = expr
+            .evaluate(Some(r#"{"inner": {"k": 1}, "outer": 2}"#), None)
+            .unwrap();
+        assert_eq!(out.serialize(false), r#""k""#);
+
+        // Tail-called transformer must see bindings from the lambda's frame, not just the caller's frame
+        let expr = JsonAta::new(
+            r#"($f := function($n) { (|a|{"x": $n}|)($) }; $f(9))"#,
+            &arena,
+        )
+        .unwrap();
+        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
+        assert_eq!(out.serialize(false), r#"{"a":{"x":9}}"#);
     }
 }
