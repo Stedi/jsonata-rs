@@ -10,6 +10,9 @@ repository = "https://github.com/Stedi/jsonata-rs/"
 keywords = ["jsonata", "json"]
 categories = ["command-line-utilities", "compilers", "parser-implementations"]
 
+[package.metadata.cargo-shear]
+ignored-paths = ["scripts/mutants-fixtures.rs"]
+
 [dependencies]
 base64 = "0.23.0"
 bitflags = "2.5.0"
