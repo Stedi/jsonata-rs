@@ -148,6 +148,7 @@ impl TokenKind {
                 | Minus
                 | Ampersand
                 | ForwardSlash
+                | Pipe
                 | Bind
                 | And
                 | Or
@@ -1151,6 +1152,8 @@ mod tests {
             "1 - /a/",
             r#""x" & /a/"#,
             "1 / /a/",
+            "{} ~> |/a/|{}|",
+            "|a|/a/|",
         ] {
             let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
                 panic!("Failed to tokenize {}: {:?}", expr, e);
