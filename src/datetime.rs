@@ -144,12 +144,11 @@ impl Field {
     /// at every multiple of one interval, as in `#,###,##0`.
     fn regular_interval(&self) -> Option<usize> {
         let &(interval, ch) = self.separators.first()?;
-        let regular = interval > 0
-            && self
-                .separators
-                .iter()
-                .enumerate()
-                .all(|(i, &s)| s == ((i + 1) * interval, ch));
+        let regular = self
+            .separators
+            .iter()
+            .enumerate()
+            .all(|(i, &s)| s == ((i + 1) * interval, ch));
         regular.then_some(interval)
     }
 

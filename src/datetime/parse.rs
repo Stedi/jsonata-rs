@@ -550,4 +550,16 @@ mod tests {
             Err(Error::D3136MissingDateComponents)
         );
     }
+
+    #[test]
+    fn calendar_and_era_specifiers_raise_d3133_when_parsing() {
+        assert_eq!(
+            to_millis("2020 ISO", Some("[Y0001] [C]")),
+            Err(Error::D3133PictureStringNameModifierError("C".into()))
+        );
+        assert_eq!(
+            to_millis("2020 ISO", Some("[Y0001] [E]")),
+            Err(Error::D3133PictureStringNameModifierError("E".into()))
+        );
+    }
 }

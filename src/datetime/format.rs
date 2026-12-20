@@ -309,4 +309,18 @@ mod tests {
             Ok("13th".into())
         );
     }
+
+    #[test]
+    fn format_date_repeats_regular_grouping_separators_and_keeps_irregular_ones() {
+        // 2024-01-01T00:00:00Z
+        let jan_1_2024 = 1_704_067_200_000.0;
+        assert_eq!(
+            format_date(jan_1_2024, Some("[Y#,##,#0,7]"), Some(Utc.fix())),
+            Ok("0,00,20,24".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024, Some("[Y#,#,#0,7]"), Some(Utc.fix())),
+            Ok("0002,0,24".into())
+        );
+    }
 }
