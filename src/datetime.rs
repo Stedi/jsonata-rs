@@ -3,8 +3,8 @@ mod format;
 mod numbers;
 mod parse;
 
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use std::borrow::Cow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{Error, Result};
 
@@ -233,52 +233,147 @@ const DAYS: [&str; 7] = [
     "Sunday",
 ];
 
+const MILLIS_PER_DAY: i64 = 86_400_000;
+const MAX_MILLIS: i64 = 8_640_000_000_000_000;
+const DAYS_BEFORE_MONTH: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+pub fn now_millis() -> i64 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_nanos().div_ceil(1_000_000) as i64),
+    }
+}
+
+fn is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    Some(match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return None,
+    })
+}
+
+fn day_of_year(year: i32, month: u32, day: u32) -> u32 {
+    DAYS_BEFORE_MONTH[(month - 1) as usize] + day + u32::from(month > 2 && is_leap_year(year))
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::from(yoe) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + i64::from(m <= 2)) as i32, m, d)
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if day < 1 || day > days_in_month(year, month)? {
+        return None;
+    }
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + i64::from(doe) - 719_468)
+}
+
+fn days_from_ordinal(year: i32, ordinal: u32) -> Option<i64> {
+    let max_day = if is_leap_year(year) { 366 } else { 365 };
+    if ordinal < 1 || ordinal > max_day {
+        return None;
+    }
+    Some(days_from_civil(year, 1, 1)? + i64::from(ordinal - 1))
+}
+
+fn timestamp_millis(days: i64, hour: u32, minute: u32, second: u32, millis: u32) -> Option<i64> {
+    if hour >= 24 || minute >= 60 || second >= 60 || millis >= 1000 {
+        return None;
+    }
+    let day_ms = i64::from(((hour * 60 + minute) * 60 + second) * 1000 + millis);
+    days.checked_mul(MILLIS_PER_DAY)?.checked_add(day_ms)
+}
+
 struct Date {
-    time: DateTime<Utc>,
-    year_shift: i32,
+    days: i64,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millis: u32,
 }
 
 impl Date {
     fn new(millis: f64) -> Option<Self> {
-        // JavaScript allows dates slightly beyond chrono's range. Gregorian
-        // weekdays and leap years repeat every 400 years.
-        if !millis.is_finite() || millis.abs() > 8.64e15 {
+        if !millis.is_finite() || millis.abs() > MAX_MILLIS as f64 {
             return None;
         }
-        let millis = millis as i64;
-        const CYCLE_MILLIS: i64 = 146_097 * 86_400_000;
-        let cycles = millis / CYCLE_MILLIS;
-        Some(Self {
-            time: DateTime::from_timestamp_millis(millis % CYCLE_MILLIS)?,
-            year_shift: cycles as i32 * 400,
-        })
+        Some(Self::from_millis(millis as i64))
+    }
+
+    fn from_millis(millis: i64) -> Self {
+        let days = millis.div_euclid(MILLIS_PER_DAY);
+        let time = millis.rem_euclid(MILLIS_PER_DAY) as u32;
+        let (year, month, day) = civil_from_days(days);
+        Self {
+            days,
+            year,
+            month,
+            day,
+            hour: time / 3_600_000,
+            minute: (time / 60_000) % 60,
+            second: (time / 1_000) % 60,
+            millis: time % 1_000,
+        }
+    }
+
+    fn now() -> Self {
+        Self::from_millis(now_millis())
+    }
+
+    fn weekday(&self) -> u32 {
+        ((self.days + 3).rem_euclid(7) + 1) as u32
+    }
+
+    fn thursday(&self) -> (i32, u32, u32) {
+        civil_from_days(self.days + (4 - i64::from(self.weekday())))
     }
 
     fn component(&self, c: char) -> i32 {
-        let d = self.time;
         match c {
-            'Y' => d.year() + self.year_shift,
-            'M' => d.month() as i32,
-            'D' => d.day() as i32,
-            'd' => d.ordinal() as i32,
-            'F' => d.weekday().number_from_monday() as i32,
-            'W' => d.iso_week().week() as i32,
-            'X' => d.iso_week().year() + self.year_shift,
-            'x' | 'w' => {
-                // A week belongs to the month containing its Thursday.
-                let thursday = d + Duration::days(4 - i64::from(d.weekday().number_from_monday()));
-                if c == 'x' {
-                    thursday.month() as i32
-                } else {
-                    (thursday.day0() / 7 + 1) as i32
-                }
+            'Y' => self.year,
+            'M' => self.month as i32,
+            'D' => self.day as i32,
+            'd' => day_of_year(self.year, self.month, self.day) as i32,
+            'F' => self.weekday() as i32,
+            'W' => {
+                let (y, m, d) = self.thursday();
+                ((day_of_year(y, m, d) - 1) / 7 + 1) as i32
             }
-            'H' => d.hour() as i32,
-            'h' => d.hour12().1 as i32,
-            'm' => d.minute() as i32,
-            's' => d.second() as i32,
-            'f' => d.timestamp_subsec_millis() as i32,
-            'P' => i32::from(d.hour12().0),
+            'X' => self.thursday().0,
+            'x' => self.thursday().1 as i32,
+            'w' => ((self.thursday().2 - 1) / 7 + 1) as i32,
+            'H' => self.hour as i32,
+            'h' => match self.hour % 12 {
+                0 => 12,
+                h => h as i32,
+            },
+            'm' => self.minute as i32,
+            's' => self.second as i32,
+            'f' => self.millis as i32,
+            'P' => i32::from(self.hour >= 12),
             _ => unreachable!(),
         }
     }

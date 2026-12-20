@@ -1,8 +1,10 @@
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use hashbrown::HashMap;
 use std::sync::LazyLock;
 
-use super::{numbers, picture, Date, Field, Part, Presentation};
+use super::{
+    days_from_civil, days_from_ordinal, numbers, picture, timestamp_millis, Date, Field, Part,
+    Presentation, MAX_MILLIS,
+};
 use crate::{Error, Result};
 
 pub fn to_millis(text: &str, pattern: Option<&str>) -> Result<Option<i64>> {
@@ -38,31 +40,74 @@ pub fn to_millis(text: &str, pattern: Option<&str>) -> Result<Option<i64>> {
     timestamp(fields)
 }
 
-fn iso(text: &str) -> Option<i64> {
-    if text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit()) {
-        let date = NaiveDate::from_ymd_opt(text.parse().ok()?, 1, 1)?;
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
-    }
-    if text.len() == 7 || text.len() == 10 {
-        let full = if text.len() == 7 {
-            format!("{text}-01")
-        } else {
-            text.to_owned()
-        };
-        let date = NaiveDate::parse_from_str(&full, "%Y-%m-%d").ok()?;
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
-    }
-    if text.as_bytes().get(10) != Some(&b'T') {
+fn parse_digits<T: std::str::FromStr>(bytes: &[u8]) -> Option<T> {
+    if !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    DateTime::parse_from_rfc3339(text)
-        .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z"))
-        .map(|d| d.timestamp_millis())
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
-                .map(|d| d.and_utc().timestamp_millis())
-        })
-        .ok()
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn iso(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() == 4 {
+        let year: i32 = parse_digits(bytes)?;
+        return timestamp_millis(days_from_civil(year, 1, 1)?, 0, 0, 0, 0);
+    }
+    if bytes.len() == 7 && bytes[4] == b'-' {
+        let year: i32 = parse_digits(&bytes[0..4])?;
+        let month: u32 = parse_digits(&bytes[5..7])?;
+        return timestamp_millis(days_from_civil(year, month, 1)?, 0, 0, 0, 0);
+    }
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = parse_digits(&bytes[0..4])?;
+    let month: u32 = parse_digits(&bytes[5..7])?;
+    let day: u32 = parse_digits(&bytes[8..10])?;
+    let days = days_from_civil(year, month, day)?;
+    if bytes.len() == 10 {
+        return timestamp_millis(days, 0, 0, 0, 0);
+    }
+    if bytes.len() < 19 || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let hour: u32 = parse_digits(&bytes[11..13])?;
+    let minute: u32 = parse_digits(&bytes[14..16])?;
+    let second: u32 = parse_digits(&bytes[17..19])?;
+    let mut rest = &bytes[19..];
+    let mut millis = 0u32;
+    if let Some(after_dot) = rest.strip_prefix(b".") {
+        let digits_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        for (i, &b) in after_dot[..digits_len].iter().take(3).enumerate() {
+            millis += u32::from(b - b'0') * 10u32.pow(2 - i as u32);
+        }
+        rest = &after_dot[digits_len..];
+    }
+    let offset_minutes: i64 = match rest {
+        [] | [b'Z'] | [b'z'] => 0,
+        [sign @ (b'+' | b'-'), tz @ ..] => {
+            let (hh, mm): (u32, u32) = match tz {
+                [h0, h1, b':', m0, m1] | [h0, h1, m0, m1] => {
+                    (parse_digits(&[*h0, *h1])?, parse_digits(&[*m0, *m1])?)
+                }
+                _ => return None,
+            };
+            if hh >= 24 || mm >= 60 {
+                return None;
+            }
+            let total = i64::from(hh * 60 + mm);
+            if *sign == b'-' {
+                -total
+            } else {
+                total
+            }
+        }
+        _ => return None,
+    };
+    timestamp_millis(days, hour, minute, second, millis)?.checked_sub(offset_minutes * 60_000)
 }
 
 // Match case-insensitively without expanding a character (ß) or folding
@@ -375,10 +420,7 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
     if "XxWw".chars().any(|c| fields.contains_key(&c)) {
         return Err(Error::D3136MissingDateComponents);
     }
-    let now = Date {
-        time: Utc::now(),
-        year_shift: 0,
-    };
+    let now = Date::now();
     let ordinal = fields.contains_key(&'d');
     let twelve_hour = fields.contains_key(&'h') || fields.contains_key(&'P');
     let date = if ordinal { "Yd" } else { "YMD" };
@@ -414,10 +456,15 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
     if (0..100).contains(&year) {
         year += 1900;
     }
-    let date = if ordinal {
-        NaiveDate::from_yo_opt(year, field('d')? as u32)
+    let days = if ordinal {
+        u32::try_from(field('d')?)
+            .ok()
+            .and_then(|d| days_from_ordinal(year, d))
     } else {
-        NaiveDate::from_ymd_opt(year, field('M')? as u32, field('D')? as u32)
+        u32::try_from(field('M')?)
+            .ok()
+            .zip(u32::try_from(field('D')?).ok())
+            .and_then(|(m, d)| days_from_civil(year, m, d))
     };
     let hour = if twelve_hour {
         let h = field('h')?;
@@ -433,17 +480,20 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
         .or_else(|| fields.get(&'z'))
         .copied()
         .unwrap_or(0);
-    let Some(date) = date else {
+    let Some(days) = days else {
         return Ok(None);
     };
-    Ok(date
-        .and_hms_milli_opt(
-            hour as u32,
-            field('m')? as u32,
-            field('s')? as u32,
-            field('f')? as u32,
-        )
-        .map(|dt| dt.and_utc().timestamp_millis() - i64::from(offset) * 60_000))
+    let (Ok(hour), Ok(minute), Ok(second), Ok(millis)) = (
+        u32::try_from(hour),
+        u32::try_from(field('m')?),
+        u32::try_from(field('s')?),
+        u32::try_from(field('f')?),
+    ) else {
+        return Ok(None);
+    };
+    Ok(timestamp_millis(days, hour, minute, second, millis)
+        .and_then(|ts| ts.checked_sub(i64::from(offset) * 60_000))
+        .filter(|ts| ts.abs() <= MAX_MILLIS))
 }
 
 #[cfg(test)]

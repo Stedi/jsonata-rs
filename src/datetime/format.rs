@@ -1,4 +1,3 @@
-use chrono::FixedOffset;
 use std::sync::LazyLock;
 
 use super::{numbers, picture, Date, Field, Part, Presentation};
@@ -6,22 +5,22 @@ use crate::{Error, Result};
 
 const ISO: &str = "[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01].[f001][Z01:01t]";
 
-pub fn parse_timezone_offset(zone: &str) -> Option<FixedOffset> {
+pub fn parse_timezone_offset(zone: &str) -> Option<i32> {
     let digits = zone.strip_prefix(['+', '-']).unwrap_or(zone);
     if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let offset = zone.parse::<i32>().ok()?;
-    FixedOffset::east_opt((offset / 100 * 60 + offset % 100) * 60)
+    let minutes = offset / 100 * 60 + offset % 100;
+    (minutes.abs() < 24 * 60).then_some(minutes)
 }
 
 pub fn format_date(
     millis: f64,
     pattern: Option<&str>,
-    offset: Option<FixedOffset>,
+    offset_minutes: Option<i32>,
 ) -> Result<String> {
-    let minutes = offset.map(|z| z.local_minus_utc() / 60);
-    let date = minutes.and_then(|m| Date::new(millis + f64::from(m) * 60_000.0));
+    let date = offset_minutes.and_then(|m| Date::new(millis + f64::from(m) * 60_000.0));
     let mut output = String::new();
     #[expect(
         clippy::expect_used,
@@ -40,7 +39,7 @@ pub fn format_date(
     for part in parts {
         match part {
             Part::Literal(s) => output.push_str(s),
-            Part::Field(field) => output.push_str(&field.format(date.as_ref(), minutes)?),
+            Part::Field(field) => output.push_str(&field.format(date.as_ref(), offset_minutes)?),
         }
     }
     Ok(output)
@@ -241,8 +240,6 @@ impl Field {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Offset, Utc};
-
     use super::{format_date, parse_timezone_offset};
 
     #[test]
@@ -258,21 +255,15 @@ mod tests {
         // 2500-06-15T00:00:00Z is past one 400-year Gregorian cycle from 1970.
         let millis_2500 = 16_739_548_800_000.0;
         assert_eq!(
-            format_date(millis_2500, Some("[X]"), Some(Utc.fix())),
+            format_date(millis_2500, Some("[X]"), Some(0)),
             Ok("2500".into())
         );
     }
 
     #[test]
     fn format_date_out_of_range_period_case() {
-        assert_eq!(
-            format_date(1e20, Some("[PN]"), Some(Utc.fix())),
-            Ok("AM".into())
-        );
-        assert_eq!(
-            format_date(1e20, Some("[Pn]"), Some(Utc.fix())),
-            Ok("am".into())
-        );
+        assert_eq!(format_date(1e20, Some("[PN]"), Some(0)), Ok("AM".into()));
+        assert_eq!(format_date(1e20, Some("[Pn]"), Some(0)), Ok("am".into()));
     }
 
     #[test]
@@ -281,31 +272,31 @@ mod tests {
         let jan_1_2024 = 1_704_067_200_000.0;
         let day_ms = 86_400_000.0;
         assert_eq!(
-            format_date(jan_1_2024, Some("[YWw]"), Some(Utc.fix())),
+            format_date(jan_1_2024, Some("[YWw]"), Some(0)),
             Ok("Two Thousand and Twenty-Four".into())
         );
         assert_eq!(
-            format_date(jan_1_2024, Some("[D1o]"), Some(Utc.fix())),
+            format_date(jan_1_2024, Some("[D1o]"), Some(0)),
             Ok("1st".into())
         );
         assert_eq!(
-            format_date(jan_1_2024 + day_ms, Some("[D1o]"), Some(Utc.fix())),
+            format_date(jan_1_2024 + day_ms, Some("[D1o]"), Some(0)),
             Ok("2nd".into())
         );
         assert_eq!(
-            format_date(jan_1_2024 + 2.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            format_date(jan_1_2024 + 2.0 * day_ms, Some("[D1o]"), Some(0)),
             Ok("3rd".into())
         );
         assert_eq!(
-            format_date(jan_1_2024 + 10.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            format_date(jan_1_2024 + 10.0 * day_ms, Some("[D1o]"), Some(0)),
             Ok("11th".into())
         );
         assert_eq!(
-            format_date(jan_1_2024 + 11.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            format_date(jan_1_2024 + 11.0 * day_ms, Some("[D1o]"), Some(0)),
             Ok("12th".into())
         );
         assert_eq!(
-            format_date(jan_1_2024 + 12.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            format_date(jan_1_2024 + 12.0 * day_ms, Some("[D1o]"), Some(0)),
             Ok("13th".into())
         );
     }
@@ -315,11 +306,11 @@ mod tests {
         // 2024-01-01T00:00:00Z
         let jan_1_2024 = 1_704_067_200_000.0;
         assert_eq!(
-            format_date(jan_1_2024, Some("[Y#,##,#0,7]"), Some(Utc.fix())),
+            format_date(jan_1_2024, Some("[Y#,##,#0,7]"), Some(0)),
             Ok("0,00,20,24".into())
         );
         assert_eq!(
-            format_date(jan_1_2024, Some("[Y#,#,#0,7]"), Some(Utc.fix())),
+            format_date(jan_1_2024, Some("[Y#,#,#0,7]"), Some(0)),
             Ok("0002,0,24".into())
         );
     }

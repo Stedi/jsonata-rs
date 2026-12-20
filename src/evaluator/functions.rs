@@ -1,5 +1,4 @@
 use base64::Engine;
-use chrono::{Offset, Utc};
 use hashbrown::{DefaultHashBuilder, HashMap};
 use rand::RngExt;
 use regress::{Range, Regex};
@@ -1195,11 +1194,10 @@ pub fn fn_now<'a>(
         Some(zone) => datetime::parse_timezone_offset(zone).ok_or_else(|| {
             Error::T0410ArgumentNotValid(context.char_index, 2, context.name.to_string())
         })?,
-        None => Utc.fix(),
+        None => 0,
     };
-    let now = Utc::now();
     let formatted = datetime::format_date(
-        now.timestamp_millis() as f64,
+        datetime::now_millis() as f64,
         picture.as_deref(),
         Some(offset),
     )?;
@@ -1234,7 +1232,7 @@ pub fn from_millis<'a>(
     let picture = optional_string_arg!(context, args, 2);
     let offset = match optional_string_arg!(context, args, 3) {
         Some(zone) => datetime::parse_timezone_offset(&zone),
-        None => Some(Utc.fix()),
+        None => Some(0),
     };
     let formatted = datetime::format_date(millis.as_f64(), picture.as_deref(), offset)?;
     Ok(Value::string(context.arena, &formatted))
