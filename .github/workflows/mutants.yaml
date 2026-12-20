@@ -1,0 +1,43 @@
+name: Mutation tests
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  mutants:
+    name: Mutation tests (diff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.13
+          install_args: github:sourcefrog/cargo-mutants
+          add_shims_to_path: false
+      - uses: ./.github/actions/setup-kache
+        with:
+          key-prefix: mutants
+      - name: Generate PR diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/${BASE_REF}...HEAD" > "${RUNNER_TEMP}/pr.diff"
+        shell: bash
+      - name: Run cargo-mutants on PR diff
+        env:
+          RUSTC_WRAPPER: kache
+          KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+          KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+          CARGO_MUTANTS_JOBS: "2"
+          MUTANTS_TASKS: "4"
+        run: mise exec -- ./scripts/mutants --in-diff "${RUNNER_TEMP}/pr.diff"
+        shell: bash

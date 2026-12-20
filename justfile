@@ -8,3 +8,12 @@ fix:
 # Run mutation tests, optionally filtering mutation names with a regular expression.
 mutants $pattern='.*':
     ./scripts/mutants "$pattern"
+
+# Run mutation tests only on lines changed since `base`.
+mutants-diff $base='origin/main':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    diff_file=$(mktemp)
+    trap 'rm -f "$diff_file"' EXIT
+    git diff "$base"...HEAD > "$diff_file"
+    ./scripts/mutants --in-diff "$diff_file"
