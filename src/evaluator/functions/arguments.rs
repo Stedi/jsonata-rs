@@ -1,4 +1,4 @@
-use super::{ArrayFlags, Error, FunctionContext, Result, Value};
+use super::{ArrayFlags, Error, FunctionContext, RegexLiteral, Result, Value};
 
 // Keep the one-based position on failure. Trying the context form of a call
 // shouldn't allocate an error for the explicit form.
@@ -7,6 +7,12 @@ type Parsed<T> = std::result::Result<T, usize>;
 pub(super) struct Arguments<'s, 'a> {
     rest: &'s [&'a Value<'a>],
     index: usize,
+}
+
+pub(super) enum Pattern<'a> {
+    Undefined,
+    Text(&'a str),
+    Regex(&'a RegexLiteral),
 }
 
 impl<'a> Arguments<'_, 'a> {
@@ -48,6 +54,33 @@ impl<'a> Arguments<'_, 'a> {
             Ok(None)
         } else {
             self.text()
+        }
+    }
+
+    pub(super) fn pattern(&mut self) -> Parsed<Pattern<'a>> {
+        match self.next()? {
+            Value::String(text) => Ok(Pattern::Text(text.as_str())),
+            Value::Regex(regex) => Ok(Pattern::Regex(regex)),
+            Value::Undefined => Ok(Pattern::Undefined),
+            _ => Err(self.index),
+        }
+    }
+
+    pub(super) fn regex(&mut self) -> Parsed<&'a RegexLiteral> {
+        match self.next()? {
+            Value::Regex(regex) => Ok(regex),
+            _ => Err(self.index),
+        }
+    }
+
+    pub(super) fn replacement(&mut self) -> Parsed<&'a Value<'a>> {
+        let value = self.next()?;
+        if matches!(value, Value::String(_) | Value::Regex(_) | Value::Undefined)
+            || value.is_function()
+        {
+            Ok(value)
+        } else {
+            Err(self.index)
         }
     }
 }
