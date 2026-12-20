@@ -353,7 +353,13 @@ impl<'a> Analyzer<'a> {
                 }
             }
 
-            AstKind::Lambda { body, .. } => {
+            AstKind::Lambda { args, body, .. } => {
+                if args.iter().any(
+                    |arg| matches!(&arg.kind, AstKind::Var(name) if lookup_builtin(name).is_some()),
+                ) {
+                    self.bail_full();
+                    return;
+                }
                 self.analyze(body, Context::Unknown, true);
             }
 
@@ -949,5 +955,20 @@ mod tests {
             }),
         );
         assert_eq!(shadow.evaluate(Some(&doc), None).unwrap().as_f64(), 42.0);
+
+        // Lambda parameter shadowing a builtin ($count / $exists) must bail to full parse
+        let param_doc = format!(r#"{{"a":{{"secret":42}},"b":1,"pad":"{pad}"}}"#);
+        for expr in [
+            "b.((function($count){$count($$.a)})(function($x){$x.secret}))",
+            "b.((function($exists){$exists($$.a)})(function($x){$x.secret}))",
+        ] {
+            assert_projected_matches_full(expr, &param_doc);
+            let compiled = Expression::parse(expr).unwrap();
+            assert_eq!(
+                compiled.evaluate_json(&arena, &param_doc).unwrap().as_f64(),
+                42.0,
+                "for {expr}"
+            );
+        }
     }
 }
