@@ -43,7 +43,6 @@ pub enum TokenKind {
     LeftAngleBracket,
     Caret,
     Ampersand,
-    ExclamationMark,
     Tilde,
 
     // Double character operators
@@ -104,7 +103,6 @@ impl std::fmt::Display for TokenKind {
             LeftAngleBracket => write!(f, "<"),
             Caret => write!(f, "^"),
             Ampersand => write!(f, "&"),
-            ExclamationMark => write!(f, "!"),
             Tilde => write!(f, "~"),
             Range => write!(f, ".."),
             Bind => write!(f, ":="),
@@ -459,7 +457,12 @@ impl<'a> Tokenizer<'a> {
                         self.bump();
                         NotEqual
                     }
-                    _ => ExclamationMark,
+                    _ => {
+                        return Err(Error::S0204UnknownOperator(
+                            self.start_char_index,
+                            "!".to_string(),
+                        ))
+                    }
                 },
 
                 '*' => match self.peek() {
