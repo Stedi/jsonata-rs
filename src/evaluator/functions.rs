@@ -322,11 +322,7 @@ pub fn fn_keys<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     let obj = if args.is_empty() {
-        if context.input.is_array() && context.input.has_flags(ArrayFlags::WRAPPED) {
-            &context.input[0]
-        } else {
-            context.input
-        }
+        context.input.unwrap_wrapped()
     } else {
         args[0]
     };
@@ -365,11 +361,7 @@ pub fn fn_merge<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     let mut array_of_objects = if args.is_empty() {
-        if context.input.is_array() && context.input.has_flags(ArrayFlags::WRAPPED) {
-            &context.input[0]
-        } else {
-            context.input
-        }
+        context.input.unwrap_wrapped()
     } else {
         args[0]
     };

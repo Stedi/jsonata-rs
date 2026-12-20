@@ -500,6 +500,15 @@ impl<'a> Value<'a> {
         }
     }
 
+    pub(crate) fn unwrap_wrapped(&'a self) -> &'a Value<'a> {
+        if let Value::Array(array, flags) = self {
+            if flags.contains(ArrayFlags::WRAPPED) {
+                return array.first().copied().unwrap_or(self);
+            }
+        }
+        self
+    }
+
     pub fn get_flags(&self) -> ArrayFlags {
         match self {
             Value::Array(_, flags) => *flags,
@@ -567,5 +576,28 @@ impl<'a> Value<'a> {
             let mut_ptr = const_ptr as *mut Value<'a>;
             &mut *mut_ptr
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use super::{ArrayFlags, Value};
+
+    #[test]
+    fn unwrap_wrapped_returns_inner_only_for_non_empty_wrapped_arrays() {
+        let arena = Bump::new();
+        let num = Value::number(&arena, 42.0);
+        assert_eq!(num.unwrap_wrapped(), num);
+
+        let plain = Value::wrap_in_array(&arena, num, ArrayFlags::empty());
+        assert_eq!(plain.unwrap_wrapped(), plain);
+
+        let wrapped = Value::wrap_in_array(&arena, num, ArrayFlags::WRAPPED);
+        assert_eq!(wrapped.unwrap_wrapped(), num);
+
+        let empty_wrapped = Value::array(&arena, ArrayFlags::WRAPPED);
+        assert_eq!(empty_wrapped.unwrap_wrapped(), empty_wrapped);
     }
 }
