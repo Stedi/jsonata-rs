@@ -49,42 +49,46 @@ fn parse_digits<T: std::str::FromStr>(bytes: &[u8]) -> Option<T> {
 
 fn iso(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
-    if bytes.len() == 4 {
-        let year: i32 = parse_digits(bytes)?;
-        return timestamp_millis(days_from_civil(year, 1, 1)?, 0, 0, 0, 0);
+    match bytes {
+        [y0, y1, y2, y3] => {
+            let year: i32 = parse_digits(&[*y0, *y1, *y2, *y3])?;
+            return timestamp_millis(days_from_civil(year, 1, 1)?, 0, 0, 0, 0);
+        }
+        [y0, y1, y2, y3, b'-', m0, m1] => {
+            let year: i32 = parse_digits(&[*y0, *y1, *y2, *y3])?;
+            let month: u32 = parse_digits(&[*m0, *m1])?;
+            return timestamp_millis(days_from_civil(year, month, 1)?, 0, 0, 0, 0);
+        }
+        _ => {}
     }
-    if bytes.len() == 7 && bytes[4] == b'-' {
-        let year: i32 = parse_digits(&bytes[0..4])?;
-        let month: u32 = parse_digits(&bytes[5..7])?;
-        return timestamp_millis(days_from_civil(year, month, 1)?, 0, 0, 0, 0);
-    }
-    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1, after_date @ ..] = bytes else {
         return None;
-    }
-    let year: i32 = parse_digits(&bytes[0..4])?;
-    let month: u32 = parse_digits(&bytes[5..7])?;
-    let day: u32 = parse_digits(&bytes[8..10])?;
+    };
+    let year: i32 = parse_digits(&[*y0, *y1, *y2, *y3])?;
+    let month: u32 = parse_digits(&[*m0, *m1])?;
+    let day: u32 = parse_digits(&[*d0, *d1])?;
     let days = days_from_civil(year, month, day)?;
-    if bytes.len() == 10 {
+    if after_date.is_empty() {
         return timestamp_millis(days, 0, 0, 0, 0);
     }
-    if bytes.len() < 19 || bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
+    let [b'T', h0, h1, b':', mi0, mi1, b':', s0, s1, rest_tail @ ..] = after_date else {
         return None;
-    }
-    let hour: u32 = parse_digits(&bytes[11..13])?;
-    let minute: u32 = parse_digits(&bytes[14..16])?;
-    let second: u32 = parse_digits(&bytes[17..19])?;
-    let mut rest = &bytes[19..];
+    };
+    let mut rest = rest_tail;
+    let hour: u32 = parse_digits(&[*h0, *h1])?;
+    let minute: u32 = parse_digits(&[*mi0, *mi1])?;
+    let second: u32 = parse_digits(&[*s0, *s1])?;
     let mut millis = 0u32;
     if let Some(after_dot) = rest.strip_prefix(b".") {
         let digits_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
         if digits_len == 0 {
             return None;
         }
-        for (i, &b) in after_dot[..digits_len].iter().take(3).enumerate() {
+        let (frac, tail) = after_dot.split_at_checked(digits_len)?;
+        for (i, &b) in frac.iter().take(3).enumerate() {
             millis += u32::from(b - b'0') * 10u32.pow(2 - i as u32);
         }
-        rest = &after_dot[digits_len..];
+        rest = tail;
     }
     let offset_minutes: i64 = match rest {
         [] | [b'Z'] | [b'z'] => 0,

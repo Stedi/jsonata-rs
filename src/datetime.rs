@@ -238,7 +238,11 @@ const MAX_MILLIS: i64 = 8_640_000_000_000_000;
 const DAYS_BEFORE_MONTH: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
 
 pub fn now_millis() -> i64 {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
+    system_time_to_millis(SystemTime::now())
+}
+
+fn system_time_to_millis(now: SystemTime) -> i64 {
+    match now.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_millis() as i64,
         Err(e) => -(e.duration().as_nanos().div_ceil(1_000_000) as i64),
     }
@@ -259,7 +263,12 @@ fn days_in_month(year: i32, month: u32) -> Option<u32> {
 }
 
 fn day_of_year(year: i32, month: u32, day: u32) -> u32 {
-    DAYS_BEFORE_MONTH[(month - 1) as usize] + day + u32::from(month > 2 && is_leap_year(year))
+    DAYS_BEFORE_MONTH
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or(0)
+        + day
+        + u32::from(month > 2 && is_leap_year(year))
 }
 
 fn civil_from_days(days: i64) -> (i32, u32, u32) {
@@ -602,6 +611,24 @@ mod tests {
         assert_eq!(
             to_millis("2018-01-01 00:00:60", Some("[Y]-[M]-[D] [H]:[m]:[s]")).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn system_time_before_unix_epoch_is_negative() {
+        use std::time::Duration;
+        assert_eq!(system_time_to_millis(UNIX_EPOCH), 0);
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH + Duration::from_millis(1234)),
+            1234
+        );
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH - Duration::from_millis(1234)),
+            -1234
+        );
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH - Duration::from_nanos(1)),
+            -1
         );
     }
 }
