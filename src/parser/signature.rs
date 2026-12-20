@@ -1,4 +1,3 @@
-use bitflags::bitflags;
 use bumpalo::Bump;
 
 use crate::evaluator::value::{ArrayFlags, Value};
@@ -6,30 +5,47 @@ use crate::{Error, Result};
 
 const INLINE_CAP: usize = 8;
 
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct TypeMask: u8 {
-        const ARRAY     = 1 << 0;
-        const BOOL      = 1 << 1;
-        const FUNCTION  = 1 << 2;
-        const NULL      = 1 << 3;
-        const UNDEFINED = 1 << 4;
-        const NUMBER    = 1 << 5;
-        const OBJECT    = 1 << 6;
-        const STRING    = 1 << 7;
-
-        const JSON = Self::ARRAY.bits()
-            | Self::BOOL.bits()
-            | Self::NULL.bits()
-            | Self::UNDEFINED.bits()
-            | Self::NUMBER.bits()
-            | Self::OBJECT.bits()
-            | Self::STRING.bits();
-        const ANY = Self::JSON.bits() | Self::FUNCTION.bits();
-    }
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+struct TypeMask(u8);
 
 impl TypeMask {
+    const ARRAY: Self = Self(1 << 0);
+    const BOOL: Self = Self(1 << 1);
+    const FUNCTION: Self = Self(1 << 2);
+    const NULL: Self = Self(1 << 3);
+    const UNDEFINED: Self = Self(1 << 4);
+    const NUMBER: Self = Self(1 << 5);
+    const OBJECT: Self = Self(1 << 6);
+    const STRING: Self = Self(1 << 7);
+
+    const JSON: Self = Self(
+        Self::ARRAY.0
+            | Self::BOOL.0
+            | Self::NULL.0
+            | Self::UNDEFINED.0
+            | Self::NUMBER.0
+            | Self::OBJECT.0
+            | Self::STRING.0,
+    );
+    const ANY: Self = Self(Self::JSON.0 | Self::FUNCTION.0);
+
+    const fn empty() -> Self {
+        Self(0)
+    }
+
+    const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
     const fn from_symbol(byte: u8) -> Self {
         match byte {
             b'a' => Self::ARRAY,

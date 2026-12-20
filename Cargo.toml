@@ -15,7 +15,6 @@ ignored-paths = ["scripts/mutants-fixtures.rs"]
 
 [dependencies]
 base64 = "0.23.0"
-bitflags = "2.5.0"
 bumpalo = { version = "3.16.0", features = [
     "collections",
     "boxed",
