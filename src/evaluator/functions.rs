@@ -2019,9 +2019,9 @@ pub fn fn_average<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
-    min_args!(context, args, 1);
-
-    let arg = args[0];
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     if arg.is_undefined() {
         return Ok(Value::undefined());
@@ -2054,9 +2054,9 @@ pub fn fn_shuffle<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
-    min_args!(context, args, 1);
-
-    let arg = args[0];
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
     if arg.is_undefined() {
         return Ok(Value::undefined());
     }
@@ -2181,7 +2181,11 @@ pub fn fn_format_base<'a>(
     let base = f64::from(radix_u);
     let mut digits = Vec::new();
 
-    while mag >= 1.0 {
+    // Every finite f64 integer fits in at most 1024 base-2 digits (f64::MAX < 2^1024).
+    for _ in 0..1024 {
+        if mag < 1.0 {
+            break;
+        }
         if let Some(ch) = char::from_digit((mag % base) as u32, radix_u) {
             digits.push(ch);
         }
