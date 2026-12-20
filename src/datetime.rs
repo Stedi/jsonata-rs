@@ -283,3 +283,224 @@ impl Date {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc_format(millis: f64, pattern: Option<&str>) -> String {
+        format_date(millis, pattern, parse_timezone_offset("+0000")).unwrap()
+    }
+
+    #[test]
+    fn formats_epoch_negative_and_boundary_timestamps() {
+        assert_eq!(utc_format(0.0, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(0.5, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(-0.5, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(-1.0, None), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc_format(-1.5, None), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc_format(-86_400_000.0, None), "1969-12-31T00:00:00.000Z");
+        assert_eq!(
+            utc_format(
+                -8.64e15,
+                Some("[Y]-[M01]-[D01] [H01]:[m01]:[s01].[f001] [FNn]")
+            ),
+            "-271821-04-20 00:00:00.000 Tuesday"
+        );
+        assert_eq!(
+            utc_format(
+                8.64e15,
+                Some("[Y]-[M01]-[D01] [H01]:[m01]:[s01].[f001] [FNn]")
+            ),
+            "275760-09-13 00:00:00.000 Saturday"
+        );
+        assert_eq!(utc_format(8.64e15 + 1000.0, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(-8.64e15 - 1000.0, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(f64::NAN, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(f64::INFINITY, Some("[Y]")), "NaN");
+    }
+
+    #[test]
+    fn formats_leap_years_ordinals_weeks_and_12h_clock() {
+        let cases = [
+            (
+                "1900-02-28T00:00:00Z",
+                "1900-02-28 d059 F3 1900-W09 x3-w1 12am",
+            ),
+            (
+                "1900-03-01T00:00:00Z",
+                "1900-03-01 d060 F4 1900-W09 x3-w1 12am",
+            ),
+            (
+                "2000-02-29T12:34:56.007Z",
+                "2000-02-29 d060 F2 2000-W09 x3-w1 12pm",
+            ),
+            (
+                "2000-12-31T23:59:59.999Z",
+                "2000-12-31 d366 F7 2000-W52 x12-w4 11pm",
+            ),
+            (
+                "2004-02-29T01:02:03.040Z",
+                "2004-02-29 d060 F7 2004-W09 x2-w4 1am",
+            ),
+            (
+                "2005-01-01T13:00:00Z",
+                "2005-01-01 d001 F6 2004-W53 x12-w5 1pm",
+            ),
+            (
+                "2007-12-31T00:00:00Z",
+                "2007-12-31 d365 F1 2008-W01 x1-w1 12am",
+            ),
+            (
+                "2009-12-31T00:00:00Z",
+                "2009-12-31 d365 F4 2009-W53 x12-w5 12am",
+            ),
+            (
+                "2010-01-03T00:00:00Z",
+                "2010-01-03 d003 F7 2009-W53 x12-w5 12am",
+            ),
+            (
+                "2100-03-01T00:00:00Z",
+                "2100-03-01 d060 F1 2100-W09 x3-w1 12am",
+            ),
+            (
+                "0000-02-29T00:00:00Z",
+                "0000-02-29 d060 F2 0000-W09 x3-w1 12am",
+            ),
+        ];
+        let pic = "[Y0001]-[M01]-[D01] d[d001] F[F1] [X0001]-W[W01] x[x1]-w[w1] [h1][P]";
+        for (iso, expected) in cases {
+            let millis = to_millis(iso, None).unwrap().unwrap();
+            assert_eq!(utc_format(millis as f64, Some(pic)), expected, "for {iso}");
+        }
+        assert_eq!(
+            utc_format(-62_288_352_000_000.0, Some("[Y]-[M01]-[D01] d[d001]")),
+            "-4-02-29 d060"
+        );
+        assert_eq!(
+            utc_format(-65_317_795_200_000.0, Some("[Y]-[M01]-[D01] d[d001]")),
+            "-100-03-01 d060"
+        );
+    }
+
+    #[test]
+    fn parses_timezone_offsets_at_boundaries() {
+        for (zone, expected) in [
+            ("+0000", "1970-01-01T00:00:00.000Z"),
+            ("-0000", "1970-01-01T00:00:00.000Z"),
+            ("0000", "1970-01-01T00:00:00.000Z"),
+            ("+0530", "1970-01-01T05:30:00.000+05:30"),
+            ("-0530", "1969-12-31T18:30:00.000-05:30"),
+            ("+1440", "1970-01-01T14:40:00.000+14:40"),
+            ("-1440", "1969-12-31T09:20:00.000-14:40"),
+            ("+2359", "1970-01-01T23:59:00.000+23:59"),
+            ("-2359", "1969-12-31T00:01:00.000-23:59"),
+            ("+0099", "1970-01-01T01:39:00.000+01:39"),
+        ] {
+            let offset = parse_timezone_offset(zone);
+            assert!(offset.is_some(), "expected {zone} to be valid");
+            assert_eq!(
+                format_date(0.0, None, offset).unwrap(),
+                expected,
+                "for {zone}"
+            );
+        }
+        for invalid in [
+            "+2400", "-2400", "+2360", "-2360", "abc", "+500", "+05:00", "",
+        ] {
+            assert!(
+                parse_timezone_offset(invalid).is_none(),
+                "expected {invalid} to be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_iso_timestamps_and_rejects_invalid_inputs() {
+        let valid = [
+            ("1970", 0),
+            ("0000", -62_167_219_200_000),
+            ("2018", 1_514_764_800_000),
+            ("2018-02", 1_517_443_200_000),
+            ("2017-10-30", 1_509_321_600_000),
+            ("2020-02-29", 1_582_934_400_000),
+            ("2000-02-29", 951_782_400_000),
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01T00:00:00z", 0),
+            ("1970-01-01T00:00:00", 0),
+            ("1970-01-01T00:00:00.1Z", 100),
+            ("1970-01-01T00:00:00.12Z", 120),
+            ("1970-01-01T00:00:00.123Z", 123),
+            ("1970-01-01T00:00:00.123456789Z", 123),
+            ("1970-01-01T00:00:00.1234567899Z", 123),
+            ("1970-01-01T00:00:00.5", 500),
+            ("2018-02-01T09:42:13.123+0000", 1_517_478_133_123),
+            ("2018-02-01T09:42:13.123-05:30", 1_517_497_933_123),
+            ("2018-02-01T09:42:13.123+0530", 1_517_458_333_123),
+            ("2018-02-01T09:42:13-00:00", 1_517_478_133_000),
+        ];
+        for (input, expected) in valid {
+            assert_eq!(
+                to_millis(input, None).unwrap(),
+                Some(expected),
+                "for {input}"
+            );
+        }
+
+        let invalid = [
+            "foo",
+            "+001",
+            "-001",
+            "2018-00",
+            "2018-13",
+            "2018-02-29",
+            "1900-02-29",
+            "2018-02-01t00:00:00Z",
+            "2018-02-01 00:00:00Z",
+            "2018-02-01T24:00:00Z",
+            "2018-02-01T00:60:00Z",
+            "2018-02-01T00:00:61Z",
+            "2018-02-01T00:00:00.",
+            "2018-02-01T00:00:00+24:00",
+            "2018-02-01T00:00:00+00:60",
+            "2018-02-01T00:00:00+05",
+            "2018-02-01T00:00",
+        ];
+        for input in invalid {
+            assert!(
+                matches!(to_millis(input, None), Err(Error::D3110InvalidTimestamp(_))),
+                "expected D3110 for {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_picture_edge_cases() {
+        assert_eq!(to_millis("70-01-01", Some("[Y]-[M]-[D]")).unwrap(), Some(0));
+        assert_eq!(
+            to_millis("00-01-01", Some("[Y]-[M]-[D]")).unwrap(),
+            Some(-2_208_988_800_000)
+        );
+        assert_eq!(
+            to_millis("2020-366", Some("[Y]-[d]")).unwrap(),
+            Some(1_609_372_800_000)
+        );
+        assert_eq!(to_millis("2019-366", Some("[Y]-[d]")).unwrap(), None);
+        assert_eq!(to_millis("2020-000", Some("[Y]-[d]")).unwrap(), None);
+        assert_eq!(to_millis("2018-02-29", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(to_millis("2018-00-01", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(to_millis("2018-13-01", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(
+            to_millis("2018-01-01 24:00", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
+            None
+        );
+        assert_eq!(
+            to_millis("2018-01-01 00:60", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
+            None
+        );
+        assert_eq!(
+            to_millis("2018-01-01 00:00:60", Some("[Y]-[M]-[D] [H]:[m]:[s]")).unwrap(),
+            None
+        );
+    }
+}
