@@ -2178,7 +2178,7 @@ pub fn fn_eval<'a>(
     }
     assert_arg!(expr.is_string(), context, 1);
 
-    let input = if let Some(&focus) = args.get(1) {
+    let input = if let Some(focus) = args.get(1).copied().filter(|v| !v.is_undefined()) {
         if focus.is_array() && !focus.has_flags(ArrayFlags::SEQUENCE) {
             Value::wrap_in_array(context.arena, focus, ArrayFlags::WRAPPED)
         } else {
@@ -2200,4 +2200,19 @@ pub fn fn_eval<'a>(
         .evaluator
         .evaluate(&ast, input, &context.frame)
         .map_err(|err| Error::D3121EvalDynamicError(context.char_index, err.to_string()))
+}
+
+#[cfg(test)]
+mod eval_tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn eval_with_explicit_undefined_focus_uses_context_input() {
+        let arena = Bump::new();
+        let expr = JsonAta::new(r#"$eval("a", missing)"#, &arena).unwrap();
+        let out = expr.evaluate(Some(r#"{"a": 10}"#), None).unwrap();
+        assert_eq!(out.serialize(false), "10");
+    }
 }
