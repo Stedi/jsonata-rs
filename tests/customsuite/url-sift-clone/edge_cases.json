@@ -93,5 +93,50 @@
         "expr": "(/a/ ~> $exists)('a')",
         "data": null,
         "result": true
+    },
+    {
+        "expr": "$clone(42)",
+        "data": null,
+        "code": "T0410"
+    },
+    {
+        "expr": "$clone(null)",
+        "data": null,
+        "code": "T0410"
+    },
+    {
+        "expr": "$clone()",
+        "data": {"a": 1},
+        "result": {"a": 1}
+    },
+    {
+        "expr": "(/a/)('baaa').next().start",
+        "data": null,
+        "result": 2
+    },
+    {
+        "expr": "(/a/)('baaa').next().next().start",
+        "data": null,
+        "result": 3
+    },
+    {
+        "expr": "(/a/)('baaa').next().next().next()",
+        "data": null,
+        "undefinedResult": true
+    },
+    {
+        "expr": "(/()/)('ab').next()",
+        "data": null,
+        "code": "D1004"
+    },
+    {
+        "expr": "(/(a)|(b)/)('b').groups",
+        "data": null,
+        "result": [null, "b"]
+    },
+    {
+        "expr": "$map(['a1', 'b2', 'c'], /\\d/).match",
+        "data": null,
+        "result": ["1", "2"]
     }
 ]

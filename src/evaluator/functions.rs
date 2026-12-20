@@ -284,9 +284,10 @@ pub fn fn_boolean<'a>(
             }
         },
         Value::Regex(_) => Value::bool(true),
-        Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => {
-            Value::bool(false)
-        }
+        Value::Lambda { .. }
+        | Value::NativeFn { .. }
+        | Value::Transformer { .. }
+        | Value::RegexNext { .. } => Value::bool(false),
         Value::Range(ref range) => Value::bool(range.len() != 1 || range.start() != 0),
     })
 }
@@ -1905,6 +1906,26 @@ pub fn fn_sift<'a>(
     }
 }
 
+fn deep_clone_value<'a>(arena: &'a Bump, value: &'a Value<'a>) -> &'a Value<'a> {
+    match value {
+        Value::Array(items, flags) => {
+            let cloned = Value::array_with_capacity(arena, items.len(), *flags);
+            for item in items.iter() {
+                cloned.push(deep_clone_value(arena, item));
+            }
+            cloned
+        }
+        Value::Object(map) => {
+            let cloned = Value::object_with_capacity(arena, map.len());
+            for (k, v) in map.iter() {
+                cloned.insert(k.as_str(), deep_clone_value(arena, v));
+            }
+            cloned
+        }
+        _ => value.clone(arena),
+    }
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Native functions all receive FunctionContext by value"
@@ -1914,8 +1935,18 @@ pub fn fn_clone<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-    Ok(arg.clone(context.arena))
+    let arg = if let Some(&arg) = args.first() {
+        arg
+    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
+        context.input.get_member(0)
+    } else {
+        context.input
+    };
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_object() || arg.is_array(), context, 1);
+    Ok(deep_clone_value(context.arena, arg))
 }
 
 fn is_uri_unescaped(b: u8, encode_component: bool) -> bool {

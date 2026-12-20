@@ -267,9 +267,10 @@ impl<T: Formatter> Serializer<T> {
             Value::Array(..) | Value::Range(..) => self.write_array(value)?,
             Value::Object(..) => self.write_object(value)?,
             Value::Regex(ref regex) => self.write_string(regex.as_pattern()),
-            Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => {
-                self.write(b"\"\"")
-            }
+            Value::Lambda { .. }
+            | Value::NativeFn { .. }
+            | Value::Transformer { .. }
+            | Value::RegexNext { .. } => self.write(b"\"\""),
         };
 
         Ok(())

@@ -114,6 +114,7 @@ impl std::fmt::Debug for Value<'_> {
             Self::Lambda { .. } => write!(f, "<lambda>"),
             Self::NativeFn { .. } => write!(f, "<nativefn>"),
             Self::Transformer { .. } => write!(f, "<transformer>"),
+            Self::RegexNext { .. } => write!(f, "<regex-next>"),
             Self::Range(r) => write!(f, "<range({},{})>", r.start(), r.end()),
         }
     }
@@ -163,7 +164,7 @@ impl Hash for Value<'_> {
             }
             Value::Lambda { .. } => generate_random_hash(state),
             Value::NativeFn { name, .. } => name.hash(state),
-            Value::Transformer { .. } => generate_random_hash(state),
+            Value::Transformer { .. } | Value::RegexNext { .. } => generate_random_hash(state),
         }
     }
 }
