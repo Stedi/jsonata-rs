@@ -204,11 +204,7 @@ impl<'a> Evaluator<'a> {
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         Ok(if name.is_empty() {
-            if input.has_flags(ArrayFlags::WRAPPED) {
-                input.get_member(0)
-            } else {
-                input
-            }
+            input.unwrap_wrapped()
         } else if let Some(value) = frame.lookup(name) {
             value
         } else {
@@ -1106,12 +1102,7 @@ impl<'a> Evaluator<'a> {
     fn evaluate_wildcard(&self, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
         let mut values = BumpVec::new_in(self.arena);
 
-        let input = if input.is_array() && input.has_flags(ArrayFlags::WRAPPED) && !input.is_empty()
-        {
-            input.get_member(0)
-        } else {
-            input
-        };
+        let input = input.unwrap_wrapped();
 
         if input.is_object() {
             for (_key, value) in input.entries() {
