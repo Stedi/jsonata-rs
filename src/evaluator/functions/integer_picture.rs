@@ -101,15 +101,6 @@ struct IntegerFormat {
     ordinal: bool,
 }
 
-fn gcd(mut a: usize, mut b: usize) -> usize {
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
-    }
-    a
-}
-
 fn digit_group_of(cp: u32) -> Option<u32> {
     let idx = DECIMAL_GROUPS.partition_point(|&base| base <= cp);
     let base = *DECIMAL_GROUPS.get(idx.checked_sub(1)?)?;
@@ -123,23 +114,19 @@ fn digit_group_of(cp: u32) -> Option<u32> {
 fn regular_repeat(separators: &[GroupingSep]) -> Option<(usize, char)> {
     let first = separators.first()?;
     let sep_char = first.character;
-    if separators.iter().any(|s| s.character != sep_char) {
-        return None;
-    }
-    let factor = separators
-        .iter()
-        .map(|s| s.position)
-        .fold(first.position, gcd);
+    let factor = first.position;
     if factor == 0 {
         return None;
     }
-    let positions: HashSet<usize> = separators.iter().map(|s| s.position).collect();
-    for i in 1..=separators.len() {
-        if !positions.contains(&(i * factor)) {
-            return None;
-        }
+    if separators
+        .iter()
+        .enumerate()
+        .all(|(i, s)| s.character == sep_char && s.position == (i + 1) * factor)
+    {
+        Some((factor, sep_char))
+    } else {
+        None
     }
-    Some((factor, sep_char))
 }
 
 fn analyze_integer_picture(picture: &str, char_index: usize) -> Result<IntegerFormat> {
@@ -251,31 +238,19 @@ fn decimal_to_full_string(value: f64) -> String {
     }
     let formatted = format!("{abs:e}");
     let (mantissa, exp_str) = formatted.split_once('e').unwrap_or((&formatted, "0"));
-    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let exp: usize = exp_str.parse().unwrap_or(0);
     let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let digits = format!("{int_part}{frac_part}");
-    let shift = exp - frac_part.len() as i32;
-    if shift >= 0 {
-        let mut out = digits;
-        for _ in 0..(shift as usize) {
-            out.push('0');
-        }
-        out
-    } else {
-        let cut = digits.len().saturating_sub((-shift) as usize);
-        let head = digits.get(..cut).unwrap_or("");
-        if head.is_empty() {
-            "0".to_string()
-        } else {
-            head.to_string()
-        }
+    let mut out = format!("{int_part}{frac_part}");
+    for _ in 0..exp.saturating_sub(frac_part.len()) {
+        out.push('0');
     }
+    out
 }
 
 fn decimal_to_letters(mut value: f64, upper: bool) -> String {
     let base = if upper { b'A' } else { b'a' };
     let mut chars = Vec::new();
-    while value > 0.0 {
+    while (1.0..f64::INFINITY).contains(&value) {
         let idx = ((value - 1.0) % 26.0) as u8;
         chars.push(char::from(base + idx));
         value = ((value - 1.0) / 26.0).floor();
@@ -313,12 +288,9 @@ fn decimal_to_roman(mut value: u64) -> String {
     ];
     let mut out = String::new();
     for &(num, sym) in NUMERALS {
-        let count = value / num;
-        if count > 0 {
-            for _ in 0..count {
-                out.push_str(sym);
-            }
-            value -= count * num;
+        while let Some(rem) = value.checked_sub(num) {
+            out.push_str(sym);
+            value = rem;
         }
     }
     out
@@ -394,10 +366,7 @@ fn lookup_words(num: f64, prev: bool, ord: bool) -> String {
         }
         out
     } else {
-        let mut mag = (num.log10() / 3.0).floor() as usize;
-        if mag > MAGNITUDES.len() {
-            mag = MAGNITUDES.len();
-        }
+        let mag = ((num.log10() / 3.0).floor() as usize).min(MAGNITUDES.len());
         let factor = 10_f64.powi((mag * 3) as i32);
         let mant = (num / factor).floor();
         let rem = num - mant * factor;
@@ -554,13 +523,11 @@ pub fn fn_format_integer<'a>(
             mandatory_digits,
             grouping,
         } => {
-            let mut digits: Vec<char> = decimal_to_full_string(abs).chars().collect();
-            let pad = mandatory_digits.saturating_sub(digits.len());
-            if pad > 0 {
-                let mut padded = vec!['0'; pad];
-                padded.extend(digits);
-                digits = padded;
-            }
+            let raw_digits = decimal_to_full_string(abs);
+            let pad = mandatory_digits.saturating_sub(raw_digits.len());
+            let mut digits: Vec<char> = std::iter::repeat_n('0', pad)
+                .chain(raw_digits.chars())
+                .collect();
             if zero_code != 0x30 {
                 for ch in &mut digits {
                     let offset = u32::from(*ch).saturating_sub(0x30);
@@ -742,5 +709,56 @@ mod tests {
             matches!(err, Error::D1001NumberOfOutRange(_)),
             "expected D1001 for overflow in $parseInteger, got {err:?}"
         );
+    }
+
+    #[test]
+    fn format_integer_grouping_ordinals_and_roman_limit() {
+        let arena = Bump::new();
+        let eval_str = |expr: &str| {
+            let parsed = JsonAta::new(expr, &arena).unwrap();
+            parsed.evaluate(None, None).unwrap().as_str().into_owned()
+        };
+
+        assert_eq!(
+            eval_str(r##"$formatInteger(1234567, "#,###,##0")"##),
+            "1,234,567"
+        );
+        assert_eq!(
+            eval_str(r##"$formatInteger(123456, "#,##,##0")"##),
+            "1,23,456"
+        );
+        assert_eq!(
+            eval_str(r##"$formatInteger(123456789, "#.###,##0")"##),
+            "123.456,789"
+        );
+        assert_eq!(eval_str(r##"$formatInteger(123, "#,##-##0")"##), "123");
+        assert_eq!(eval_str(r##"$formatInteger(12345, "#,##-##0")"##), "12-345");
+        assert_eq!(eval_str(r#"$formatInteger(123, "1,")"#), "123,");
+
+        assert_eq!(eval_str(r#"$formatInteger(2, "1;o")"#), "2nd");
+        assert_eq!(eval_str(r#"$formatInteger(12, "1;o")"#), "12th");
+        assert_eq!(eval_str(r#"$formatInteger(22, "1;o")"#), "22nd");
+
+        let max_roman = eval_str(r#"$formatInteger(10000000, "I")"#);
+        assert_eq!(max_roman.len(), 10_000);
+        assert!(max_roman.bytes().all(|b| b == b'M'));
+        assert_eq!(eval_str(r#"$formatInteger(10000001, "I")"#), "10000001");
+    }
+
+    #[test]
+    fn parse_integer_roman_negative_and_non_ascii_digits() {
+        let arena = Bump::new();
+        let eval_num = |expr: &str| {
+            let parsed = JsonAta::new(expr, &arena).unwrap();
+            parsed.evaluate(None, None).unwrap().as_f64()
+        };
+
+        assert_eq!(eval_num(r#"$parseInteger("MDCLXVI", "I")"#), 1666.0);
+        assert_eq!(eval_num(r#"$parseInteger("CD", "I")"#), 400.0);
+        assert_eq!(eval_num(r#"$parseInteger("-42", "1")"#), -42.0);
+        assert_eq!(eval_num(r#"$parseInteger("+42", "1")"#), 42.0);
+        assert_eq!(eval_num(r#"$parseInteger("-١٢", "٠")"#), -12.0);
+        assert_eq!(eval_num(r#"$parseInteger("٩", "٠")"#), 9.0);
+        assert_eq!(eval_num("$parseInteger(\"١٢\u{0760}\", \"٠\")"), 12.0);
     }
 }
