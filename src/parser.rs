@@ -327,4 +327,65 @@ mod tests {
             Error::S0102LexedNumberOutOfRange(6, "1e999".to_string())
         );
     }
+
+    #[test]
+    fn process_focus_bind_after_predicate_or_stage_errors() {
+        assert!(matches!(
+            parse("Account.Order[1]@$o.Product"),
+            Err(Error::S0215BindingAfterPredicates(_))
+        ));
+        assert!(matches!(
+            parse("[1, 2][0]@$x"),
+            Err(Error::S0215BindingAfterPredicates(_))
+        ));
+    }
+
+    #[test]
+    fn display_binary_op_and_token_kind_errors() {
+        let arena = bumpalo::Bump::new();
+
+        // Display for BinaryOp via T2001 / T2010
+        let err = crate::JsonAta::new(r#""a" + 1"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(&err, Error::T2001LeftSideNotNumber(_, op) if op == "+"));
+        assert!(err.to_string().contains('+'), "unexpected error: {err}");
+
+        let err = crate::JsonAta::new("true < false", &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(&err, Error::T2010BinaryOpTypes(_, op) if op == "<"));
+        assert!(err.to_string().contains('<'), "unexpected error: {err}");
+
+        // Display for TokenKind via S0211 and S0202 (plus char_index > 0)
+        let err = parse("  + 1").unwrap_err();
+        assert_eq!(err, Error::S0211InvalidUnary(2, "+".to_string()));
+        assert!(err.to_string().contains('`'), "unexpected error: {err}");
+        assert!(err.to_string().contains('+'), "unexpected error: {err}");
+
+        let err = parse("(1 + 2]").unwrap_err();
+        assert_eq!(
+            err,
+            Error::S0202UnexpectedToken(6, ")".to_string(), "]".to_string())
+        );
+        assert!(
+            err.to_string().contains("Expected `)`, got `]`"),
+            "unexpected error: {err}"
+        );
+
+        // S0201SyntaxError via string_from_token
+        let err = parse("$.7ab").unwrap_err();
+        assert_eq!(err, Error::S0201SyntaxError(3, "ab".to_string()));
+        assert!(err.to_string().contains("ab"), "unexpected error: {err}");
+
+        // S0204UnknownOperator via token_string and char_index (including multibyte prefix)
+        let err = parse("1 + §").unwrap_err();
+        assert_eq!(err, Error::S0204UnknownOperator(4, "§".to_string()));
+        assert!(err.to_string().contains('§'), "unexpected error: {err}");
+
+        let err = parse("é + §").unwrap_err();
+        assert_eq!(err, Error::S0204UnknownOperator(4, "§".to_string()));
+    }
 }
