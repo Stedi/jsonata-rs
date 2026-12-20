@@ -1,3 +1,4 @@
+use bitflags::bitflags;
 use bumpalo::Bump;
 
 use crate::evaluator::value::{ArrayFlags, Value};
@@ -5,26 +6,46 @@ use crate::{Error, Result};
 
 const INLINE_CAP: usize = 8;
 
-const BIT_A: u32 = symbol_bit(b'a');
-const BIT_B: u32 = symbol_bit(b'b');
-const BIT_F: u32 = symbol_bit(b'f');
-const BIT_L: u32 = symbol_bit(b'l');
-const BIT_M: u32 = symbol_bit(b'm');
-const BIT_N: u32 = symbol_bit(b'n');
-const BIT_O: u32 = symbol_bit(b'o');
-const BIT_S: u32 = symbol_bit(b's');
+bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TypeMask: u8 {
+        const ARRAY     = 1 << 0;
+        const BOOL      = 1 << 1;
+        const FUNCTION  = 1 << 2;
+        const NULL      = 1 << 3;
+        const UNDEFINED = 1 << 4;
+        const NUMBER    = 1 << 5;
+        const OBJECT    = 1 << 6;
+        const STRING    = 1 << 7;
 
-const MASK_JSON: u32 = BIT_A | BIT_S | BIT_N | BIT_B | BIT_L | BIT_O | BIT_M;
-const MASK_ANY: u32 = MASK_JSON | BIT_F;
-
-const fn symbol_bit(byte: u8) -> u32 {
-    if byte.is_ascii_lowercase() {
-        1u32 << (byte - b'a')
-    } else {
-        0
+        const JSON = Self::ARRAY.bits()
+            | Self::BOOL.bits()
+            | Self::NULL.bits()
+            | Self::UNDEFINED.bits()
+            | Self::NUMBER.bits()
+            | Self::OBJECT.bits()
+            | Self::STRING.bits();
+        const ANY = Self::JSON.bits() | Self::FUNCTION.bits();
     }
 }
 
+impl TypeMask {
+    const fn from_symbol(byte: u8) -> Self {
+        match byte {
+            b'a' => Self::ARRAY,
+            b'b' => Self::BOOL,
+            b'f' => Self::FUNCTION,
+            b'l' => Self::NULL,
+            b'm' => Self::UNDEFINED,
+            b'n' => Self::NUMBER,
+            b'o' => Self::OBJECT,
+            b's' => Self::STRING,
+            _ => Self::empty(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum ValidatedArgs<'a> {
     Inline {
         buf: [&'a Value<'a>; INLINE_CAP],
@@ -119,12 +140,12 @@ impl MatchedRanges {
 struct ParamSpec {
     kind: ParamKind,
     type_label: String,
-    mask: u32,
+    mask: TypeMask,
     min: usize,
     max: Option<usize>,
     lazy: bool,
     context: bool,
-    context_mask: u32,
+    context_mask: TypeMask,
     subtype: Option<String>,
 }
 
@@ -136,7 +157,7 @@ enum ParamKind {
 }
 
 impl ParamSpec {
-    fn new(kind: ParamKind, type_label: String, mask: u32) -> Self {
+    fn new(kind: ParamKind, type_label: String, mask: TypeMask) -> Self {
         Self {
             kind,
             type_label,
@@ -145,7 +166,7 @@ impl ParamSpec {
             max: Some(1),
             lazy: false,
             context: false,
-            context_mask: 0,
+            context_mask: TypeMask::empty(),
             subtype: None,
         }
     }
@@ -164,14 +185,12 @@ impl ParamSpec {
         self.lazy = false;
     }
 
-    fn accepts_at(&self, symbols: &[u8], position: usize) -> bool {
-        symbols
-            .get(position)
-            .is_some_and(|&sym| (self.mask & symbol_bit(sym)) != 0)
+    fn accepts(&self, symbol: u8) -> bool {
+        self.mask.intersects(TypeMask::from_symbol(symbol))
     }
 
     fn context_accepts(&self, symbol: u8) -> bool {
-        (self.context_mask & symbol_bit(symbol)) != 0
+        self.context_mask.intersects(TypeMask::from_symbol(symbol))
     }
 }
 
@@ -184,33 +203,47 @@ impl Signature {
     pub fn parse(signature: &str, sig_pos: usize) -> Result<Self> {
         let chars: Vec<char> = signature.chars().collect();
         let mut params: Vec<ParamSpec> = Vec::new();
-        let mut position = 1usize;
+        let mut rest = chars.get(1..).unwrap_or(&[]);
 
-        while let Some(&symbol) = chars.get(position) {
+        while let Some((&symbol, tail)) = rest.split_first() {
+            let pos = chars.len() - rest.len();
+            rest = tail;
             if symbol == ':' {
                 break;
             }
 
             match symbol {
                 's' | 'n' | 'b' | 'l' | 'o' => {
-                    let mask = symbol_bit(symbol as u8) | BIT_M;
+                    let mask = TypeMask::from_symbol(symbol as u8).union(TypeMask::UNDEFINED);
                     params.push(ParamSpec::new(ParamKind::Simple, symbol.to_string(), mask));
                 }
                 'a' => {
-                    params.push(ParamSpec::new(ParamKind::Array, "a".to_string(), MASK_ANY));
+                    params.push(ParamSpec::new(
+                        ParamKind::Array,
+                        "a".to_string(),
+                        TypeMask::ANY,
+                    ));
                 }
                 'f' => {
-                    params.push(ParamSpec::new(ParamKind::Function, "f".to_string(), BIT_F));
+                    params.push(ParamSpec::new(
+                        ParamKind::Function,
+                        "f".to_string(),
+                        TypeMask::FUNCTION,
+                    ));
                 }
                 'j' => {
                     params.push(ParamSpec::new(
                         ParamKind::Simple,
                         "j".to_string(),
-                        MASK_JSON,
+                        TypeMask::JSON,
                     ));
                 }
                 'x' => {
-                    params.push(ParamSpec::new(ParamKind::Simple, "x".to_string(), MASK_ANY));
+                    params.push(ParamSpec::new(
+                        ParamKind::Simple,
+                        "x".to_string(),
+                        TypeMask::ANY,
+                    ));
                 }
                 '-' => {
                     if let Some(prev) = params.last_mut() {
@@ -230,24 +263,22 @@ impl Signature {
                     }
                 }
                 '(' => {
-                    let end_paren = find_closing_bracket(&chars, position, '(', ')');
-                    let choice: String = chars
-                        .get(position + 1..end_paren)
-                        .unwrap_or(&[])
-                        .iter()
-                        .collect();
+                    let close_offset = find_closing_bracket(rest, '(', ')');
+                    let choice: String = rest.get(..close_offset).unwrap_or(&[]).iter().collect();
                     if choice.contains('<') {
                         return Err(Error::S0402ChoiceWithParameterizedType(
-                            sig_pos + position,
+                            sig_pos + pos,
                             choice,
                         ));
                     }
-                    let mut mask = BIT_M;
+                    let mut mask = TypeMask::UNDEFINED;
                     for ch in choice.chars() {
                         match ch {
-                            'j' => mask |= MASK_JSON,
-                            'x' => mask |= MASK_ANY,
-                            'a' | 'b' | 'f' | 'l' | 'n' | 'o' | 's' => mask |= symbol_bit(ch as u8),
+                            'j' => mask.insert(TypeMask::JSON),
+                            'x' => mask.insert(TypeMask::ANY),
+                            'a' | 'b' | 'f' | 'l' | 'n' | 'o' | 's' => {
+                                mask.insert(TypeMask::from_symbol(ch as u8));
+                            }
                             _ => {}
                         }
                     }
@@ -256,28 +287,23 @@ impl Signature {
                         format!("({choice})"),
                         mask,
                     ));
-                    position = end_paren;
+                    rest = rest.get(close_offset..).unwrap_or(&[]);
                 }
                 '<' => match params.last_mut() {
                     Some(prev) if matches!(prev.kind, ParamKind::Array | ParamKind::Function) => {
-                        let end_pos = find_closing_bracket(&chars, position, '<', '>');
-                        let subtype: String = chars
-                            .get(position + 1..end_pos)
-                            .unwrap_or(&[])
-                            .iter()
-                            .collect();
+                        let close_offset = find_closing_bracket(rest, '<', '>');
+                        let subtype: String =
+                            rest.get(..close_offset).unwrap_or(&[]).iter().collect();
                         prev.subtype = Some(subtype);
-                        position = end_pos;
+                        rest = rest.get(close_offset..).unwrap_or(&[]);
                     }
                     prev => {
                         let label = prev.map_or_else(String::new, |p| p.type_label.clone());
-                        return Err(Error::S0401InvalidTypeParameter(sig_pos + position, label));
+                        return Err(Error::S0401InvalidTypeParameter(sig_pos + pos, label));
                     }
                 },
                 _ => {}
             }
-
-            position += 1;
         }
 
         Ok(Self { params })
@@ -374,46 +400,33 @@ impl Signature {
     }
 
     fn validation_error(&self, char_index: usize, fn_name: &str, supplied: &[u8]) -> Error {
-        let mut low = 0usize;
-        let mut high = self.params.len();
-        while low < high {
-            let middle = usize::midpoint(low, high);
-            let prefix = self.params.get(..=middle).unwrap_or(&[]);
-            if match_atoms(prefix, supplied, false).is_none() {
-                high = middle;
-            } else {
-                low = middle + 1;
+        let mut good_to = 0usize;
+        for len in 1..=self.params.len() {
+            let prefix = self.params.get(..len).unwrap_or(&[]);
+            let Some(ranges) = match_atoms(prefix, supplied, false) else {
+                break;
+            };
+            if let Some(&(_, end)) = ranges.as_slice().last() {
+                good_to = end;
             }
         }
-        let good_to = if low == 0 {
-            0
-        } else {
-            let prefix = self.params.get(..low).unwrap_or(&[]);
-            match_atoms(prefix, supplied, false)
-                .and_then(|ranges| ranges.as_slice().last().map(|&(_, end)| end))
-                .unwrap_or(0)
-        };
         Error::T0410ArgumentNotValid(char_index, good_to + 1, fn_name.to_string())
     }
 }
 
-fn find_closing_bracket(chars: &[char], start: usize, open: char, close: char) -> usize {
+fn find_closing_bracket(rest: &[char], open: char, close: char) -> usize {
     let mut depth = 1usize;
-    let mut position = start;
-    while position < chars.len() {
-        position += 1;
-        match chars.get(position).copied() {
-            Some(c) if c == close => {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
+    for (offset, &c) in rest.iter().enumerate() {
+        if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return offset;
             }
-            Some(c) if c == open => depth += 1,
-            _ => {}
+        } else if c == open {
+            depth += 1;
         }
     }
-    position.min(chars.len())
+    rest.len()
 }
 
 fn value_symbol(value: &Value<'_>) -> u8 {
@@ -488,28 +501,32 @@ fn take_runs(
     let mut start = 0usize;
 
     for (i, atom) in atoms.iter().enumerate() {
-        let mut longest = start;
-        while atom.max.is_none_or(|m| longest - start < m) && atom.accepts_at(symbols, longest) {
-            longest += 1;
-        }
-        if longest - start < atom.min {
+        let tail = symbols.get(start..).unwrap_or(&[]);
+        let limit = atom.max.unwrap_or(tail.len());
+        let run = tail
+            .iter()
+            .take(limit)
+            .take_while(|&&sym| atom.accepts(sym))
+            .count();
+        if run < atom.min {
             return None;
         }
-        let mut end = if atom.lazy { start + atom.min } else { longest };
-        if let Some(fits_table) = fits {
-            while !fits_table
-                .get(i + 1)
-                .and_then(|row| row.get(end))
-                .copied()
-                .unwrap_or(false)
-            {
-                if atom.lazy {
-                    end += 1;
-                } else {
-                    end -= 1;
-                }
-            }
-        }
+        let min_end = start + atom.min;
+        let max_end = start + run;
+        let end = if let Some(fits_table) = fits {
+            let next_row = fits_table.get(i + 1).map_or(&[][..], Vec::as_slice);
+            let mut candidates = min_end..=max_end;
+            let chosen = if atom.lazy {
+                candidates.find(|&p| next_row.get(p).copied().unwrap_or(false))
+            } else {
+                candidates.rfind(|&p| next_row.get(p).copied().unwrap_or(false))
+            };
+            chosen?
+        } else if atom.lazy {
+            min_end
+        } else {
+            max_end
+        };
         matched.push((start, end));
         start = end;
     }
@@ -547,7 +564,7 @@ fn fit_table(atoms: &[ParamSpec], symbols: &[u8], to_end: bool) -> Vec<Vec<bool>
             {
                 next_fit = p;
             }
-            run = if atom.accepts_at(symbols, p) {
+            run = if symbols.get(p).is_some_and(|&sym| atom.accepts(sym)) {
                 run + 1
             } else {
                 0
@@ -619,13 +636,34 @@ mod tests {
         let arena = Bump::new();
         assert!(matches!(
             JsonAta::new("λ($a)<n<n>>{$a}", &arena),
-            Err(Error::S0401InvalidTypeParameter(7, _))
+            Err(Error::S0401InvalidTypeParameter(7, ref label)) if label == "n"
         ));
 
         assert!(matches!(
             JsonAta::new("λ($a)<n(sa<n>)>{$a}", &arena),
-            Err(Error::S0402ChoiceWithParameterizedType(7, _))
+            Err(Error::S0402ChoiceWithParameterizedType(7, ref choice)) if choice == "sa<n>"
         ));
+
+        let parsed = JsonAta::new("λ($f,$b)<f<a<n>s:n>b>{$b}(λ($x){$x}, true)", &arena)
+            .expect("nested angle brackets in function subtype");
+        assert!(parsed.evaluate(None, None).expect("ok").as_bool());
+
+        let parsed = JsonAta::new("λ($a,$b,$c)<sn+?n-:a>{[$a,$b,$c]}('x', 1)", &arena)
+            .expect("lazy min before context param");
+        assert_eq!(
+            parsed
+                .evaluate(Some("99"), None)
+                .expect("ok")
+                .serialize(false),
+            "[\"x\",1,99]"
+        );
+
+        let parsed = JsonAta::new("λ($a,$b,$c,$d)<n+?a+s:a>{$b}(1, 2, 3, 'x')", &arena)
+            .expect("lazy quantifier during backtracking");
+        assert_eq!(
+            parsed.evaluate(None, None).expect("ok").serialize(false),
+            "[2]"
+        );
 
         let parsed = JsonAta::new("λ($a,$b)<ns->{$b}(1)", &arena).expect("valid");
         let err = parsed.evaluate(Some("1"), None).expect_err("T0411");
