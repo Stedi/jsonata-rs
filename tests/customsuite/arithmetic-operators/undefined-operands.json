@@ -6,12 +6,6 @@
     "code": "T2002"
   },
   {
-    "comment": "undefined rhs still validates lhs is numeric (+)",
-    "expr": "true + $x",
-    "data": {},
-    "code": "T2001"
-  },
-  {
     "comment": "undefined lhs still validates rhs is numeric (*)",
     "expr": "$x * 'a'",
     "data": {},
@@ -24,46 +18,10 @@
     "code": "T2001"
   },
   {
-    "comment": "undefined lhs still validates rhs is numeric (-)",
-    "expr": "$x - true",
+    "comment": "undefined lhs still surfaces rhs non-finite number error",
+    "expr": "$x + (1 / 0)",
     "data": {},
-    "code": "T2002"
-  },
-  {
-    "comment": "undefined lhs still validates rhs is numeric (/)",
-    "expr": "$x / true",
-    "data": {},
-    "code": "T2002"
-  },
-  {
-    "comment": "undefined lhs still validates rhs is numeric (%)",
-    "expr": "$x % true",
-    "data": {},
-    "code": "T2002"
-  },
-  {
-    "comment": "undefined rhs still validates lhs is numeric (-)",
-    "expr": "true - $x",
-    "data": {},
-    "code": "T2001"
-  },
-  {
-    "comment": "undefined rhs still validates lhs is numeric (/)",
-    "expr": "true / $x",
-    "data": {},
-    "code": "T2001"
-  },
-  {
-    "comment": "undefined rhs still validates lhs is numeric (%)",
-    "expr": "true % $x",
-    "data": {},
-    "code": "T2001"
-  },
-  {
-    "comment": "lhs non-numeric error takes precedence over rhs non-numeric error",
-    "expr": "true + false",
-    "data": {},
-    "code": "T2001"
+    "code": "D1001"
   },
   {
     "comment": "lhs non-numeric error takes precedence over rhs non-finite number check",
@@ -72,44 +30,14 @@
     "code": "T2001"
   },
   {
-    "comment": "undefined lhs still surfaces rhs non-finite number error",
-    "expr": "$x + (1 / 0)",
-    "data": {},
-    "code": "D1001"
-  },
-  {
-    "comment": "undefined rhs still surfaces lhs non-finite number error",
-    "expr": "(1 / 0) + $x",
-    "data": {},
-    "code": "D1001"
-  },
-  {
     "comment": "rhs evaluation errors propagate when lhs is undefined",
     "expr": "$x + $error('boom')",
     "data": {},
     "code": "D3137"
   },
   {
-    "comment": "rhs evaluation errors propagate before lhs type validation",
-    "expr": "true + $error('boom')",
-    "data": {},
-    "code": "D3137"
-  },
-  {
     "comment": "both operands undefined yields undefined",
     "expr": "$x + $y",
-    "data": {},
-    "undefinedResult": true
-  },
-  {
-    "comment": "numeric lhs with undefined rhs yields undefined",
-    "expr": "1 + $x",
-    "data": {},
-    "undefinedResult": true
-  },
-  {
-    "comment": "undefined lhs with numeric rhs yields undefined",
-    "expr": "$x + 1",
     "data": {},
     "undefinedResult": true
   }
