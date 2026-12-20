@@ -289,8 +289,10 @@ impl StackBuf {
         }
     }
 
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).expect("ASCII float formatting")
+    fn as_str(&self) -> Option<&str> {
+        self.buf
+            .get(..self.len)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
     }
 }
 
@@ -298,10 +300,8 @@ impl std::fmt::Write for StackBuf {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let bytes = s.as_bytes();
         let end = self.len + bytes.len();
-        if end > self.buf.len() {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..end].copy_from_slice(bytes);
+        let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        dst.copy_from_slice(bytes);
         self.len = end;
         Ok(())
     }
@@ -324,38 +324,32 @@ fn is_exact_halfway_tie(abs: f64, digits: u64, exp: i32) -> bool {
     if !numerator.is_multiple_of(pow5) {
         return false;
     }
+    // Both `numerator` and `pow5` are odd, so `rem` is always odd.
     let rem = numerator / pow5;
 
+    // `k < 23` implies `exp >= -7`, so `abs >= 1e-7` is always a normal f64.
     let bits = abs.to_bits();
     let exp_bits = ((bits >> 52) & 0x7ff) as i32;
     let frac_bits = bits & ((1u64 << 52) - 1);
-    let (mantissa, bin_exp) = if exp_bits == 0 {
-        (frac_bits, -1074)
-    } else {
-        ((1u64 << 52) | frac_bits, exp_bits - 1075)
-    };
+    let mantissa = (1u64 << 52) + frac_bits;
+    let bin_exp = exp_bits - 1075;
 
     let m_tz = mantissa.trailing_zeros();
-    let r_tz = rem.trailing_zeros();
-    (mantissa >> m_tz) == (rem >> r_tz) && (bin_exp + k as i32 + m_tz as i32) == r_tz as i32
+    (mantissa >> m_tz) == rem && (bin_exp + k as i32 + m_tz as i32) == 0
 }
 
-fn round_to_precision_15(number: f64) -> f64 {
+fn try_round_to_precision_15(abs: f64) -> Option<f64> {
     use std::fmt::Write as _;
 
-    let negative = number.is_sign_negative();
-    let abs = number.abs();
-
     let mut buf = StackBuf::new();
-    write!(&mut buf, "{abs:.14e}").expect("15-digit float fits in buffer");
-    let formatted = buf.as_str();
-    let bytes = formatted.as_bytes();
+    write!(&mut buf, "{abs:.14e}").ok()?;
+    let (mantissa, exp_str) = buf.as_str()?.split_once('e')?;
+    let exp: i32 = exp_str.parse().ok()?;
 
-    let mut digits: u64 = (bytes[0] - b'0') as u64;
-    for &b in &bytes[2..16] {
-        digits = digits * 10 + (b - b'0') as u64;
+    let mut digits: u64 = 0;
+    for b in mantissa.bytes().filter(|&b| b != b'.') {
+        digits = digits * 10 + u64::from(b - b'0');
     }
-    let exp: i32 = formatted[17..].parse().expect("valid decimal exponent");
 
     // ECMAScript toPrecision(15) breaks exact ties away from zero, while Rust's `{:.14e}`
     // breaks ties to even. They disagree only when `digits` is even at an exact midpoint.
@@ -364,13 +358,15 @@ fn round_to_precision_15(number: f64) -> f64 {
     }
 
     let mut parse_buf = StackBuf::new();
-    write!(&mut parse_buf, "{digits}e{}", exp - 14).expect("formatted decimal fits in buffer");
-    let rounded: f64 = parse_buf
-        .as_str()
-        .parse()
-        .expect("15-digit decimal parses to f64");
+    write!(&mut parse_buf, "{digits}e{}", exp - 14).ok()?;
+    parse_buf.as_str()?.parse().ok()
+}
 
-    if negative {
+fn round_to_precision_15(number: f64) -> f64 {
+    let abs = number.abs();
+    let rounded = try_round_to_precision_15(abs).unwrap_or(abs);
+
+    if number.is_sign_negative() {
         -rounded
     } else {
         rounded
@@ -385,54 +381,59 @@ fn write_ecmascript_number(output: &mut Vec<u8>, number: f64) {
     }
 
     let mut buf = StackBuf::new();
-    write!(&mut buf, "{:e}", number.abs()).expect("shortest float fits in buffer");
-    let formatted = buf.as_str();
-
-    let e_idx = formatted.find('e').expect("scientific format contains 'e'");
-    let mantissa = &formatted.as_bytes()[..e_idx];
-    let exp: i32 = formatted[e_idx + 1..]
-        .parse()
-        .expect("valid decimal exponent");
+    if write!(&mut buf, "{:e}", number.abs()).is_err() {
+        return;
+    }
+    let Some((mantissa, exp_str)) = buf.as_str().and_then(|s| s.split_once('e')) else {
+        return;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return;
+    };
 
     let mut digits = [0u8; 24];
     let mut k = 0usize;
-    for &b in mantissa {
-        if b != b'.' {
-            digits[k] = b;
+    for b in mantissa.bytes().filter(|&b| b != b'.') {
+        if let Some(slot) = digits.get_mut(k) {
+            *slot = b;
             k += 1;
         }
     }
+    let Some(sig) = digits.get(..k) else {
+        return;
+    };
     let n = exp + 1;
 
     // ECMAScript Number::toString(x, 10) formatting rules.
     if k as i32 <= n && n <= 21 {
-        output.extend_from_slice(&digits[..k]);
+        output.extend_from_slice(sig);
         for _ in 0..(n - k as i32) {
             output.push(b'0');
         }
     } else if 0 < n && n <= 21 {
         let split = n as usize;
-        output.extend_from_slice(&digits[..split]);
-        output.push(b'.');
-        output.extend_from_slice(&digits[split..k]);
+        if let Some((int_part, frac_part)) = sig.split_at_checked(split) {
+            output.extend_from_slice(int_part);
+            output.push(b'.');
+            output.extend_from_slice(frac_part);
+        }
     } else if -6 < n && n <= 0 {
         output.extend_from_slice(b"0.");
         for _ in 0..(-n) {
             output.push(b'0');
         }
-        output.extend_from_slice(&digits[..k]);
-    } else {
-        output.push(digits[0]);
-        if k > 1 {
+        output.extend_from_slice(sig);
+    } else if let Some((&first, rest)) = sig.split_first() {
+        output.push(first);
+        if !rest.is_empty() {
             output.push(b'.');
-            output.extend_from_slice(&digits[1..k]);
+            output.extend_from_slice(rest);
         }
         output.push(b'e');
-        if exp >= 0 {
-            write!(output, "+{exp}").unwrap();
-        } else {
-            write!(output, "{exp}").unwrap();
+        if !exp_str.starts_with('-') {
+            output.push(b'+');
         }
+        output.extend_from_slice(exp_str.as_bytes());
     }
 }
 

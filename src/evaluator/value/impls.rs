@@ -205,6 +205,13 @@ mod tests {
         obj_neg.insert("a", neg_zero);
         assert_eq!(obj_pos, obj_neg);
         assert_eq!(hash_of(obj_pos), hash_of(obj_neg));
+
+        let one = Value::number(&arena, 1.0);
+        assert_ne!(hash_of(pos_zero), hash_of(one));
+        assert_ne!(
+            hash_of(Value::range(&arena, 1, 3)),
+            hash_of(Value::range(&arena, 1, 4))
+        );
     }
 
     #[test]

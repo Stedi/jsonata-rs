@@ -1,19 +1,19 @@
 use std::iter::Iterator;
+use std::ops::Range;
 
 use super::Value;
 
+#[derive(Debug)]
 pub struct MemberIterator<'a> {
     value: &'a Value<'a>,
-    front: usize,
-    back: usize,
+    indices: Range<usize>,
 }
 
 impl<'a> MemberIterator<'a> {
     pub fn new(value: &'a Value<'a>) -> Self {
         Self {
             value,
-            front: 0,
-            back: value.len(),
+            indices: 0..value.len(),
         }
     }
 }
@@ -22,11 +22,7 @@ impl<'a> Iterator for MemberIterator<'a> {
     type Item = &'a Value<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        let index = self.front;
-        self.front += 1;
+        let index = self.indices.next()?;
         match self.value {
             Value::Array(array, _) => array.get(index).copied(),
             Value::Range(range) => range.nth(index),
@@ -38,13 +34,10 @@ impl<'a> Iterator for MemberIterator<'a> {
 #[allow(clippy::needless_lifetimes)]
 impl<'a> DoubleEndedIterator for MemberIterator<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        self.back -= 1;
+        let index = self.indices.next_back()?;
         match self.value {
-            Value::Array(array, _) => array.get(self.back).copied(),
-            Value::Range(range) => range.nth(self.back),
+            Value::Array(array, _) => array.get(index).copied(),
+            Value::Range(range) => range.nth(index),
             _ => unreachable!(),
         }
     }
