@@ -414,54 +414,26 @@ pub fn fn_substring_before<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let string = args.first().copied().unwrap_or_else(Value::undefined);
-
-    let chars = args.get(1).copied().unwrap_or_else(Value::undefined);
-
-    if !string.is_string() {
+    let (Value::String(text), separator) = arguments::string(&context, args, |a| a.text())? else {
         return Ok(Value::undefined());
-    }
-
-    if !chars.is_string() {
-        return Err(Error::D3010EmptyPattern(context.char_index));
-    }
-
-    let string: &str = &string.as_str();
-    let chars: &str = &chars.as_str();
-
-    if let Some(index) = string.find(chars) {
-        Ok(Value::string(context.arena, &string[..index]))
-    } else {
-        Ok(Value::string(context.arena, string))
-    }
+    };
+    let (before, _) = text
+        .split_once(separator.unwrap_or("undefined"))
+        .unwrap_or((text, text));
+    Ok(Value::string(context.arena, before))
 }
 
 pub fn fn_substring_after<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let string = args.first().copied().unwrap_or_else(Value::undefined);
-
-    let chars = args.get(1).copied().unwrap_or_else(Value::undefined);
-
-    if !string.is_string() {
+    let (Value::String(text), separator) = arguments::string(&context, args, |a| a.text())? else {
         return Ok(Value::undefined());
-    }
-
-    if !chars.is_string() {
-        return Err(Error::D3010EmptyPattern(context.char_index));
-    }
-
-    let string: &str = &string.as_str();
-    let chars: &str = &chars.as_str();
-
-    if let Some(index) = string.find(chars) {
-        let after_index = index + chars.len();
-        Ok(Value::string(context.arena, &string[after_index..]))
-    } else {
-        // Return the original string if 'chars' is not found
-        Ok(Value::string(context.arena, string))
-    }
+    };
+    let (_, after) = text
+        .split_once(separator.unwrap_or("undefined"))
+        .unwrap_or((text, text));
+    Ok(Value::string(context.arena, after))
 }
 
 pub fn fn_not<'a>(
@@ -553,26 +525,19 @@ pub fn fn_substring<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let string = args.first().copied().unwrap_or_else(Value::undefined);
-    let start = args.get(1).copied().unwrap_or_else(Value::undefined);
-    let length = args.get(2).copied().unwrap_or_else(Value::undefined);
-
-    if string.is_undefined() {
+    let (Value::String(text), (start, length)) =
+        arguments::string(&context, args, |a| Ok((a.number()?, a.optional_number()?)))?
+    else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(string.is_string(), context, 1);
-    assert_arg!(start.is_number(), context, 2);
-
-    let text = string.as_str();
+    };
+    let Some(start) = start else {
+        return Ok(Value::string(context.arena, ""));
+    };
     let count = text.chars().count();
-    let start = start.as_f64().max(-(count as f64));
+    let start = start.max(-(count as f64));
     // JSONata calculates the end before truncating the two slice indices.
-    let end = if length.is_undefined() {
-        count
-    } else {
-        assert_arg!(length.is_number(), context, 3);
-        if length.as_f64() <= 0.0 {
+    let end = if let Some(length) = length {
+        if length <= 0.0 {
             return Ok(Value::string(context.arena, ""));
         }
         let base = if start < 0.0 {
@@ -580,7 +545,9 @@ pub fn fn_substring<'a>(
         } else {
             start
         };
-        (base + length.as_f64()) as usize
+        (base + length) as usize
+    } else {
+        count
     };
     let start = start.trunc();
     let start = if start < 0.0 {
@@ -1940,18 +1907,12 @@ pub fn fn_pad<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
-    if !str_value.is_string() {
+    let (str_value, (width, pad_char)) =
+        arguments::string(&context, args, |a| Ok((a.number()?, a.optional_text()?)))?;
+    let Value::String(str_to_pad) = str_value else {
         return Ok(Value::undefined());
-    }
-
-    let width_value = args.get(1).copied().unwrap_or_else(Value::undefined);
-    if !width_value.is_number() {
-        return Ok(Value::undefined());
-    }
-
-    let str_to_pad = str_value.as_str();
-    let width = width_value.as_f64().trunc();
+    };
+    let width = width.unwrap_or_default().trunc();
     let pad_length = width.abs() - str_to_pad.chars().count() as f64;
     if pad_length <= 0.0 {
         return Ok(str_value);
@@ -1961,13 +1922,7 @@ pub fn fn_pad<'a>(
         return Err(Error::D2016PaddingTooLong(context.char_index, pad_length));
     }
 
-    let pad_char = args
-        .get(2)
-        .filter(|v| !v.is_undefined())
-        .map(|v| v.as_str())
-        .filter(|c| !c.is_empty())
-        .unwrap_or(Cow::Borrowed(" "));
-
+    let pad_char = pad_char.filter(|c| !c.is_empty()).unwrap_or(" ");
     let padding = pad_char
         .chars()
         .cycle()

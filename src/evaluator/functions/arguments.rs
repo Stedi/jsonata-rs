@@ -19,11 +19,27 @@ impl<'a> Arguments<'_, 'a> {
         Ok(value)
     }
 
+    pub(super) fn number(&mut self) -> Parsed<Option<f64>> {
+        match self.next()? {
+            Value::Number(n) => Ok(Some(*n)),
+            Value::Undefined => Ok(None),
+            _ => Err(self.index),
+        }
+    }
+
     pub(super) fn text(&mut self) -> Parsed<Option<&'a str>> {
         match self.next()? {
             Value::String(s) => Ok(Some(s.as_str())),
             Value::Undefined => Ok(None),
             _ => Err(self.index),
+        }
+    }
+
+    pub(super) fn optional_number(&mut self) -> Parsed<Option<f64>> {
+        if self.rest.is_empty() {
+            Ok(None)
+        } else {
+            self.number()
         }
     }
 
