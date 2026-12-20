@@ -79,6 +79,10 @@ macro_rules! assert_array_of_type {
     };
 }
 
+mod format_number;
+
+pub use format_number::fn_format_number;
+
 #[derive(Clone)]
 pub struct FunctionContext<'a, 'e> {
     pub name: &'a str,
