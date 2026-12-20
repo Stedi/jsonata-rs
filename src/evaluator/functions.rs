@@ -115,10 +115,15 @@ pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, Nat
         "base64encode" => ("base64encode", 1, fn_base64_encode),
         "boolean" => ("boolean", 1, fn_boolean),
         "ceil" => ("ceil", 1, fn_ceil),
+        "clone" => ("clone", 1, fn_clone),
         "contains" => ("contains", 2, fn_contains),
         "count" => ("count", 1, fn_count),
+        "decodeUrl" => ("decodeUrl", 1, fn_decode_url),
+        "decodeUrlComponent" => ("decodeUrlComponent", 1, fn_decode_url_component),
         "distinct" => ("distinct", 1, fn_distinct),
         "each" => ("each", 2, fn_each),
+        "encodeUrl" => ("encodeUrl", 1, fn_encode_url),
+        "encodeUrlComponent" => ("encodeUrlComponent", 1, fn_encode_url_component),
         "error" => ("error", 1, fn_error),
         "eval" => ("eval", 2, fn_eval),
         "exists" => ("exists", 1, fn_exists),
@@ -150,6 +155,7 @@ pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, Nat
         "reverse" => ("reverse", 1, fn_reverse),
         "round" => ("round", 2, fn_round),
         "shuffle" => ("shuffle", 1, fn_shuffle),
+        "sift" => ("sift", 2, fn_sift),
         "sort" => ("sort", 2, fn_sort),
         "split" => ("split", 3, fn_split),
         "spread" => ("spread", 1, fn_spread),
@@ -278,9 +284,10 @@ pub fn fn_boolean<'a>(
             }
         },
         Value::Regex(_) => Value::bool(true),
-        Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => {
-            Value::bool(false)
-        }
+        Value::Lambda { .. }
+        | Value::NativeFn { .. }
+        | Value::Transformer { .. }
+        | Value::RegexNext { .. } => Value::bool(false),
         Value::Range(ref range) => Value::bool(range.len() != 1 || range.start() != 0),
     })
 }
@@ -547,7 +554,8 @@ pub fn fn_type<'a>(
         Value::Lambda { .. }
         | Value::NativeFn { .. }
         | Value::Transformer { .. }
-        | Value::Regex(_) => "function",
+        | Value::Regex(_)
+        | Value::RegexNext { .. } => "function",
     };
     Ok(Value::string(context.arena, name))
 }
@@ -1840,6 +1848,308 @@ pub fn fn_format_base<'a>(
     Ok(Value::string(context.arena, &out))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_sift<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 2);
+
+    let (obj, func) = match args {
+        [func] => {
+            let obj_arg = if context.input.has_flags(ArrayFlags::WRAPPED) {
+                context.input.get_member(0)
+            } else {
+                context.input
+            };
+            (obj_arg, *func)
+        }
+        [obj, func] => (*obj, *func),
+        _ => {
+            return Err(Error::T0410ArgumentNotValid(
+                context.char_index,
+                1,
+                context.name.to_string(),
+            ))
+        }
+    };
+
+    if obj.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    assert_arg!(obj.is_object(), context, 1);
+    assert_arg!(func.is_function(), context, 2);
+
+    let result = Value::object(context.arena);
+    let max_params = func.arity().min(3);
+    let mut has_entries = false;
+
+    for (key, value) in obj.entries() {
+        let key_val: &'a Value<'a> = Value::string(context.arena, key);
+        let all_args = [*value, key_val, obj];
+        let call_args = all_args.get(..max_params).unwrap_or(&all_args);
+        let keep = context.evaluate_function(func, call_args)?;
+        let keep = context.trampoline_evaluate_value(keep)?;
+        if keep.is_truthy() {
+            result.insert(key, value);
+            has_entries = true;
+        }
+    }
+
+    if !has_entries {
+        Ok(Value::undefined())
+    } else {
+        Ok(result)
+    }
+}
+
+fn deep_clone_value<'a>(arena: &'a Bump, value: &'a Value<'a>) -> &'a Value<'a> {
+    match value {
+        Value::Array(items, flags) => {
+            let cloned = Value::array_with_capacity(arena, items.len(), *flags);
+            for item in items.iter() {
+                cloned.push(deep_clone_value(arena, item));
+            }
+            cloned
+        }
+        Value::Object(map) => {
+            let cloned = Value::object_with_capacity(arena, map.len());
+            for (k, v) in map.iter() {
+                cloned.insert(k.as_str(), deep_clone_value(arena, v));
+            }
+            cloned
+        }
+        _ => value.clone(arena),
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_clone<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = if let Some(&arg) = args.first() {
+        arg
+    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
+        context.input.get_member(0)
+    } else {
+        context.input
+    };
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_object() || arg.is_array(), context, 1);
+    Ok(deep_clone_value(context.arena, arg))
+}
+
+fn is_uri_unescaped(b: u8, encode_component: bool) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
+        || (!encode_component
+            && matches!(
+                b,
+                b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+            ))
+}
+
+fn is_uri_reserved(b: u8) -> bool {
+    matches!(
+        b,
+        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+    )
+}
+
+fn encode_uri_impl(
+    input: &str,
+    encode_component: bool,
+    char_index: usize,
+    func_name: &str,
+) -> Result<String> {
+    if input.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Error::D3140MalformedUrl(
+            char_index,
+            func_name.to_string(),
+            input.to_string(),
+        ));
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut buf = [0u8; 4];
+    for ch in input.chars() {
+        if ch.is_ascii() && is_uri_unescaped(ch as u8, encode_component) {
+            out.push(ch);
+        } else {
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                let hi = char::from_digit(u32::from(b >> 4), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase();
+                let lo = char::from_digit(u32::from(b & 0x0F), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase();
+                out.push('%');
+                out.push(hi);
+                out.push(lo);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn next_hex_byte(chars: &mut std::str::Chars<'_>) -> Option<(u8, char, char)> {
+    let c1 = chars.next()?;
+    let c2 = chars.next()?;
+    let hi = u8::try_from(c1.to_digit(16)?).ok()?;
+    let lo = u8::try_from(c2.to_digit(16)?).ok()?;
+    Some(((hi << 4) + lo, c1, c2))
+}
+
+fn decode_uri_impl(
+    input: &str,
+    decode_component: bool,
+    char_index: usize,
+    func_name: &str,
+) -> Result<String> {
+    let malformed =
+        || Error::D3140MalformedUrl(char_index, func_name.to_string(), input.to_string());
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+
+        let (first, c1, c2) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+        if first < 0x80 {
+            if !decode_component && is_uri_reserved(first) {
+                out.push('%');
+                out.push(c1);
+                out.push(c2);
+            } else {
+                out.push(char::from(first));
+            }
+            continue;
+        }
+
+        let seq_len = match first {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return Err(malformed()),
+        };
+
+        let mut utf8_buf = [0u8; 4];
+        utf8_buf[0] = first;
+        for slot in utf8_buf.get_mut(1..seq_len).ok_or_else(malformed)? {
+            if chars.next() != Some('%') {
+                return Err(malformed());
+            }
+            let (cont, _, _) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+            *slot = cont;
+        }
+
+        let slice = utf8_buf.get(..seq_len).ok_or_else(malformed)?;
+        let decoded = std::str::from_utf8(slice).map_err(|_| malformed())?;
+        out.push_str(decoded);
+    }
+
+    Ok(out)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_encode_url<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let encoded = encode_uri_impl(&arg.as_str(), false, context.char_index, "encodeUrl")?;
+    Ok(Value::string(context.arena, &encoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_encode_url_component<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let encoded = encode_uri_impl(
+        &arg.as_str(),
+        true,
+        context.char_index,
+        "encodeUrlComponent",
+    )?;
+    Ok(Value::string(context.arena, &encoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_decode_url<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let decoded = decode_uri_impl(&arg.as_str(), false, context.char_index, "decodeUrl")?;
+    Ok(Value::string(context.arena, &decoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_decode_url_component<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let decoded = decode_uri_impl(
+        &arg.as_str(),
+        true,
+        context.char_index,
+        "decodeUrlComponent",
+    )?;
+    Ok(Value::string(context.arena, &decoded))
+}
+
 #[cfg(test)]
 mod eval_tests {
     use bumpalo::Bump;
@@ -2254,5 +2564,91 @@ mod pattern_tests {
                 .unwrap();
             assert_eq!(value.serialize(false), "true", "{expr}");
         }
+    }
+}
+
+#[cfg(test)]
+mod url_sift_clone_tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta};
+
+    #[test]
+    fn clone_deep_copies_nested_objects_and_arrays() {
+        let arena = Bump::new();
+        let obj_expr = r#"($orig := {"nested": {"a": 1}}; {"orig": $orig, "copy": $clone($orig)})"#;
+        let obj_pair = JsonAta::new(obj_expr, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        let orig_obj = obj_pair.get_entry("orig");
+        let copy_obj = obj_pair.get_entry("copy");
+        assert!(!std::ptr::eq(orig_obj, copy_obj));
+        assert!(!std::ptr::eq(
+            orig_obj.get_entry("nested"),
+            copy_obj.get_entry("nested")
+        ));
+        assert_eq!(copy_obj.serialize(false), r#"{"nested":{"a":1}}"#);
+
+        let arr_expr = r#"($orig := [[{"a": 1}]]; {"orig": $orig, "copy": $clone($orig)})"#;
+        let arr_pair = JsonAta::new(arr_expr, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        let orig_arr = arr_pair.get_entry("orig");
+        let copy_arr = arr_pair.get_entry("copy");
+        assert!(!std::ptr::eq(orig_arr, copy_arr));
+        assert!(!std::ptr::eq(
+            orig_arr.get_member(0),
+            copy_arr.get_member(0)
+        ));
+        assert_eq!(copy_arr.serialize(false), r#"[[{"a":1}]]"#);
+    }
+
+    #[test]
+    fn decode_url_handles_utf8_boundaries_and_reserved_case() {
+        let arena = Bump::new();
+        let eval_str = |expr: &str| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap()
+                .as_str()
+                .into_owned()
+        };
+
+        assert_eq!(eval_str(r#"$decodeUrl("%C3%A9")"#), "é");
+        assert_eq!(eval_str(r#"$decodeUrl("%E2%82%AC")"#), "€");
+        assert_eq!(eval_str(r#"$decodeUrl("%F0%9F%98%80")"#), "😀");
+        assert_eq!(eval_str(r#"$decodeUrl("%2f")"#), "%2f");
+        assert_eq!(eval_str(r#"$decodeUrlComponent("%2f")"#), "/");
+
+        let err = JsonAta::new(r#"$decodeUrl("%80")"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(err, Error::D3140MalformedUrl(..)));
+    }
+
+    #[test]
+    fn regex_next_reports_function_type_and_zero_arity() {
+        let arena = Bump::new();
+        let typ = JsonAta::new(r#"$type((/a/("abac")).next)"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(typ.as_str(), "function");
+
+        let mapped = JsonAta::new(r#"$map(["x"], (/a/("abac")).next).match"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(mapped.as_str(), "a");
+
+        let err = JsonAta::new(r#"$reduce([1, 2], (/a/("abac")).next)"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(err, Error::D3050SecondArguement(_)));
     }
 }

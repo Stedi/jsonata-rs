@@ -1,0 +1,142 @@
+[
+    {
+        "expr": "$decodeUrl('a%2Fb%3Fc%20d%23e%3Bf%2Cg%3Ah%40i%26j%3Dk%2Bl%24m')",
+        "data": null,
+        "result": "a%2Fb%3Fc d%23e%3Bf%2Cg%3Ah%40i%26j%3Dk%2Bl%24m"
+    },
+    {
+        "expr": "$decodeUrlComponent('a%2Fb%3Fc%20d%23e%3Bf%2Cg%3Ah%40i%26j%3Dk%2Bl%24m')",
+        "data": null,
+        "result": "a/b?c d#e;f,g:h@i&j=k+l$m"
+    },
+    {
+        "expr": "$encodeUrl('https://example.com/a b?c=1&d=é😀#frag')",
+        "data": null,
+        "result": "https://example.com/a%20b?c=1&d=%C3%A9%F0%9F%98%80#frag"
+    },
+    {
+        "expr": "$decodeUrl('https://example.com/a%20b?c=1&d=%C3%A9%F0%9F%98%80#frag')",
+        "data": null,
+        "result": "https://example.com/a b?c=1&d=é😀#frag"
+    },
+    {
+        "expr": "$decodeUrl('%c3%a9')",
+        "data": null,
+        "result": "é"
+    },
+    {
+        "expr": "$decodeUrl('%ZZ')",
+        "data": null,
+        "code": "D3140"
+    },
+    {
+        "expr": "$decodeUrl('%C3%20')",
+        "data": null,
+        "code": "D3140"
+    },
+    {
+        "expr": "$decodeUrl('%C3a')",
+        "data": null,
+        "code": "D3140"
+    },
+    {
+        "expr": "$decodeUrl('%FF')",
+        "data": null,
+        "code": "D3140"
+    },
+    {
+        "expr": "$sift({'a': 0}, $boolean)",
+        "data": null,
+        "undefinedResult": true
+    },
+    {
+        "expr": "$sift(undefined, $boolean)",
+        "data": null,
+        "undefinedResult": true
+    },
+    {
+        "expr": "$clone({'a': [1, 2]})",
+        "data": null,
+        "result": {"a": [1, 2]}
+    },
+    {
+        "expr": "$decodeUrl('%E2%82%AC')",
+        "data": null,
+        "result": "€"
+    },
+    {
+        "expr": "$decodeUrl('%80')",
+        "data": null,
+        "code": "D3140"
+    },
+    {
+        "expr": "$length('\\uD800\\u0041')",
+        "data": null,
+        "result": 2
+    },
+    {
+        "expr": "('hello world' ~> /(w\\w+)/).groups",
+        "data": null,
+        "result": ["world"]
+    },
+    {
+        "expr": "('hello world' ~> /(w\\w+)/).start",
+        "data": null,
+        "result": 6
+    },
+    {
+        "expr": "('hello world' ~> /(w\\w+)/).end",
+        "data": null,
+        "result": 11
+    },
+    {
+        "expr": "(/a/ ~> $exists)('a')",
+        "data": null,
+        "result": true
+    },
+    {
+        "expr": "$clone(42)",
+        "data": null,
+        "code": "T0410"
+    },
+    {
+        "expr": "$clone(null)",
+        "data": null,
+        "code": "T0410"
+    },
+    {
+        "expr": "$clone()",
+        "data": {"a": 1},
+        "result": {"a": 1}
+    },
+    {
+        "expr": "(/a/)('baaa').next().start",
+        "data": null,
+        "result": 2
+    },
+    {
+        "expr": "(/a/)('baaa').next().next().start",
+        "data": null,
+        "result": 3
+    },
+    {
+        "expr": "(/a/)('baaa').next().next().next()",
+        "data": null,
+        "undefinedResult": true
+    },
+    {
+        "expr": "(/()/)('ab').next()",
+        "data": null,
+        "code": "D1004"
+    },
+    {
+        "expr": "(/(a)|(b)/)('b').groups",
+        "data": null,
+        "result": [null, "b"]
+    },
+    {
+        "expr": "$map(['a1', 'b2', 'c'], /\\d/).match",
+        "data": null,
+        "result": ["1", "2"]
+    }
+]

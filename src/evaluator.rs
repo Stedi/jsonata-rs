@@ -1948,8 +1948,75 @@ impl<'a> Evaluator<'a> {
                 };
                 self.apply_transformer(input, pattern, update, delete, frame)
             }
+            Value::Regex(ref regex_literal) => {
+                self.apply_regex(char_index, regex_literal, evaluated_args)
+            }
+            Value::RegexNext {
+                ref regex,
+                ref text,
+                offset,
+            } => self.build_regex_match(char_index, regex, text.as_str(), *offset, true),
             _ => Err(Error::T1006InvokedNonFunction(char_index)),
         }
+    }
+
+    fn apply_regex(
+        &self,
+        char_index: usize,
+        regex_literal: &RegexLiteral,
+        evaluated_args: &[&'a Value<'a>],
+    ) -> Result<&'a Value<'a>> {
+        let Some(arg) = evaluated_args.first().copied() else {
+            return Ok(Value::undefined());
+        };
+        if !arg.is_string() {
+            return Ok(Value::undefined());
+        }
+        let text = arg.as_str();
+        self.build_regex_match(char_index, regex_literal, &text, 0, false)
+    }
+
+    fn build_regex_match(
+        &self,
+        char_index: usize,
+        regex_literal: &RegexLiteral,
+        text: &str,
+        offset: usize,
+        is_next: bool,
+    ) -> Result<&'a Value<'a>> {
+        if is_next && offset >= text.len() {
+            return Ok(Value::undefined());
+        }
+        let Some(m) = regex_literal.get_regex().find_from(text, offset).next() else {
+            return Ok(Value::undefined());
+        };
+        let match_str = text.get(m.range()).unwrap_or("");
+        if is_next && match_str.is_empty() {
+            return Err(Error::D1004ZeroLengthMatch(char_index));
+        }
+        let start = text
+            .get(..m.start())
+            .map_or(0, |prefix| prefix.encode_utf16().count());
+        let end = start + match_str.encode_utf16().count();
+        let obj = Value::object_with_capacity(self.arena, 5);
+        obj.insert("match", Value::string(self.arena, match_str));
+        obj.insert("start", Value::number(self.arena, start as f64));
+        obj.insert("end", Value::number(self.arena, end as f64));
+        let groups = Value::array_with_capacity(self.arena, m.captures.len(), ArrayFlags::empty());
+        for capture in &m.captures {
+            match capture.as_ref().and_then(|range| text.get(range.clone())) {
+                Some(sub) => groups.push(Value::string(self.arena, sub)),
+                None => groups.push(Value::null(self.arena)),
+            }
+        }
+        obj.insert("groups", groups);
+        let next_fn = self.arena.alloc(Value::RegexNext {
+            regex: std::boxed::Box::new(regex_literal.clone()),
+            text: bumpalo::collections::String::from_str_in(text, self.arena),
+            offset: m.end(),
+        });
+        obj.insert("next", next_fn);
+        Ok(obj)
     }
 
     fn apply_transformer(

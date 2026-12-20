@@ -83,6 +83,7 @@ pub enum Error {
     D3133PictureStringNameModifierError(String),
     D3134TooManyTzDigits(String),
     D3135PictureStringNoClosingBracketError(String),
+    D3140MalformedUrl(usize, String, String),
 
     // Type errors
     T0410ArgumentNotValid(usize, usize, String),
@@ -210,6 +211,7 @@ impl Error {
             Error::D3133PictureStringNameModifierError(..) => "D3133",
             Error::D3134TooManyTzDigits(..) => "D3134",
             Error::D3135PictureStringNoClosingBracketError(..) => "D3135",
+            Error::D3140MalformedUrl(..) => "D3140",
             Error::D3141Assert(..) => "D3141",
             Error::D3137Error(..) => "D3137",
             Error::D3138Error(..) => "D3138",
@@ -400,6 +402,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: The timezone integer format specifier cannot have more than four digits", m),
             D3135PictureStringNoClosingBracketError(ref m) =>
                 write!(f, "{}: No matching closing bracket ']' in date/time picture string", m),
+            D3140MalformedUrl(ref p, ref func, ref v) =>
+                write!(f, "{}: Malformed URL passed to ${}(): \"{}\"", p, func, v),
             D3141Assert(ref m) =>
                 write!(f, "{}", m),
             D3137Error(ref m) =>
