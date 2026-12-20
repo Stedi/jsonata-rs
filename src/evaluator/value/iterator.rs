@@ -1,47 +1,89 @@
 use std::iter::Iterator;
-use std::ops::Range;
+use std::slice;
 
-use super::Value;
+use super::{Range, Value};
+
+#[derive(Debug)]
+enum MemberIterKind<'a> {
+    Slice(slice::Iter<'a, &'a Value<'a>>),
+    Range {
+        range: &'a Range<'a>,
+        front: usize,
+        back: usize,
+    },
+}
 
 #[derive(Debug)]
 pub struct MemberIterator<'a> {
-    value: &'a Value<'a>,
-    indices: Range<usize>,
+    kind: MemberIterKind<'a>,
 }
 
 impl<'a> MemberIterator<'a> {
+    #[inline]
     pub fn new(value: &'a Value<'a>) -> Self {
-        Self {
-            value,
-            indices: 0..value.len(),
-        }
+        let kind = match value {
+            Value::Array(array, _) => MemberIterKind::Slice(array.iter()),
+            Value::Range(range) => MemberIterKind::Range {
+                range,
+                front: 0,
+                back: range.len(),
+            },
+            _ => unreachable!(),
+        };
+        Self { kind }
     }
 }
 
 impl<'a> Iterator for MemberIterator<'a> {
     type Item = &'a Value<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let index = self.indices.next()?;
-        match self.value {
-            Value::Array(array, _) => array.get(index).copied(),
-            Value::Range(range) => range.nth(index),
-            _ => unreachable!(),
+        match &mut self.kind {
+            MemberIterKind::Slice(iter) => iter.next().copied(),
+            MemberIterKind::Range { range, front, back } => {
+                if *front < *back {
+                    let result = range.nth(*front);
+                    *front += 1;
+                    result
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.kind {
+            MemberIterKind::Slice(iter) => iter.size_hint(),
+            MemberIterKind::Range { front, back, .. } => {
+                let len = back - front;
+                (len, Some(len))
+            }
         }
     }
 }
 
 #[allow(clippy::needless_lifetimes)]
 impl<'a> DoubleEndedIterator for MemberIterator<'a> {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let index = self.indices.next_back()?;
-        match self.value {
-            Value::Array(array, _) => array.get(index).copied(),
-            Value::Range(range) => range.nth(index),
-            _ => unreachable!(),
+        match &mut self.kind {
+            MemberIterKind::Slice(iter) => iter.next_back().copied(),
+            MemberIterKind::Range { range, front, back } => {
+                if *front < *back {
+                    *back -= 1;
+                    range.nth(*back)
+                } else {
+                    None
+                }
+            }
         }
     }
 }
+
+impl ExactSizeIterator for MemberIterator<'_> {}
 
 #[cfg(test)]
 mod tests {
