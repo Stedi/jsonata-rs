@@ -1,0 +1,473 @@
+use bumpalo::collections::Vec as BumpVec;
+use bumpalo::Bump;
+use regress::Range;
+
+use crate::evaluator::RegexLiteral;
+use crate::{Error, Result};
+
+use super::{ArrayFlags, FunctionContext, Value};
+
+#[derive(Clone, Copy)]
+pub(super) enum Matcher<'a> {
+    Regex(&'a RegexLiteral),
+    Custom(&'a Value<'a>),
+}
+
+impl<'a> Matcher<'a> {
+    pub(super) fn contains(
+        self,
+        context: &FunctionContext<'a, '_>,
+        text_input: &'a Value<'a>,
+        text: &str,
+    ) -> Result<bool> {
+        match self {
+            Self::Regex(regex) => Ok(regex.find(text).is_some()),
+            Self::Custom(matcher) => Ok(CustomMatches::new(context, matcher, text_input)
+                .next()
+                .transpose()?
+                .is_some()),
+        }
+    }
+
+    pub(super) fn find_matches(
+        self,
+        context: &FunctionContext<'a, '_>,
+        text_input: &'a Value<'a>,
+        text: &str,
+        limit: Option<usize>,
+    ) -> Result<&'a Value<'a>> {
+        let limit = limit.unwrap_or(usize::MAX);
+        let arena = context.arena;
+        let matches = Value::array(arena, ArrayFlags::empty());
+
+        match self {
+            Self::Regex(regex) => {
+                // Regex ranges are byte offsets, but JSONata match indices count UTF-16 units.
+                let mut previous = 0;
+                let mut index = 0;
+                for m in regex.get_regex().find_iter(text).take(limit) {
+                    index += text
+                        .get(previous..m.start())
+                        .map_or(0, |s| s.encode_utf16().count());
+                    previous = m.start();
+
+                    let entry = Value::object_with_capacity(arena, 3);
+                    entry.insert(
+                        "match",
+                        Value::string(arena, text.get(m.range()).unwrap_or("")),
+                    );
+                    entry.insert("index", Value::number(arena, index as f64));
+                    entry.insert("groups", match_groups(arena, text, &m));
+                    matches.push(entry);
+                }
+            }
+            Self::Custom(matcher) => {
+                for item in CustomMatches::new(context, matcher, text_input).take(limit) {
+                    let m = item?;
+                    let entry = Value::object_with_capacity(arena, 3);
+                    entry.insert("match", m.get_entry("match"));
+                    entry.insert("index", m.get_entry("start"));
+                    entry.insert("groups", m.get_entry("groups"));
+                    matches.push(entry);
+                }
+            }
+        }
+
+        Ok(matches)
+    }
+
+    pub(super) fn split(
+        self,
+        context: &FunctionContext<'a, '_>,
+        text_input: &'a Value<'a>,
+        text: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>> {
+        let limit = limit.unwrap_or(usize::MAX);
+        let mut results = Vec::new();
+        if limit == 0 {
+            return Ok(results);
+        }
+
+        match self {
+            Self::Regex(regex) => {
+                let mut last_end = 0;
+                for m in regex.find_iter(text).take(limit) {
+                    if m.range().is_empty() {
+                        return Err(Error::D1004ZeroLengthMatch(context.char_index));
+                    }
+                    results.push(text.get(last_end..m.start()).unwrap_or("").to_owned());
+                    last_end = m.end();
+                }
+                if results.len() < limit {
+                    results.push(text.get(last_end..).unwrap_or("").to_owned());
+                }
+            }
+            Self::Custom(matcher) => {
+                let utf16_units: Vec<u16> = text.encode_utf16().collect();
+                let mut last_end = 0usize;
+                for item in CustomMatches::new(context, matcher, text_input).take(limit) {
+                    let m = item?;
+                    let start = match_offset(m.get_entry("start"));
+                    let end = match_offset(m.get_entry("end"));
+                    let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
+                    results.push(String::from_utf16_lossy(slice));
+                    last_end = end;
+                }
+                if results.len() < limit {
+                    let tail = utf16_units.get(last_end..).unwrap_or(&[]);
+                    results.push(String::from_utf16_lossy(tail));
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    pub(super) fn replace(
+        self,
+        context: &FunctionContext<'a, '_>,
+        text_input: &'a Value<'a>,
+        text: &str,
+        replacement: &'a Value<'a>,
+        limit: Option<usize>,
+    ) -> Result<&'a Value<'a>> {
+        if limit == Some(0) {
+            return Ok(text_input);
+        }
+        let limit = limit.unwrap_or(usize::MAX);
+
+        match self {
+            Self::Regex(regex) => {
+                let mut result = String::new();
+                let mut last_end = 0;
+                let mut utf16_pos = 0;
+                let mut utf16_byte = 0;
+
+                for m in regex.find_iter(text).take(limit) {
+                    if m.range().is_empty() {
+                        return Err(Error::D1004ZeroLengthMatch(context.char_index));
+                    }
+
+                    result.push_str(text.get(last_end..m.start()).unwrap_or(""));
+
+                    match replacement {
+                        func if func.is_function() => {
+                            utf16_pos += text
+                                .get(utf16_byte..m.start())
+                                .map_or(0, |s| s.encode_utf16().count());
+                            let start = utf16_pos;
+                            utf16_pos +=
+                                text.get(m.range()).map_or(0, |s| s.encode_utf16().count());
+                            let end = utf16_pos;
+                            utf16_byte = m.end();
+
+                            let match_obj =
+                                replace_match_object(context.arena, text, &m, start, end);
+                            result.push_str(invoke_replacement(context, func, match_obj)?);
+                        }
+                        Value::String(replacement_str) => {
+                            let groups: Vec<Option<Range>> = m.groups().collect();
+                            evaluate_replacement_string(
+                                replacement_str.as_str(),
+                                groups.len(),
+                                |index| {
+                                    groups
+                                        .get(index)
+                                        .and_then(Option::as_ref)
+                                        .and_then(|range| text.get(range.start..range.end))
+                                },
+                                &mut result,
+                            );
+                        }
+                        _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
+                    }
+
+                    last_end = m.end();
+                }
+
+                result.push_str(text.get(last_end..).unwrap_or(""));
+                Ok(Value::string(context.arena, &result))
+            }
+            Self::Custom(matcher) => {
+                let utf16_units: Vec<u16> = text.encode_utf16().collect();
+                let mut out = String::new();
+                let mut last_end = 0usize;
+
+                for item in CustomMatches::new(context, matcher, text_input).take(limit) {
+                    let m = item?;
+                    let start = match_offset(m.get_entry("start")).min(utf16_units.len());
+                    let match_len = match m.get_entry("match") {
+                        Value::String(s) => s.encode_utf16().count(),
+                        _ => 0,
+                    };
+                    let (lo, hi) = if last_end <= start {
+                        (last_end, start)
+                    } else {
+                        (start, last_end)
+                    };
+                    let slice = utf16_units.get(lo..hi).unwrap_or(&[]);
+                    out.push_str(&String::from_utf16_lossy(slice));
+
+                    match replacement {
+                        Value::String(replacement_str) => {
+                            let groups = m.get_entry("groups");
+                            let group_count = 1 + if groups.is_array() { groups.len() } else { 0 };
+                            evaluate_replacement_string(
+                                replacement_str.as_str(),
+                                group_count,
+                                |index| custom_match_group(m, groups, index),
+                                &mut out,
+                            );
+                        }
+                        func if func.is_function() => {
+                            out.push_str(invoke_replacement(context, func, m)?);
+                        }
+                        _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
+                    }
+                    last_end = start.saturating_add(match_len).min(utf16_units.len());
+                }
+
+                let tail = utf16_units.get(last_end..).unwrap_or(&[]);
+                out.push_str(&String::from_utf16_lossy(tail));
+                Ok(Value::string(context.arena, &out))
+            }
+        }
+    }
+}
+
+struct CustomMatches<'a, 'e, 'c> {
+    context: &'c FunctionContext<'a, 'e>,
+    state: CustomMatcherState<'a>,
+}
+
+enum CustomMatcherState<'a> {
+    Initial {
+        matcher: &'a Value<'a>,
+        input: &'a Value<'a>,
+    },
+    Next(&'a Value<'a>),
+    Done,
+}
+
+impl<'a> CustomMatches<'a, '_, '_> {
+    fn new<'e, 'c>(
+        context: &'c FunctionContext<'a, 'e>,
+        matcher: &'a Value<'a>,
+        input: &'a Value<'a>,
+    ) -> CustomMatches<'a, 'e, 'c> {
+        CustomMatches {
+            context,
+            state: CustomMatcherState::Initial { matcher, input },
+        }
+    }
+}
+
+impl<'a> Iterator for CustomMatches<'a, '_, '_> {
+    type Item = Result<&'a Value<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let raw = match self.state {
+            CustomMatcherState::Initial { matcher, input } => {
+                self.context.evaluate_function(matcher, &[input])
+            }
+            CustomMatcherState::Next(next_fn) => self.context.evaluate_function(next_fn, &[]),
+            CustomMatcherState::Done => return None,
+        };
+
+        let result = raw
+            .and_then(|value| self.context.trampoline_evaluate_value(value))
+            .and_then(|value| validate_matcher_result(self.context, value));
+
+        match result {
+            Err(err) => {
+                self.state = CustomMatcherState::Done;
+                Some(Err(err))
+            }
+            Ok(value) if value.is_undefined() => {
+                self.state = CustomMatcherState::Done;
+                None
+            }
+            Ok(value) => {
+                let next_fn = value.get_entry("next");
+                self.state = if next_fn.is_function() {
+                    CustomMatcherState::Next(next_fn)
+                } else {
+                    CustomMatcherState::Done
+                };
+                Some(Ok(value))
+            }
+        }
+    }
+}
+
+fn validate_matcher_result<'a>(
+    context: &FunctionContext<'a, '_>,
+    result: &'a Value<'a>,
+) -> Result<&'a Value<'a>> {
+    if !result.is_undefined() {
+        let valid = result.is_object()
+            && (result.get_entry("start").is_number()
+                || result.get_entry("end").is_number()
+                || result.get_entry("groups").is_array()
+                || result.get_entry("next").is_function());
+        if !valid {
+            return Err(Error::T1010InvalidMatcher(
+                context.char_index,
+                context.name.to_string(),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+fn match_offset(entry: &Value<'_>) -> usize {
+    match entry {
+        Value::Number(n) => *n as usize,
+        _ => 0,
+    }
+}
+
+fn custom_match_group<'a>(
+    match_obj: &'a Value<'a>,
+    groups: &'a Value<'a>,
+    index: usize,
+) -> Option<&'a str> {
+    let value = if index == 0 {
+        match_obj.get_entry("match")
+    } else if groups.is_array() {
+        groups.get_member(index - 1)
+    } else {
+        Value::undefined()
+    };
+    match value {
+        Value::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn invoke_replacement<'a>(
+    context: &FunctionContext<'a, '_>,
+    func: &'a Value<'a>,
+    match_obj: &'a Value<'a>,
+) -> Result<&'a str> {
+    let raw = context.evaluate_function(func, &[match_obj])?;
+    match context.trampoline_evaluate_value(raw)? {
+        Value::String(s) => Ok(s.as_str()),
+        _ => Err(Error::D3012InvalidReplacementType(context.char_index)),
+    }
+}
+
+fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a Value<'a> {
+    let capture_groups = m
+        .groups()
+        // Skip the first group which is the entire match
+        .skip(1)
+        .filter_map(|group| {
+            group.map(|range| &*Value::string(arena, input_str.get(range).unwrap_or("")))
+        });
+
+    let group_vec = BumpVec::from_iter_in(capture_groups, arena);
+    arena.alloc(Value::Array(group_vec, ArrayFlags::empty()))
+}
+
+fn replace_match_object<'a>(
+    arena: &'a Bump,
+    input_str: &str,
+    m: &regress::Match,
+    start: usize,
+    end: usize,
+) -> &'a Value<'a> {
+    let match_obj = Value::object_with_capacity(arena, 4);
+    match_obj.insert(
+        "match",
+        Value::string(arena, input_str.get(m.range()).unwrap_or("")),
+    );
+    match_obj.insert("start", Value::number(arena, start as f64));
+    match_obj.insert("end", Value::number(arena, end as f64));
+    match_obj.insert("groups", match_groups(arena, input_str, m));
+    match_obj
+}
+
+/// Parse and evaluate a `$replace` replacement string into `out`.
+///
+/// Parsing the string is context-dependent because of JSONata's `$NM` rule:
+/// - if `$NM` is a valid capture group number, it is replaced with group `NM`;
+/// - otherwise, it is replaced with group `N` followed by literal `'M'`.
+fn evaluate_replacement_string<'b>(
+    replacement_str: &str,
+    group_count: usize,
+    group_at: impl Fn(usize) -> Option<&'b str>,
+    out: &mut String,
+) {
+    #[derive(Clone, Copy)]
+    enum State {
+        Literal,
+        Dollar,
+        Group(usize),
+        End,
+    }
+
+    let mut state = State::Literal;
+    let mut chars = replacement_str.chars();
+
+    loop {
+        let c = chars.next();
+        match (state, c) {
+            (State::Literal, Some('$')) => state = State::Dollar,
+            (State::Literal, Some(c)) => out.push(c),
+            (State::Literal, None) => state = State::End,
+
+            (State::Dollar, Some('$')) => {
+                out.push('$');
+                state = State::Literal;
+            }
+            (State::Dollar, Some(c)) => {
+                if let Some(digit) = c.to_digit(10) {
+                    state = State::Group(digit as usize);
+                } else {
+                    out.push('$');
+                    out.push(c);
+                    state = State::Literal;
+                }
+            }
+            (State::Dollar, None) => {
+                out.push('$');
+                state = State::End;
+            }
+
+            (State::Group(so_far), Some(c)) => {
+                if let Some(digit) = c.to_digit(10) {
+                    let next = so_far.saturating_mul(10).saturating_add(digit as usize);
+                    if next >= group_count {
+                        if let Some(group) = group_at(so_far) {
+                            out.push_str(group);
+                        }
+                        out.push(c);
+                        state = State::Literal;
+                    } else {
+                        state = State::Group(next);
+                    }
+                } else {
+                    if let Some(group) = group_at(so_far) {
+                        out.push_str(group);
+                    }
+                    if c == '$' {
+                        state = State::Dollar;
+                    } else {
+                        out.push(c);
+                        state = State::Literal;
+                    }
+                }
+            }
+            (State::Group(index), None) => {
+                if let Some(group) = group_at(index) {
+                    out.push_str(group);
+                }
+                state = State::End;
+            }
+
+            (State::End, _) => break,
+        }
+    }
+}

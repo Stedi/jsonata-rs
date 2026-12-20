@@ -7,6 +7,12 @@ use std::path;
 
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
 
+#[test]
+#[ignore = "run by cargo xtask sync-jsonata"]
+fn upstream_probe() {
+    test_case(&std::env::var("JSONATA_PROBE").expect("missing probe fixture path"));
+}
+
 fn test_case(resource: &str) {
     let arena = Bump::new();
     let test_jsonata = JsonAta::new(
@@ -93,29 +99,26 @@ fn test_case(resource: &str) {
 
                 match result {
                     Ok(result) => {
+                        // A case that expects an error must not pass by evaluating to undefined.
                         assert!(
                             expected_code.is_undefined(),
-                            "Expected error {expected_code} for {expr}, got {result:?}"
+                            "Expected error {expected_code} for {expr}, got {result:?}",
                         );
                         let expected_result = &case["result"];
 
                         if case["undefinedResult"] == true {
                             assert!(result.is_undefined());
                         } else if case["unordered"] == true {
-                            // Some test cases specify that the expected array result can be unordered
-                            // because the order is implementation dependent. To implement that here
-                            // we do a pretty bad O(n^2) just to see if the test passes.
                             assert!(expected_result.is_array());
                             assert!(result.is_array());
+                            let mut unmatched: Vec<_> = result.members().collect();
+                            assert_eq!(expected_result.len(), unmatched.len());
                             for expected_member in expected_result.members() {
-                                let mut found = false;
-                                for member in result.members() {
-                                    if member == expected_member {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                assert!(found);
+                                let index = unmatched
+                                    .iter()
+                                    .position(|member| *member == expected_member)
+                                    .expect("Missing expected array member");
+                                unmatched.swap_remove(index);
                             }
                         } else if case["result_re"].is_string() {
                             // Ability to define a regular expression to match the result. This strategy is useful

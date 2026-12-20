@@ -1,0 +1,44 @@
+[
+    {
+        "comment": "huge range across zero returns D2014 without arithmetic overflow panic",
+        "expr": "[-1e20..1e20]",
+        "data": {},
+        "bindings": {},
+        "code": "D2014"
+    },
+    {
+        "comment": "huge positive range returns D2014 instead of saturating to isize::MAX",
+        "expr": "[1e20..1e21]",
+        "data": {},
+        "bindings": {},
+        "code": "D2014"
+    },
+    {
+        "comment": "descending huge range returns empty array",
+        "expr": "[1e21..1e20]",
+        "data": {},
+        "bindings": {},
+        "result": []
+    },
+    {
+        "comment": "range across f64 extremes returns D2014 without overflow",
+        "expr": "[-1e308..1e308]",
+        "data": {},
+        "bindings": {},
+        "code": "D2014"
+    },
+    {
+        "comment": "single-element range outside isize bounds returns D1001 instead of saturating",
+        "expr": "[1e20..1e20]",
+        "data": {},
+        "bindings": {},
+        "code": "D1001"
+    },
+    {
+        "comment": "negative single-element range outside isize bounds returns D1001 instead of saturating",
+        "expr": "[-1e20..-1e20]",
+        "data": {},
+        "bindings": {},
+        "code": "D1001"
+    }
+]

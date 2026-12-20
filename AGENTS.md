@@ -20,7 +20,7 @@ The crate exports `JsonAta`, `Value`, `ArrayFlags`, `Error`, `FunctionContext` a
 
 ## Releases and dependency updates
 
-semantic-release publishes to crates.io on every merge to `main`, based on the squash-merge commit title. `fix:` releases a patch, `feat:` and breaking changes release a minor, and `chore:` releases nothing.
+semantic-release publishes to crates.io on every merge to `main`, based on the squash-merge commit message. While pre-1.0, `fix:`, `feat:`, and `perf:` release a patch, breaking changes (`type!:` or a `BREAKING CHANGE:` footer) release a minor, and `chore:`, `ci:`, `docs:`, `refactor:`, and `test:` release nothing. Because semantic-release checks commit messages rather than the Rust API, mark breaking public API changes with `!:` or `BREAKING CHANGE:`.
 
 Keep the version requirements in `Cargo.toml` as low as possible. Renovate handles dependency updates this way:
 

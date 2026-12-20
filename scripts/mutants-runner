@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run fast unit tests first, then the fail-fast in-process fixture suite.
+RUST_TEST_THREADS=2 "$@" --skip mutants_fixtures:: --quiet
+exec "$@" --exact mutants_fixtures::run_all_fixtures --quiet

@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+orig_pwd="$PWD"
+diff_file=""
+pattern=".*"
+pattern_set=0
+
+while (($# > 0)); do
+    case "$1" in
+        --in-diff)
+            if (($# < 2)); then
+                echo "error: --in-diff requires a path" >&2
+                exit 2
+            fi
+            diff_file="$2"
+            shift 2
+            ;;
+        --in-diff=*)
+            diff_file="${1#--in-diff=}"
+            shift
+            ;;
+        --)
+            shift
+            if (($# > 0)); then
+                pattern="$1"
+                pattern_set=1
+                shift
+            fi
+            break
+            ;;
+        -*)
+            echo "error: unknown option: $1" >&2
+            exit 2
+            ;;
+        *)
+            if ((pattern_set)); then
+                echo "error: unexpected argument: $1" >&2
+                exit 2
+            fi
+            pattern="$1"
+            pattern_set=1
+            shift
+            ;;
+    esac
+done
+
+if [[ -n "$diff_file" && "$diff_file" != /* ]]; then
+    diff_file="$orig_pwd/$diff_file"
+fi
+if [[ -n "$diff_file" && ! -f "$diff_file" ]]; then
+    echo "error: diff file not found: $diff_file" >&2
+    exit 2
+fi
+
+cd "$(dirname "$0")/.."
+
+# Resolve the pinned toolchain once, before cargo-mutants starts parallel builds.
+if command -v rustup >/dev/null; then
+    toolchain=$(dirname "$(rustup which cargo)")
+    export PATH="$toolchain:$PATH"
+fi
+export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=none
+export CARGO_PROFILE_TEST_CODEGEN_UNITS=16
+export RUST_TEST_THREADS=1
+export JSONATA_TESTS_DIR="$PWD/tests"
+if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v kache >/dev/null; then
+    export RUSTC_WRAPPER=kache
+fi
+output="$PWD/target/mutants"
+mkdir -p "$output"
+
+filter_args=(--re "$pattern")
+if [[ -n "$diff_file" ]]; then
+    filter_args+=(--in-diff "$diff_file")
+fi
+common=(-C=--locked "${filter_args[@]}" --timeout "${MUTANTS_TIMEOUT:-30}" --build-timeout 180)
+# Misses (2) and timeouts (3) should not prevent the other pass from running.
+status=0
+run_mutants() {
+    local result=0
+    cargo mutants "${common[@]}" "$@" || result=$?
+    case "$result" in
+        0|2|3) if ((result > status)); then status=$result; fi ;;
+        *) exit "$result" ;;
+    esac
+}
+
+lib_mutants=$(cargo mutants --list -e 'src/bin/**' "${filter_args[@]}")
+if [[ -n "$lib_mutants" ]]; then
+    # Compile the fail-fast fixture runner and unit tests into one executable per
+    # library mutant without generating 1,200+ individual #[test] functions,
+    # copying tests/, or building CLI/build-script dependencies (clap, glob).
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    cp -R .cargo Cargo.toml Cargo.lock README.md src "$scratch/"
+    rm -rf "$scratch/src/bin"
+    awk '
+        /^\[build-dependencies(\..+)?\]/ || /^\[dependencies\.clap\]/ { skip_section = 1; next }
+        /^\[/ { skip_section = 0 }
+        skip_section { next }
+        skip_inline {
+            if ($0 ~ /\}/) skip_inline = 0
+            next
+        }
+        /^clap[[:space:]]*=/ {
+            if ($0 ~ /\{/ && $0 !~ /\}/) skip_inline = 1
+            next
+        }
+        { print }
+    ' Cargo.toml > "$scratch/Cargo.toml"
+    cp scripts/mutants-fixtures.rs "$scratch/"
+    cat >> "$scratch/src/lib.rs" <<'RUST'
+
+#[cfg(test)]
+extern crate self as jsonata_rs;
+#[cfg(test)]
+#[path = "../mutants-fixtures.rs"]
+mod mutants_fixtures;
+RUST
+    cargo metadata --manifest-path "$scratch/Cargo.toml" --format-version=1 >/dev/null
+
+    host=$(rustc -vV | sed -n 's/^host: //p')
+    cp scripts/mutants-runner "$scratch/"
+    printf '\n[target.%s]\nrunner = ["./mutants-runner"]\n' "$host" >> "$scratch/.cargo/config.toml"
+
+    run_mutants --dir "$scratch" --output "$output/lib" -e 'src/bin/**' -C=--lib \
+        -j "${CARGO_MUTANTS_JOBS:-8}" --jobserver-tasks "${MUTANTS_TASKS:-14}"
+else
+    rm -rf "${output:?}/lib"
+fi
+
+bin_mutants=$(cargo mutants --list -f 'src/bin/**' "${filter_args[@]}")
+if [[ -n "$bin_mutants" ]]; then
+    bin_targets=(-C=--bins)
+    for test_file in tests/*.rs tests/*/main.rs; do
+        [[ -f "$test_file" ]] || continue
+        if [[ "$test_file" == */main.rs ]]; then
+            name=$(basename "$(dirname "$test_file")")
+        else
+            name=$(basename "$test_file" .rs)
+        fi
+        [[ "$name" == "testsuite" ]] && continue
+        bin_targets+=(-C="--test=$name")
+    done
+    RUST_TEST_THREADS=2 run_mutants --output "$output/bin" -f 'src/bin/**' "${bin_targets[@]}" -j 1
+else
+    rm -rf "${output:?}/bin"
+fi
+if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    for pass in lib bin; do
+        out="${output}/${pass}/mutants.out"
+        for kind in missed timeout; do
+            if [[ -s "${out}/${kind}.txt" ]]; then
+                {
+                    echo "### ${pass}: ${kind} mutants"
+                    echo '```'
+                    cat "${out}/${kind}.txt"
+                    echo '```'
+                } >> "$GITHUB_STEP_SUMMARY"
+            fi
+        done
+    done
+fi
+exit "$status"

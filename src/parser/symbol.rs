@@ -51,7 +51,7 @@ impl Symbol for Token {
             )),
             TokenKind::Asterisk => Ok(Ast::new(AstKind::Wildcard, self.char_index)),
             TokenKind::Descendent => Ok(Ast::new(AstKind::Descendent, self.char_index)),
-            TokenKind::PercentSign => Ok(Ast::new(AstKind::Parent, self.char_index)),
+            TokenKind::PercentSign => Ok(Ast::new(AstKind::Parent(None), self.char_index)),
 
             // Block of expressions
             TokenKind::LeftParen => {
@@ -139,6 +139,8 @@ impl Symbol for Token {
                 ))
             }
 
+            TokenKind::End => Err(Error::S0207UnexpectedEnd(self.char_index)),
+
             _ => Err(Error::S0211InvalidUnary(
                 self.char_index,
                 self.kind.to_string(),
@@ -216,7 +218,7 @@ impl Symbol for Token {
                                 if !matches!(arg.kind, AstKind::Var(..)) {
                                     return Err(Error::S0208InvalidFunctionParam(
                                         arg.char_index,
-                                        self.kind.to_string(),
+                                        invalid_param_token(&arg.kind),
                                     ));
                                 }
                             }
@@ -230,6 +232,27 @@ impl Symbol for Token {
                 let func: Ast;
 
                 if is_lambda {
+                    let signature = if parser.token().kind == TokenKind::LeftAngleBracket {
+                        let sig_pos = parser.token().char_index;
+                        let mut depth = 1usize;
+                        let mut sig = String::from("<");
+                        while depth > 0
+                            && parser.token().kind != TokenKind::LeftBrace
+                            && parser.token().kind != TokenKind::End
+                        {
+                            parser.next_token()?;
+                            match parser.token().kind {
+                                TokenKind::RightAngleBracket => depth -= 1,
+                                TokenKind::LeftAngleBracket => depth += 1,
+                                _ => {}
+                            }
+                            sig.push_str(&parser.token().kind.to_string());
+                        }
+                        parser.expect(TokenKind::RightAngleBracket)?;
+                        Some(Box::new(Signature::parse(&sig, sig_pos)?))
+                    } else {
+                        None
+                    };
                     parser.expect(TokenKind::LeftBrace)?;
                     let body = Box::new(parser.expression(0)?);
                     func = Ast::new(
@@ -237,6 +260,7 @@ impl Symbol for Token {
                             name,
                             args,
                             body,
+                            signature,
                             thunk: false,
                         },
                         self.char_index,
@@ -392,10 +416,38 @@ impl Symbol for Token {
             }
 
             _ => Err(Error::S0201SyntaxError(
-                self.byte_index,
+                self.char_index,
                 parser.tokenizer.string_from_token(self),
             )),
         }
+    }
+}
+
+fn invalid_param_token(kind: &AstKind) -> String {
+    match kind {
+        AstKind::Null => "null".to_string(),
+        AstKind::Bool(v) => v.to_string(),
+        AstKind::String(s) => format!("\"{s}\""),
+        AstKind::Number(n) => n.to_string(),
+        AstKind::Regex(r) => format!("/{}/", r.as_pattern()),
+        AstKind::Name(s) => s.clone(),
+        AstKind::Var(s) => format!("${s}"),
+        AstKind::Unary(UnaryOp::Minus(_)) => "-".to_string(),
+        AstKind::Unary(UnaryOp::ArrayConstructor(_)) => "[".to_string(),
+        AstKind::Unary(UnaryOp::ObjectConstructor(_)) | AstKind::GroupBy(..) => "{".to_string(),
+        AstKind::Binary(op, ..) => op.to_string(),
+        AstKind::OrderBy(..) => "^".to_string(),
+        AstKind::Block(..) | AstKind::Function { .. } | AstKind::Lambda { .. } => "(".to_string(),
+        AstKind::Wildcard => "*".to_string(),
+        AstKind::Descendent => "**".to_string(),
+        AstKind::Parent(_) => "%".to_string(),
+        AstKind::PartialArg | AstKind::Ternary { .. } => "?".to_string(),
+        AstKind::Transform { .. } => "|".to_string(),
+        AstKind::Empty
+        | AstKind::Path(_)
+        | AstKind::Filter(_)
+        | AstKind::Sort(_)
+        | AstKind::Index(_) => String::new(),
     }
 }
 

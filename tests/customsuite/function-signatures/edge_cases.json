@@ -1,0 +1,163 @@
+[
+    {
+        "description": "T0411 when context value is incompatible with context-bound parameter",
+        "expr": "λ($n)<n->{$n}()",
+        "data": "not-a-number",
+        "bindings": {},
+        "code": "T0411"
+    },
+    {
+        "description": "j type accepts JSON primitives and containers",
+        "expr": "λ($v)<j>{$v}(null)",
+        "dataset": null,
+        "bindings": {},
+        "result": null
+    },
+    {
+        "description": "j type rejects function values",
+        "expr": "λ($v)<j>{$v}(λ(){1})",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0410"
+    },
+    {
+        "description": "l type accepts null",
+        "expr": "λ($v)<l>{$v}(null)",
+        "dataset": null,
+        "bindings": {},
+        "result": null
+    },
+    {
+        "description": "l type rejects non-null values",
+        "expr": "λ($v)<l>{$v}(1)",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0410"
+    },
+    {
+        "description": "f type rejects undefined",
+        "expr": "λ($fn)<f>{$fn}(foo)",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0410"
+    },
+    {
+        "description": "f type accepts regex value",
+        "expr": "λ($fn)<f>{$exists($fn)}(/b/)",
+        "dataset": null,
+        "bindings": {},
+        "result": true
+    },
+    {
+        "description": "a<n> accepts range array",
+        "expr": "λ($a)<a<n>>{$sum($a)}([1..4])",
+        "dataset": null,
+        "bindings": {},
+        "result": 10
+    },
+    {
+        "description": "a<s> rejects range array of numbers",
+        "expr": "λ($a)<a<s>>{$a}([1..3])",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0412"
+    },
+    {
+        "description": "context parameter unwraps top-level array input",
+        "expr": "λ($a)<a<n>->{$sum($a)}()",
+        "data": [1, 2, 3],
+        "bindings": {},
+        "result": 6
+    },
+    {
+        "description": "empty signature accepts zero arguments",
+        "expr": "λ()<>{42}()",
+        "dataset": null,
+        "bindings": {},
+        "result": 42
+    },
+    {
+        "description": "empty signature rejects extra argument",
+        "expr": "λ()<>{42}(1)",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0410"
+    },
+    {
+        "description": "unclosed signature before brace raises S0202",
+        "expr": "λ($x)<n{$x}",
+        "dataset": null,
+        "bindings": {},
+        "code": "S0202"
+    },
+    {
+        "description": "unclosed signature at end raises S0203",
+        "expr": "λ($x)<n",
+        "dataset": null,
+        "bindings": {},
+        "code": "S0203"
+    },
+    {
+        "description": "type parameter with no preceding type raises S0401",
+        "expr": "λ($x)<<n>>{$x}",
+        "dataset": null,
+        "bindings": {},
+        "code": "S0401"
+    },
+    {
+        "description": "choice group with j accepts object",
+        "expr": "λ($v)<(j)>{$v}({'a': 1})",
+        "dataset": null,
+        "bindings": {},
+        "result": {"a": 1}
+    },
+    {
+        "description": "choice group with x accepts function",
+        "expr": "λ($v)<(x)>{$v()}(λ(){7})",
+        "dataset": null,
+        "bindings": {},
+        "result": 7
+    },
+    {
+        "description": "lazy + quantifier takes as few arguments as possible",
+        "expr": "(function($a, $b)<n+?n+:a>{[$a, $b]})(1, 2, 3)",
+        "dataset": null,
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "description": "lazy + quantifier expands when later parameters need it",
+        "expr": "(function($a, $b)<n+?s:a>{[$a, $b]})(1, 2, 'x')",
+        "dataset": null,
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "description": "lazy optional context parameter substitutes context",
+        "expr": "[5].(function($a, $b)<n-?n:a>{[$a, $b]})(1)",
+        "dataset": null,
+        "bindings": {},
+        "result": [5, 1]
+    },
+    {
+        "description": "lazy optional parameter takes argument when later parameters leave one",
+        "expr": "(function($a, $b)<n??n:a>{[$a, $b]})(1, 2)",
+        "dataset": null,
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "description": "greedy + followed by same-type parameter backtracks via fit table",
+        "expr": "λ($a, $b)<n+n:a>{[$a, $b]}(1, 2, 3)",
+        "dataset": null,
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "description": "optional parameter skipped before +",
+        "expr": "λ($a, $b)<s?n+:a<n>>{[$a, $b]}(1, 2, 3)",
+        "dataset": null,
+        "bindings": {},
+        "result": [1, 2]
+    }
+]

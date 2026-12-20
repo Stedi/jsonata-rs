@@ -1,12 +1,14 @@
 use glob::glob;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
 fn main() {
-    println!("cargo:rerun-if-changed=tests/testsuite/**/*.json");
-    println!("cargo:rerun-if-changed=tests/customsuite/**/*.json");
+    println!("cargo:rerun-if-changed=build.rs");
+    watch_test_dirs(Path::new("tests/testsuite"));
+    watch_test_dirs(Path::new("tests/customsuite"));
 
     let out_dir = env::var("OUT_DIR").unwrap();
     let dest_path = Path::new(&out_dir).join("generated_tests.rs");
@@ -47,6 +49,28 @@ fn main() {
             )
             .unwrap();
         }
+    }
+}
+
+fn watch_test_dirs(root: &Path) {
+    if !root.is_dir() {
+        return;
+    }
+
+    println!("cargo:rerun-if-changed={}", root.display());
+
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut subdirs: Vec<_> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.file_name() != Some(OsStr::new("datasets")))
+        .collect();
+    subdirs.sort();
+
+    for subdir in subdirs {
+        watch_test_dirs(&subdir);
     }
 }
 
