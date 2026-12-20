@@ -1133,4 +1133,62 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn function_and_trampoline_calls_overflow_stack_arg_buffer() {
+        let arena = Bump::new();
+        let direct = JsonAta::new(
+            "(function($a,$b,$c,$d,$e,$f,$g,$h,$i){$a + $i})(1,2,3,4,5,6,7,8,9)",
+            &arena,
+        )
+        .unwrap();
+        assert_eq!(direct.evaluate(None, None).unwrap().as_f64(), 10.0);
+
+        let tail = JsonAta::new(
+            "($f := function($n,$a,$b,$c,$d,$e,$g,$h,$i){$n=0 ? $i : $f($n-1,$a,$b,$c,$d,$e,$g,$h,$i+1)}; $f(3,0,0,0,0,0,0,0,0))",
+            &arena,
+        )
+        .unwrap();
+        assert_eq!(tail.evaluate(None, None).unwrap().as_f64(), 3.0);
+    }
+
+    #[test]
+    fn filter_index_and_path_keep_array_flags() {
+        let arena = Bump::new();
+        let filter =
+            JsonAta::new("$filter([10, 20, 30], function($v, $i) { $i = 1 })", &arena).unwrap();
+        assert_eq!(filter.evaluate(None, None).unwrap().serialize(false), "20");
+
+        let nested = JsonAta::new("a.(b[])", &arena).unwrap();
+        assert_eq!(
+            nested
+                .evaluate(Some(r#"{"a":{"b":1}}"#), None)
+                .unwrap()
+                .serialize(false),
+            "1"
+        );
+
+        let arr = JsonAta::new("a[]", &arena).unwrap();
+        assert_eq!(
+            arr.evaluate(Some(r#"{"a":[1,2]}"#), None)
+                .unwrap()
+                .serialize(false),
+            "[1,2]"
+        );
+
+        let indexed = JsonAta::new("a.(b[0][])", &arena).unwrap();
+        assert_eq!(
+            indexed
+                .evaluate(Some(r#"{"a":{"b":[1]}}"#), None)
+                .unwrap()
+                .serialize(false),
+            "1"
+        );
+
+        let empty_sort = JsonAta::new("a^($)[]", &arena).unwrap();
+        assert!(empty_sort
+            .evaluate(Some("{}"), None)
+            .unwrap()
+            .is_undefined());
+    }
 }

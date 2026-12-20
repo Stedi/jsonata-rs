@@ -1680,9 +1680,7 @@ where
         if i < left.len() {
             let rem = left.len() - i;
             scratch[k..k + rem].copy_from_slice(&left[i..]);
-            k += rem;
-        }
-        if j < right.len() {
+        } else if j < right.len() {
             let rem = right.len() - j;
             scratch[k..k + rem].copy_from_slice(&right[j..]);
         }
