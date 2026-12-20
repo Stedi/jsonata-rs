@@ -1660,31 +1660,29 @@ where
             return Ok(());
         }
         let mid = len / 2;
-        sort_slice(&mut items[..mid], &mut scratch[..mid], comp)?;
-        sort_slice(&mut items[mid..], &mut scratch[mid..], comp)?;
+        let (items_left, items_right) = items.split_at_mut(mid);
+        let (scratch_left, scratch_right) = scratch.split_at_mut(mid);
+        sort_slice(items_left, scratch_left, comp)?;
+        sort_slice(items_right, scratch_right, comp)?;
 
         let (left, right) = items.split_at(mid);
-        let mut i = 0;
-        let mut j = 0;
-        let mut k = 0;
-        while i < left.len() && j < right.len() {
-            if comp(left[i], right[j])? {
-                scratch[k] = right[j];
-                j += 1;
+        let mut left_iter = left.iter().copied().peekable();
+        let mut right_iter = right.iter().copied().peekable();
+        let mut out = scratch.iter_mut();
+        while let (Some(&l), Some(&r)) = (left_iter.peek(), right_iter.peek()) {
+            let next = if comp(l, r)? {
+                right_iter.next()
             } else {
-                scratch[k] = left[i];
-                i += 1;
+                left_iter.next()
+            };
+            if let (Some(slot), Some(val)) = (out.next(), next) {
+                *slot = val;
             }
-            k += 1;
         }
-        if i < left.len() {
-            let rem = left.len() - i;
-            scratch[k..k + rem].copy_from_slice(&left[i..]);
-        } else if j < right.len() {
-            let rem = right.len() - j;
-            scratch[k..k + rem].copy_from_slice(&right[j..]);
+        for (slot, val) in out.zip(left_iter.chain(right_iter)) {
+            *slot = val;
         }
-        items.copy_from_slice(&scratch[..len]);
+        items.copy_from_slice(scratch);
         Ok(())
     }
 

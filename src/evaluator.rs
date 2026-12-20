@@ -592,8 +592,10 @@ impl<'a> Evaluator<'a> {
                     (Some(l), Some(r)) => {
                         let ls = l.as_str();
                         let rs = r.as_str();
-                        let mut result =
-                            BumpString::with_capacity_in(ls.len() + rs.len(), self.arena);
+                        let mut result = BumpString::with_capacity_in(
+                            ls.len().saturating_add(rs.len()),
+                            self.arena,
+                        );
                         result.push_str(&ls);
                         result.push_str(&rs);
                         Ok(self.arena.alloc(Value::String(result)))
@@ -712,14 +714,16 @@ impl<'a> Evaluator<'a> {
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         let mut input = input;
-        let first_step_is_var = matches!(steps[0].kind, AstKind::Var(..));
+        let first_step_is_var = steps
+            .first()
+            .is_some_and(|step| matches!(step.kind, AstKind::Var(..)));
 
         let mut result = Value::undefined();
         let mut is_tuple_stream = false;
         let mut tuple_bindings = Value::undefined();
-        let last_step_index = steps.len() - 1;
+        let mut steps_iter = steps.iter().enumerate().peekable();
 
-        for (step_index, step) in steps.iter().enumerate() {
+        while let Some((step_index, step)) = steps_iter.next() {
             // If any step is marked as a tuple, then we have to deal with a tuple stream
             if step.tuple {
                 is_tuple_stream = true;
@@ -734,20 +738,28 @@ impl<'a> Evaluator<'a> {
                     Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
                 };
                 result = self.evaluate(step, step_input, frame)?;
-            } else if is_tuple_stream {
-                let step_input = if tuple_bindings.is_undefined()
-                    && (!input.is_array() || (step_index == 0 && first_step_is_var))
+                if !result.is_undefined()
+                    && !result.is_array()
+                    && steps_iter.peek().is_some_and(|&(_, next)| {
+                        !next.tuple && !matches!(next.kind, AstKind::Sort(..))
+                    })
                 {
-                    Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
-                } else {
-                    input
-                };
+                    result = Value::array(self.arena, ArrayFlags::SEQUENCE);
+                }
+            } else if is_tuple_stream {
+                let step_input =
+                    if tuple_bindings.is_undefined() && step_index == 0 && first_step_is_var {
+                        Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
+                    } else {
+                        input
+                    };
                 tuple_bindings =
                     self.evaluate_tuple_step(step, step_input, tuple_bindings, frame)?;
             } else {
-                let last_step = step_index == last_step_index;
+                let next_step = steps_iter.peek().map(|&(_, next)| next);
+                let last_step = next_step.is_none();
                 let next_is_sort =
-                    !last_step && matches!(steps[step_index + 1].kind, AstKind::Sort(..));
+                    next_step.is_some_and(|next| matches!(next.kind, AstKind::Sort(..)));
                 let single_item = step_index == 0 && first_step_is_var;
                 result =
                     self.evaluate_step(step, input, frame, last_step, next_is_sort, single_item)?;
@@ -797,7 +809,7 @@ impl<'a> Evaluator<'a> {
                     result = Value::wrap_in_array(
                         self.arena,
                         result,
-                        ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
+                        ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON),
                     );
                 }
             }
@@ -805,7 +817,7 @@ impl<'a> Evaluator<'a> {
             result = Value::wrap_in_array(
                 self.arena,
                 result,
-                ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
+                ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON),
             );
         }
 
@@ -848,7 +860,7 @@ impl<'a> Evaluator<'a> {
         }
 
         if single_item || !input.is_array() {
-            return self.evaluate_step_single(step, input, frame, last_step, next_is_sort);
+            return self.evaluate_step_single(step, input, *frame, last_step, next_is_sort);
         }
 
         let input_len = input.len();
@@ -859,15 +871,22 @@ impl<'a> Evaluator<'a> {
             return self.evaluate_step_single(
                 step,
                 input.get_member(0),
-                frame,
+                *frame,
                 last_step,
                 next_is_sort,
             );
         }
 
-        let mut result: BumpVec<'a, &'a Value<'a>> =
-            BumpVec::with_capacity_in(input_len, self.arena);
-        let mut needs_flatten = false;
+        fn push_flattened<'a>(out: &mut BumpVec<'a, &'a Value<'a>>, item: &'a Value<'a>) {
+            if !item.is_array() || item.has_flags(ArrayFlags::CONS) {
+                out.push(item);
+            } else {
+                out.extend(item.members());
+            }
+        }
+
+        let mut first_item: Option<&'a Value<'a>> = None;
+        let mut result: Option<BumpVec<'a, &'a Value<'a>>> = None;
 
         // Evaluate the step on each member of the input
         for (item_index, item) in input.members().enumerate() {
@@ -880,54 +899,47 @@ impl<'a> Evaluator<'a> {
             if let Some(ref stages) = step.stages {
                 for stage in stages {
                     if let AstKind::Filter(ref expr) = stage.kind {
-                        item_result = self.evaluate_filter(expr, item_result, frame)?
+                        item_result = self.evaluate_filter(expr, item_result, frame)?;
                     }
                 }
             }
 
             if !item_result.is_undefined() {
-                if item_result.is_array() && !item_result.has_flags(ArrayFlags::CONS) {
-                    needs_flatten = true;
+                if let Some(ref mut out) = result {
+                    push_flattened(out, item_result);
+                } else if let Some(first) = first_item.take() {
+                    let mut out = BumpVec::with_capacity_in(input_len, self.arena);
+                    push_flattened(&mut out, first);
+                    push_flattened(&mut out, item_result);
+                    result = Some(out);
+                } else {
+                    first_item = Some(item_result);
                 }
-                result.push(item_result);
             }
         }
 
-        Ok(
-            if last_step
-                && result.len() == 1
-                && result[0].is_array()
-                && !result[0].has_flags(ArrayFlags::SEQUENCE)
-            {
-                result[0]
-            } else if result.is_empty() {
-                Value::undefined()
-            } else if !needs_flatten {
-                Value::array_from(self.arena, result, ArrayFlags::SEQUENCE)
-            } else {
-                // Flatten the result sequence
-                let result_sequence =
-                    Value::array_with_capacity(self.arena, result.len(), ArrayFlags::SEQUENCE);
+        if let Some(out) = result {
+            return Ok(Value::array_from(self.arena, out, ArrayFlags::SEQUENCE));
+        }
 
-                for result_item in result {
-                    if !result_item.is_array() || result_item.has_flags(ArrayFlags::CONS) {
-                        result_sequence.push(result_item);
-                    } else {
-                        for item in result_item.members() {
-                            result_sequence.push(item);
-                        }
-                    }
-                }
-                result_sequence
-            },
-        )
+        let Some(only) = first_item else {
+            return Ok(Value::undefined());
+        };
+
+        if last_step && only.is_array() && !only.has_flags(ArrayFlags::SEQUENCE) {
+            return Ok(only);
+        }
+
+        let mut out = BumpVec::with_capacity_in(1, self.arena);
+        push_flattened(&mut out, only);
+        Ok(Value::array_from(self.arena, out, ArrayFlags::SEQUENCE))
     }
 
     fn evaluate_step_single(
         &self,
         step: &Ast,
         item: &'a Value<'a>,
-        frame: &Frame<'a>,
+        frame: Frame<'a>,
         last_step: bool,
         next_is_sort: bool,
     ) -> Result<&'a Value<'a>> {
@@ -935,12 +947,12 @@ impl<'a> Evaluator<'a> {
             frame.bind(index_var, Value::number(self.arena, 0.0));
         }
 
-        let mut item_result = self.evaluate(step, item, frame)?;
+        let mut item_result = self.evaluate(step, item, &frame)?;
 
         if let Some(ref stages) = step.stages {
             for stage in stages {
                 if let AstKind::Filter(ref expr) = stage.kind {
-                    item_result = self.evaluate_filter(expr, item_result, frame)?;
+                    item_result = self.evaluate_filter(expr, item_result, &frame)?;
                 }
             }
         }
@@ -991,7 +1003,9 @@ impl<'a> Evaluator<'a> {
     ) -> Result<&'a Value<'a>> {
         if let AstKind::Sort(ref sort_terms) = step.kind {
             let mut result = if tuple_bindings.is_undefined() {
-                let sorted = self.evaluate_sort(step.char_index, sort_terms, input, frame)?;
+                let sort_input =
+                    Value::wrap_in_array_if_needed(self.arena, input, ArrayFlags::SEQUENCE);
+                let sorted = self.evaluate_sort(step.char_index, sort_terms, sort_input, frame)?;
                 let result =
                     Value::array(self.arena, ArrayFlags::SEQUENCE | ArrayFlags::TUPLE_STREAM);
                 for (item_index, item) in sorted.members().enumerate() {
@@ -1459,28 +1473,23 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        let total_args = args.len() + usize::from(context.is_some());
-        let result = if total_args <= 8 {
-            let mut stack_args = [Value::undefined(); 8];
-            let mut len = 0;
-
+        let mut total_args = args.len();
+        if context.is_some() {
+            total_args = total_args.saturating_add(1);
+        }
+        let mut stack_args = [Value::undefined(); 8];
+        let result = if let Some(arg_slice) = stack_args.get_mut(..total_args) {
+            let mut dst = arg_slice.iter_mut();
             if let Some(context) = context {
-                stack_args[len] = context;
-                len += 1;
+                if let Some(slot) = dst.next() {
+                    *slot = context;
+                }
+            }
+            for (slot, arg) in dst.zip(args) {
+                *slot = self.evaluate(arg, input, frame)?;
             }
 
-            for arg in args {
-                stack_args[len] = self.evaluate(arg, input, frame)?;
-                len += 1;
-            }
-
-            self.apply_function(
-                proc.char_index,
-                input,
-                evaluated_proc,
-                &stack_args[..len],
-                frame,
-            )?
+            self.apply_function(proc.char_index, input, evaluated_proc, arg_slice, frame)?
         } else {
             let mut evaluated_args = BumpVec::with_capacity_in(total_args, self.arena);
 
@@ -1533,16 +1542,16 @@ impl<'a> Evaluator<'a> {
                 } = body.kind
                 {
                     let next = self.evaluate(proc, lambda_input, lambda_frame)?;
-                    if args.len() <= 8 {
-                        let mut stack_args = [Value::undefined(); 8];
-                        for (i, arg) in args.iter().enumerate() {
-                            stack_args[i] = self.evaluate(arg, lambda_input, lambda_frame)?;
+                    let mut stack_args = [Value::undefined(); 8];
+                    if let Some(arg_slice) = stack_args.get_mut(..args.len()) {
+                        for (slot, arg) in arg_slice.iter_mut().zip(args) {
+                            *slot = self.evaluate(arg, lambda_input, lambda_frame)?;
                         }
                         result = self.apply_function(
                             proc.char_index,
                             lambda_input,
                             next,
-                            &stack_args[..args.len()],
+                            arg_slice,
                             lambda_frame,
                         )?;
                     } else {

@@ -1191,4 +1191,31 @@ mod tests {
             .unwrap()
             .is_undefined());
     }
+
+    #[test]
+    fn path_sort_does_not_mutate_input_and_step_preserves_empty_or_flattens_singleton_sequence(
+    ) -> Result<()> {
+        let arena = Bump::new();
+        let sort_expr = JsonAta::new(r#"{"sorted": a^($), "orig": a}"#, &arena)?;
+        let sort_res = sort_expr.evaluate(Some(r#"{"a":[3,1,2]}"#), None)?;
+        assert_eq!(sort_res.get_entry("sorted").serialize(false), "[1,2,3]");
+        assert_eq!(sort_res.get_entry("orig").serialize(false), "[3,1,2]");
+
+        let empty_member = JsonAta::new("items.a", &arena)?;
+        assert_eq!(
+            empty_member
+                .evaluate(Some(r#"{"items":[{"a":[]},{"b":1}]}"#), None)?
+                .serialize(false),
+            "[]"
+        );
+
+        let singleton_seq = JsonAta::new("items.(a[])", &arena)?;
+        assert_eq!(
+            singleton_seq
+                .evaluate(Some(r#"{"items":[{"a":1},{"b":2}]}"#), None)?
+                .serialize(false),
+            "1"
+        );
+        Ok(())
+    }
 }
