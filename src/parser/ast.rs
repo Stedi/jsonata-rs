@@ -71,11 +71,18 @@ impl std::fmt::Display for BinaryOp {
 }
 
 #[derive(Debug, Clone)]
+pub enum TemplatePart {
+    Text(String),
+    Expr(Box<Ast>),
+}
+
+#[derive(Debug, Clone)]
 pub enum AstKind {
     Empty,
     Null,
     Bool(bool),
     String(String),
+    Template(Vec<TemplatePart>),
     Number(f64),
     Regex(Box<RegexLiteral>),
     Name(String),

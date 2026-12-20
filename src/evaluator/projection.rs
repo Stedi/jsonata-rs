@@ -1,5 +1,5 @@
 use crate::evaluator::functions::lookup_builtin;
-use crate::parser::ast::{Ast, AstKind, BinaryOp, UnaryOp};
+use crate::parser::ast::{Ast, AstKind, BinaryOp, TemplatePart, UnaryOp};
 
 /// Static field projection derived from a compiled JSONata AST.
 ///
@@ -381,6 +381,14 @@ impl<'a> Analyzer<'a> {
 
             AstKind::Filter(pred) => {
                 self.analyze(pred, ctx, true);
+            }
+
+            AstKind::Template(parts) => {
+                for part in parts {
+                    if let TemplatePart::Expr(expr) = part {
+                        self.analyze(expr, ctx, true);
+                    }
+                }
             }
 
             AstKind::Sort(terms) => {
@@ -786,6 +794,32 @@ mod tests {
             0
         ))
         .is_none());
+
+        // Template strings derive masks for interpolated expressions and bail on full-context refs.
+        assert_eq!(
+            FieldMask::from_ast(Expression::parse("«Hello {actor.email}!»").unwrap().ast()),
+            Some(FieldMask::Fields(vec![(
+                "actor".into(),
+                FieldMask::Fields(vec![("email".into(), FieldMask::Full)]),
+            )]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(Expression::parse("items.«{id}: {price}»").unwrap().ast()),
+            Some(FieldMask::Fields(vec![(
+                "items".into(),
+                FieldMask::Fields(vec![
+                    ("id".into(), FieldMask::Full),
+                    ("price".into(), FieldMask::Full),
+                ]),
+            )]))
+        );
+        assert!(FieldMask::from_ast(Expression::parse("«{$}»").unwrap().ast()).is_none());
+        assert!(FieldMask::from_ast(
+            Expression::parse("items.«{%.actor.email}:{id}»")
+                .unwrap()
+                .ast()
+        )
+        .is_none());
     }
 
     #[test]
@@ -820,6 +854,11 @@ mod tests {
             "items[-1].cat",
             "$$.actor.email",
             "truthyObj.missing",
+            "«Hello {actor.email}!»",
+            "«{truthyObj}»",
+            "items.«{id}: {price}»",
+            "items.«{$$.actor.email}:{id}»",
+            "<<Status: {event.status}>>",
         ] {
             assert_projected_matches_full(expr, doc);
 

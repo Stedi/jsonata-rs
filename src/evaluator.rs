@@ -209,6 +209,7 @@ impl<'a> Evaluator<'a> {
             AstKind::Null => Value::null(self.arena),
             AstKind::Bool(b) => Value::bool(b),
             AstKind::String(ref s) => Value::string(self.arena, s),
+            AstKind::Template(ref parts) => self.evaluate_template(parts, input, *frame)?,
             AstKind::Number(n) => Value::number(self.arena, n),
             AstKind::Block(ref exprs) => self.evaluate_block(exprs, input, frame)?,
             AstKind::Unary(ref op) => self.evaluate_unary_op(node, op, input, frame)?,
@@ -291,6 +292,32 @@ impl<'a> Evaluator<'a> {
                 result
             },
         )
+    }
+
+    #[inline(never)]
+    fn evaluate_template(
+        &self,
+        parts: &[TemplatePart],
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> Result<&'a Value<'a>> {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                TemplatePart::Text(text) => out.push_str(text),
+                TemplatePart::Expr(expr) => {
+                    let val = self.evaluate(expr, input, &frame)?;
+                    if !val.is_undefined() {
+                        let s = fn_string(
+                            self.fn_context("string", expr.char_index, input, &frame),
+                            &[val],
+                        )?;
+                        out.push_str(&s.as_str());
+                    }
+                }
+            }
+        }
+        Ok(Value::string(self.arena, &out))
     }
 
     fn evaluate_block(
