@@ -118,7 +118,7 @@ extern crate self as jsonata_rs;
 #[path = "../mutants-fixtures.rs"]
 mod mutants_fixtures;
 RUST
-    cargo metadata --offline --manifest-path "$scratch/Cargo.toml" --format-version=1 >/dev/null
+    cargo metadata --manifest-path "$scratch/Cargo.toml" --format-version=1 >/dev/null
 
     host=$(rustc -vV | sed -n 's/^host: //p')
     cp scripts/mutants-runner "$scratch/"
