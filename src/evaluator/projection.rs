@@ -33,19 +33,18 @@ impl FieldMask {
     }
 
     fn mark_full_at(&mut self, path: &[&str]) {
-        if path.is_empty() {
+        let Some((&key, rest)) = path.split_first() else {
             *self = FieldMask::Full;
             return;
-        }
+        };
         match self {
             FieldMask::Full => {}
             FieldMask::Fields(fields) => {
-                let key = path[0];
                 if let Some((_, child)) = fields.iter_mut().find(|(k, _)| k.as_str() == key) {
-                    child.mark_full_at(&path[1..]);
+                    child.mark_full_at(rest);
                 } else {
                     let mut child = FieldMask::Fields(Vec::new());
-                    child.mark_full_at(&path[1..]);
+                    child.mark_full_at(rest);
                     fields.push((key.to_owned(), child));
                 }
             }
@@ -53,18 +52,17 @@ impl FieldMask {
     }
 
     fn ensure_path(&mut self, path: &[&str]) {
-        if path.is_empty() {
+        let Some((&key, rest)) = path.split_first() else {
             return;
-        }
+        };
         match self {
             FieldMask::Full => {}
             FieldMask::Fields(fields) => {
-                let key = path[0];
                 if let Some((_, child)) = fields.iter_mut().find(|(k, _)| k.as_str() == key) {
-                    child.ensure_path(&path[1..]);
+                    child.ensure_path(rest);
                 } else {
                     let mut child = FieldMask::Fields(Vec::new());
-                    child.ensure_path(&path[1..]);
+                    child.ensure_path(rest);
                     fields.push((key.to_owned(), child));
                 }
             }
@@ -88,10 +86,16 @@ struct Analyzer<'a> {
     bail: bool,
 }
 
+fn has_modifiers(node: &Ast) -> bool {
+    node.stages.is_some() || node.predicates.is_some() || node.group_by.is_some()
+}
+
 fn builtin_uses_implicit_ctx(name: &str, arg_count: usize) -> bool {
     match name {
         "each" | "sift" => arg_count < 2,
-        "boolean" | "clone" | "keys" | "merge" | "not" | "spread" | "string" => arg_count == 0,
+        "boolean" | "clone" | "keys" | "length" | "merge" | "not" | "spread" | "string" => {
+            arg_count == 0
+        }
         _ => false,
     }
 }
@@ -121,12 +125,6 @@ impl<'a> Analyzer<'a> {
             }
             match &stage.kind {
                 AstKind::Filter(pred) => self.analyze(pred, ctx, true),
-                AstKind::Sort(terms) => {
-                    for (term, _) in terms {
-                        self.analyze(term, ctx, true);
-                    }
-                }
-                AstKind::Index(_) => {}
                 _ => self.bail_full(),
             }
         }
@@ -274,10 +272,6 @@ impl<'a> Analyzer<'a> {
                     }
                     self.analyze(rhs, ctx, true);
                 }
-                BinaryOp::Apply => {
-                    self.analyze(lhs, ctx, true);
-                    self.analyze(rhs, ctx, true);
-                }
                 BinaryOp::Map | BinaryOp::FocusBind | BinaryOp::IndexBind | BinaryOp::Predicate => {
                     self.bail_full();
                     return;
@@ -307,9 +301,7 @@ impl<'a> Analyzer<'a> {
 
             AstKind::Block(exprs) => {
                 let last = exprs.len().saturating_sub(1);
-                let has_modifiers =
-                    node.stages.is_some() || node.predicates.is_some() || node.group_by.is_some();
-                let tail_consume = consume_as_full || has_modifiers;
+                let tail_consume = consume_as_full || has_modifiers(node);
                 for (i, expr) in exprs.iter().enumerate() {
                     let is_last = i == last;
                     self.analyze(expr, ctx, if is_last { tail_consume } else { true });
@@ -320,7 +312,7 @@ impl<'a> Analyzer<'a> {
                 self.mark_context_full(ctx);
             }
 
-            AstKind::Parent | AstKind::Transform { .. } => {
+            AstKind::Parent(_) | AstKind::Transform { .. } => {
                 self.bail_full();
                 return;
             }
@@ -379,9 +371,7 @@ impl<'a> Analyzer<'a> {
                 truthy,
                 falsy,
             } => {
-                let has_modifiers =
-                    node.stages.is_some() || node.predicates.is_some() || node.group_by.is_some();
-                let branch_consume = consume_as_full || has_modifiers;
+                let branch_consume = consume_as_full || has_modifiers(node);
                 self.analyze(cond, ctx, true);
                 self.analyze(truthy, ctx, branch_consume);
                 if let Some(falsy) = falsy {
@@ -422,7 +412,10 @@ impl<'a> Analyzer<'a> {
         let mut saved_outer: Option<Vec<&'a str>> = None;
         let mut cur = initial_ctx;
 
-        for (idx, step) in steps.iter().enumerate() {
+        let has_path_modifiers = has_modifiers(node);
+        let mut steps_iter = steps.iter().peekable();
+
+        while let Some(step) = steps_iter.next() {
             if self.bail {
                 break;
             }
@@ -431,7 +424,7 @@ impl<'a> Analyzer<'a> {
                 break;
             }
 
-            let is_last = idx + 1 == steps.len();
+            let is_last = steps_iter.peek().is_none();
 
             match &step.kind {
                 AstKind::Name(field) => match cur {
@@ -512,84 +505,9 @@ impl<'a> Analyzer<'a> {
                     }
                 }
 
-                AstKind::Filter(pred) => {
-                    self.analyze(pred, cur, true);
-                    if let Some(stages) = &step.stages {
-                        self.analyze_stages(stages, cur);
-                    }
-                    if let Some(preds) = &step.predicates {
-                        self.analyze_stages(preds, cur);
-                    }
-                    if let Some((_, ref pairs)) = step.group_by {
-                        self.analyze_group_by(pairs, cur);
-                    }
-                }
-
-                AstKind::Index(_) => {}
-
-                AstKind::Block(exprs) => {
-                    let last_expr = exprs.len().saturating_sub(1);
-                    let has_step_modifiers = step.stages.is_some()
-                        || step.predicates.is_some()
-                        || step.group_by.is_some();
-                    let has_path_modifiers = node.stages.is_some()
-                        || node.predicates.is_some()
-                        || node.group_by.is_some();
-                    let block_consume = if is_last && !has_path_modifiers && !has_step_modifiers {
-                        consume_as_full
-                    } else {
-                        true
-                    };
-                    for (i, expr) in exprs.iter().enumerate() {
-                        self.analyze(expr, cur, if i == last_expr { block_consume } else { true });
-                    }
-                    cur = Context::Derived;
-                    if let Some(stages) = &step.stages {
-                        self.analyze_stages(stages, Context::Derived);
-                    }
-                    if let Some(preds) = &step.predicates {
-                        self.analyze_stages(preds, Context::Derived);
-                    }
-                    if let Some((_, ref pairs)) = step.group_by {
-                        self.analyze_group_by(pairs, Context::Derived);
-                    }
-                }
-
-                AstKind::Unary(UnaryOp::ObjectConstructor(pairs)) => {
-                    for (k, v) in pairs {
-                        self.analyze(k, cur, true);
-                        self.analyze(v, cur, true);
-                    }
-                    cur = Context::Derived;
-                    if let Some(stages) = &step.stages {
-                        self.analyze_stages(stages, Context::Derived);
-                    }
-                    if let Some(preds) = &step.predicates {
-                        self.analyze_stages(preds, Context::Derived);
-                    }
-                    if let Some((_, ref pairs)) = step.group_by {
-                        self.analyze_group_by(pairs, Context::Derived);
-                    }
-                }
-
-                AstKind::Unary(UnaryOp::ArrayConstructor(items)) => {
-                    for item in items {
-                        self.analyze(item, cur, true);
-                    }
-                    cur = Context::Derived;
-                    if let Some(stages) = &step.stages {
-                        self.analyze_stages(stages, Context::Derived);
-                    }
-                    if let Some(preds) = &step.predicates {
-                        self.analyze_stages(preds, Context::Derived);
-                    }
-                    if let Some((_, ref pairs)) = step.group_by {
-                        self.analyze_group_by(pairs, Context::Derived);
-                    }
-                }
-
                 _ => {
-                    self.analyze(step, cur, true);
+                    let step_consume = consume_as_full || !is_last || has_path_modifiers;
+                    self.analyze(step, cur, step_consume);
                     cur = Context::Derived;
                 }
             }
@@ -621,7 +539,7 @@ impl<'a> Analyzer<'a> {
 mod tests {
     use bumpalo::Bump;
 
-    use super::{builtin_uses_implicit_ctx, FieldMask};
+    use super::{builtin_uses_implicit_ctx, has_modifiers, FieldMask};
     use crate::{Expression, Value};
 
     fn assert_projected_matches_full(expr_str: &str, json: &str) {
@@ -701,13 +619,170 @@ mod tests {
         assert!(!builtin_uses_implicit_ctx("clone", 1));
         assert!(builtin_uses_implicit_ctx("spread", 0));
         assert!(!builtin_uses_implicit_ctx("spread", 1));
+        assert!(builtin_uses_implicit_ctx("length", 0));
+        assert!(!builtin_uses_implicit_ctx("length", 1));
         assert!(builtin_uses_implicit_ctx("sift", 0));
         assert!(builtin_uses_implicit_ctx("sift", 1));
         assert!(!builtin_uses_implicit_ctx("sift", 2));
 
+        // Filter stage, root-var path, and block/ternary modifier propagation keep minimal masks.
+        assert_eq!(
+            FieldMask::from_ast(Expression::parse("items[price >= 20].id").unwrap().ast()),
+            Some(FieldMask::Fields(vec![(
+                "items".into(),
+                FieldMask::Fields(vec![
+                    ("price".into(), FieldMask::Full),
+                    ("id".into(), FieldMask::Full),
+                ]),
+            )]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(Expression::parse("$$.a.b").unwrap().ast()),
+            Some(FieldMask::Fields(vec![(
+                "a".into(),
+                FieldMask::Fields(vec![("b".into(), FieldMask::Full)]),
+            )]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(Expression::parse("$count(a.(b; c))").unwrap().ast()),
+            Some(FieldMask::Fields(vec![(
+                "a".into(),
+                FieldMask::Fields(vec![
+                    ("b".into(), FieldMask::Full),
+                    ("c".into(), FieldMask::Fields(Vec::new())),
+                ]),
+            )]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(
+                Expression::parse("$count((true ? a : b)[x = 1])")
+                    .unwrap()
+                    .ast()
+            ),
+            Some(FieldMask::Fields(vec![
+                ("a".into(), FieldMask::Full),
+                ("b".into(), FieldMask::Full),
+            ]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(
+                Expression::parse(r#"$count((true ? a : b){"k": 1})"#)
+                    .unwrap()
+                    .ast()
+            ),
+            Some(FieldMask::Fields(vec![
+                ("a".into(), FieldMask::Full),
+                ("b".into(), FieldMask::Full),
+            ]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(
+                Expression::parse("$count(a.(true ? b : c)[0])")
+                    .unwrap()
+                    .ast()
+            ),
+            Some(FieldMask::Fields(vec![(
+                "a".into(),
+                FieldMask::Fields(vec![
+                    ("b".into(), FieldMask::Full),
+                    ("c".into(), FieldMask::Full),
+                ]),
+            )]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(Expression::parse("$count((a.(b; c))[0])").unwrap().ast()),
+            Some(FieldMask::Fields(vec![(
+                "a".into(),
+                FieldMask::Fields(vec![
+                    ("b".into(), FieldMask::Full),
+                    ("c".into(), FieldMask::Full),
+                ]),
+            )]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(
+                Expression::parse(r#"$count(a.(b; c){"k": 1})"#)
+                    .unwrap()
+                    .ast()
+            ),
+            Some(FieldMask::Fields(vec![(
+                "a".into(),
+                FieldMask::Fields(vec![
+                    ("b".into(), FieldMask::Full),
+                    ("c".into(), FieldMask::Full),
+                ]),
+            )]))
+        );
+
+        // Synthetic AST nodes for focus/tuple flags and unlowered binary operators bail to None.
+        let mut focus_only =
+            crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Name("a".into()), 0);
+        focus_only.focus = Some("f".into());
+        assert!(FieldMask::from_ast(&focus_only).is_none());
+
+        let mut tuple_only =
+            crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Name("a".into()), 0);
+        tuple_only.tuple = true;
+        assert!(FieldMask::from_ast(&tuple_only).is_none());
+
+        let mut stage_focus = crate::parser::ast::Ast::new(
+            crate::parser::ast::AstKind::Filter(Box::new(crate::parser::ast::Ast::new(
+                crate::parser::ast::AstKind::Bool(true),
+                0,
+            ))),
+            0,
+        );
+        stage_focus.focus = Some("f".into());
+        let mut with_focus_stage =
+            crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Name("a".into()), 0);
+        with_focus_stage.stages = Some(vec![stage_focus]);
+        assert!(FieldMask::from_ast(&with_focus_stage).is_none());
+
+        let mut stage_tuple = crate::parser::ast::Ast::new(
+            crate::parser::ast::AstKind::Filter(Box::new(crate::parser::ast::Ast::new(
+                crate::parser::ast::AstKind::Bool(true),
+                0,
+            ))),
+            0,
+        );
+        stage_tuple.tuple = true;
+        let mut with_tuple_stage =
+            crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Name("a".into()), 0);
+        with_tuple_stage.stages = Some(vec![stage_tuple]);
+        assert!(FieldMask::from_ast(&with_tuple_stage).is_none());
+
+        let unlowered_map = crate::parser::ast::Ast::new(
+            crate::parser::ast::AstKind::Binary(
+                crate::parser::ast::BinaryOp::Map,
+                Box::new(crate::parser::ast::Ast::new(
+                    crate::parser::ast::AstKind::Name("a".into()),
+                    0,
+                )),
+                Box::new(crate::parser::ast::Ast::new(
+                    crate::parser::ast::AstKind::Name("b".into()),
+                    0,
+                )),
+            ),
+            0,
+        );
+        assert!(FieldMask::from_ast(&unlowered_map).is_none());
+
+        // Direct modifier checks cover each modifier field independently.
+        let plain = crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Null, 0);
+        assert!(!has_modifiers(&plain));
+        let mut with_stages = plain.clone();
+        with_stages.stages = Some(Vec::new());
+        assert!(has_modifiers(&with_stages));
+        let mut with_preds = plain.clone();
+        with_preds.predicates = Some(Vec::new());
+        assert!(has_modifiers(&with_preds));
+        let mut with_group = plain;
+        with_group.group_by = Some((0, Vec::new()));
+        assert!(has_modifiers(&with_group));
+
         // Parent AST nodes also force full parsing.
         assert!(FieldMask::from_ast(&crate::parser::ast::Ast::new(
-            crate::parser::ast::AstKind::Parent,
+            crate::parser::ast::AstKind::Parent(None),
             0
         ))
         .is_none());

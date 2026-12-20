@@ -1452,4 +1452,41 @@ mod tests {
         assert!(eval("a^($)", r#"{"a":[]}"#).unwrap().is_undefined());
         assert_eq!(eval("a^($)", r#"{"a":[1]}"#).unwrap().as_f64(), 1.0);
     }
+
+    #[test]
+    fn projection_skips_unreferenced_fields_above_threshold() -> Result<()> {
+        let big_doc = format!(r#"{{"a": 42, "junk": "{}"}}"#, "x".repeat(4096));
+
+        let arena_expr = Bump::new();
+        let expr = Expression::parse("a")?;
+        assert_eq!(expr.evaluate_json(&arena_expr, &big_doc)?.as_f64(), 42.0);
+        assert!(
+            arena_expr.allocated_bytes() < 2048,
+            "expected Expression::evaluate_json to skip unreferenced junk, allocated {}",
+            arena_expr.allocated_bytes()
+        );
+
+        let arena_jsonata = Bump::new();
+        let jsonata = JsonAta::new("a", &arena_jsonata)?;
+        jsonata.assign_var("plain", Value::number(&arena_jsonata, 1));
+        assert!(!jsonata.disable_projection.get());
+        assert_eq!(jsonata.evaluate(Some(&big_doc), None)?.as_f64(), 42.0);
+        assert!(
+            arena_jsonata.allocated_bytes() < 2048,
+            "expected JsonAta::evaluate to skip unreferenced junk, allocated {}",
+            arena_jsonata.allocated_bytes()
+        );
+
+        let arena_bound = Bump::new();
+        let bound = expr.bind(&arena_bound);
+        assert_eq!(bound.evaluate(Some(&big_doc), None)?.as_f64(), 42.0);
+        assert!(
+            arena_bound.allocated_bytes() < 2048,
+            "expected Expression::bind to skip unreferenced junk, allocated {}",
+            arena_bound.allocated_bytes()
+        );
+
+        assert!(!value_contains_function(Value::number(&arena_bound, 1)));
+        Ok(())
+    }
 }
