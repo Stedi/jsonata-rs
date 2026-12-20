@@ -10,6 +10,7 @@ mod datetime;
 mod errors;
 mod evaluator;
 mod parser;
+mod rng;
 
 pub use errors::Error;
 pub use evaluator::functions::FunctionContext;

@@ -3,8 +3,6 @@ use std::{
     ops::Index,
 };
 
-use rand::RngExt;
-
 use super::Value;
 
 impl<'a> PartialEq<Value<'a>> for Value<'a> {
@@ -162,19 +160,15 @@ impl Hash for Value<'_> {
                     Value::Number((r.start() + i as isize) as f64).hash(state);
                 }
             }
-            Value::Lambda { .. } => generate_random_hash(state),
             Value::NativeFn { name, .. } => name.hash(state),
-            Value::Transformer { .. } | Value::RegexNext { .. } => generate_random_hash(state),
+            Value::Lambda { .. } | Value::Transformer { .. } | Value::RegexNext { .. } => {
+                std::mem::discriminant(self).hash(state);
+            }
         }
     }
 }
 
 impl Eq for Value<'_> {}
-
-fn generate_random_hash<H: Hasher>(state: &mut H) {
-    let random_number: u64 = rand::rng().random();
-    random_number.hash(state);
-}
 
 #[cfg(test)]
 mod tests {
