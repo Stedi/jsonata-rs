@@ -125,6 +125,7 @@ impl<'a> JsonAta<'a> {
         bind_native!("abs", 1, fn_abs);
         bind_native!("append", 2, fn_append);
         bind_native!("assert", 2, fn_assert);
+        bind_native!("average", 1, fn_average);
         bind_native!("base64decode", 1, fn_base64_decode);
         bind_native!("base64encode", 1, fn_base64_encode);
         bind_native!("boolean", 1, fn_boolean);
@@ -141,6 +142,7 @@ impl<'a> JsonAta<'a> {
         bind_native!("single", 2, single);
         bind_native!("filter", 2, fn_filter);
         bind_native!("floor", 1, fn_floor);
+        bind_native!("formatBase", 2, fn_format_base);
         bind_native!("formatNumber", 3, fn_format_number);
         bind_native!("join", 2, fn_join);
         bind_native!("keys", 1, fn_keys);
@@ -162,8 +164,10 @@ impl<'a> JsonAta<'a> {
         bind_native!("replace", 4, fn_replace);
         bind_native!("reverse", 1, fn_reverse);
         bind_native!("round", 2, fn_round);
+        bind_native!("shuffle", 1, fn_shuffle);
         bind_native!("sort", 2, fn_sort);
         bind_native!("split", 3, fn_split);
+        bind_native!("spread", 1, fn_spread);
         bind_native!("sqrt", 1, fn_sqrt);
         bind_native!("string", 1, fn_string);
         bind_native!("substring", 3, fn_substring);
