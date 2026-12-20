@@ -9,7 +9,7 @@ use crate::{Error, Result};
 const MAX_JSON_DEPTH: usize = 128;
 
 #[inline]
-fn jiter_err(e: jiter::JiterError) -> Error {
+fn jiter_err(e: &jiter::JiterError) -> Error {
     Error::InvalidJson(e.to_string())
 }
 
@@ -21,19 +21,19 @@ fn parse_jiter_full<'a>(
 ) -> Result<&'a Value<'a>> {
     match peek {
         Peek::Null => {
-            jiter.known_null().map_err(jiter_err)?;
+            jiter.known_null().map_err(|e| jiter_err(&e))?;
             Ok(Value::null(arena))
         }
         Peek::True => {
-            jiter.known_bool(peek).map_err(jiter_err)?;
+            jiter.known_bool(peek).map_err(|e| jiter_err(&e))?;
             Ok(Value::bool(true))
         }
         Peek::False => {
-            jiter.known_bool(peek).map_err(jiter_err)?;
+            jiter.known_bool(peek).map_err(|e| jiter_err(&e))?;
             Ok(Value::bool(false))
         }
         Peek::String => {
-            let s = jiter.known_str().map_err(jiter_err)?;
+            let s = jiter.known_str().map_err(|e| jiter_err(&e))?;
             Ok(Value::string(arena, s))
         }
         Peek::Array => {
@@ -41,10 +41,10 @@ fn parse_jiter_full<'a>(
                 return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
             }
             let array = Value::array_with_capacity(arena, 4, ArrayFlags::empty());
-            if let Some(mut elem_peek) = jiter.known_array().map_err(jiter_err)? {
+            if let Some(mut elem_peek) = jiter.known_array().map_err(|e| jiter_err(&e))? {
                 loop {
                     array.push(parse_jiter_full(arena, jiter, elem_peek, depth + 1)?);
-                    match jiter.array_step().map_err(jiter_err)? {
+                    match jiter.array_step().map_err(|e| jiter_err(&e))? {
                         Some(next) => elem_peek = next,
                         None => break,
                     }
@@ -57,13 +57,13 @@ fn parse_jiter_full<'a>(
                 return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
             }
             let mut object = HashMap::with_capacity_in(4, arena);
-            if let Some(mut key) = jiter.known_object().map_err(jiter_err)? {
+            if let Some(mut key) = jiter.known_object().map_err(|e| jiter_err(&e))? {
                 loop {
                     let key_str = BumpString::from_str_in(key, arena);
-                    let val_peek = jiter.peek().map_err(jiter_err)?;
+                    let val_peek = jiter.peek().map_err(|e| jiter_err(&e))?;
                     let val = parse_jiter_full(arena, jiter, val_peek, depth + 1)?;
                     object.insert(key_str, val);
-                    match jiter.next_key().map_err(jiter_err)? {
+                    match jiter.next_key().map_err(|e| jiter_err(&e))? {
                         Some(next) => key = next,
                         None => break,
                     }
@@ -72,7 +72,7 @@ fn parse_jiter_full<'a>(
             Ok(arena.alloc(Value::Object(object)))
         }
         _ => {
-            let v = jiter.known_float(peek).map_err(jiter_err)?;
+            let v = jiter.known_float(peek).map_err(|e| jiter_err(&e))?;
             if !v.is_finite() {
                 return Err(Error::InvalidJson(
                     "non-finite floating point number".to_string(),
@@ -84,11 +84,17 @@ fn parse_jiter_full<'a>(
 }
 
 impl<'a> Value<'a> {
+    /// Parses a JSON string directly into an arena-allocated [`Value`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidJson`] if `input` is not valid JSON, contains trailing
+    /// data, exceeds the maximum nesting depth, or contains a non-finite number.
     pub fn from_json_str(arena: &'a Bump, input: &str) -> Result<&'a Value<'a>> {
         let mut jiter = Jiter::new(input.as_bytes());
-        let peek = jiter.peek().map_err(jiter_err)?;
+        let peek = jiter.peek().map_err(|e| jiter_err(&e))?;
         let val = parse_jiter_full(arena, &mut jiter, peek, 0)?;
-        jiter.finish().map_err(jiter_err)?;
+        jiter.finish().map_err(|e| jiter_err(&e))?;
         Ok(val)
     }
 
@@ -96,7 +102,7 @@ impl<'a> Value<'a> {
         match json_value {
             serde_json::Value::Null => Value::null(arena),
             serde_json::Value::Bool(b) => Value::bool(*b),
-            serde_json::Value::Number(n) => Value::number(arena, n.as_f64().unwrap()),
+            serde_json::Value::Number(n) => Value::number(arena, n.as_f64().unwrap_or(0.0)),
             serde_json::Value::String(s) => Value::string(arena, s),
             serde_json::Value::Array(a) => {
                 let array = Value::array_with_capacity(arena, a.len(), ArrayFlags::empty());
@@ -113,5 +119,73 @@ impl<'a> Value<'a> {
                 object
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_json_str_parses_all_json_types() -> Result<()> {
+        let arena = Bump::new();
+        let val = Value::from_json_str(
+            &arena,
+            r#"{"t":true,"f":false,"n":null,"s":"hi","a":[1,2]}"#,
+        )?;
+        assert!(val.get_entry("t").as_bool());
+        assert!(!val.get_entry("f").as_bool());
+        assert!(val.get_entry("n").is_null());
+        assert_eq!(val.get_entry("s").as_str(), "hi");
+        assert_eq!(val.get_entry("a").len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn from_json_str_enforces_max_depth_for_arrays_and_objects() {
+        let arena = Bump::new();
+
+        let ok_array = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(Value::from_json_str(&arena, &ok_array).is_ok());
+
+        let deep_array = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 1),
+            "]".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(matches!(
+            Value::from_json_str(&arena, &deep_array),
+            Err(Error::InvalidJson(_))
+        ));
+
+        let ok_object = format!(
+            "{}1{}",
+            r#"{"a":"#.repeat(MAX_JSON_DEPTH),
+            "}".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(Value::from_json_str(&arena, &ok_object).is_ok());
+
+        let deep_object = format!(
+            "{}1{}",
+            r#"{"a":"#.repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(matches!(
+            Value::from_json_str(&arena, &deep_object),
+            Err(Error::InvalidJson(_))
+        ));
+    }
+
+    #[test]
+    fn from_json_str_rejects_non_finite_numbers() {
+        let arena = Bump::new();
+        assert!(matches!(
+            Value::from_json_str(&arena, "1e500"),
+            Err(Error::InvalidJson(_))
+        ));
     }
 }
