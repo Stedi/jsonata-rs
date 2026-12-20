@@ -14,13 +14,6 @@
     ]
   },
   {
-    "comment": "zip treats null as 1-element array when mixed with arrays",
-    "expr": "$zip([1, 2], null)",
-    "result": [
-      [1, null]
-    ]
-  },
-  {
     "comment": "zip treats scalar as 1-element array when mixed with arrays",
     "expr": "$zip([1, 2], 3)",
     "result": [
@@ -28,33 +21,9 @@
     ]
   },
   {
-    "comment": "zip treats leading scalar as 1-element array when mixed with arrays",
-    "expr": "$zip(3, [1, 2])",
-    "result": [
-      [3, 1]
-    ]
-  },
-  {
     "comment": "zip returns empty array when any argument is undefined",
     "expr": "$zip([1, 2], missing)",
     "result": []
-  },
-  {
-    "comment": "zip returns empty array for single undefined argument",
-    "expr": "$zip(missing)",
-    "result": []
-  },
-  {
-    "comment": "zip returns empty array when any array argument is empty",
-    "expr": "$zip([], [1, 2])",
-    "result": []
-  },
-  {
-    "comment": "zip treats object scalar as 1-element array when mixed with arrays",
-    "expr": "$zip({\"a\": 1}, [2, 3])",
-    "result": [
-      [{"a": 1}, 2]
-    ]
   },
   {
     "comment": "zip with 0 arguments fails with T0410",

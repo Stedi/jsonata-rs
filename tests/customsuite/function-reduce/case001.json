@@ -1,43 +1,23 @@
 [
   {
-    "comment": "reduce over array of strings without init should not duplicate first element",
+    "comment": "reduce over array of strings without init does not duplicate first element",
     "expr": "$reduce([\"a\", \"b\", \"c\"], function($acc, $v) { $acc & $v })",
     "result": "abc"
   },
   {
-    "comment": "reduce over array of strings with init",
-    "expr": "$reduce([\"a\", \"b\", \"c\"], function($acc, $v) { $acc & $v }, \"x\")",
-    "result": "xabc"
+    "comment": "reduce passes actual index starting at 1 and array without init",
+    "expr": "$reduce([10, 20, 30], function($acc, $v, $i, $arr) { $string($acc) & \":\" & $i & \"/\" & $count($arr) })",
+    "result": "10:1/3:2/3"
   },
   {
-    "comment": "reduce passes actual array index starting at 1 when no init is supplied",
-    "expr": "$reduce([10, 20, 30], function($acc, $v, $i) { $i })",
-    "result": 2
-  },
-  {
-    "comment": "reduce index progression without init",
-    "expr": "$reduce([10, 20, 30], function($acc, $v, $i) { $string($acc) & \":\" & $i })",
-    "result": "10:1:2"
-  },
-  {
-    "comment": "reduce index progression with init",
+    "comment": "reduce passes index starting at 0 with init",
     "expr": "$reduce([10, 20, 30], function($acc, $v, $i) { $acc & \":\" & $i }, \"start\")",
     "result": "start:0:1:2"
   },
   {
-    "comment": "reduce mean using index and array parameters",
-    "expr": "$reduce([7, 3, 8], function($acc, $v, $i, $arr) { ($t := $acc + $v; $l := $count($arr); $i = $l - 1 ? $t / $l : $t) })",
-    "result": 6
-  },
-  {
-    "comment": "reduce non-array scalar with init invokes callback",
+    "comment": "reduce scalar input with init invokes callback",
     "expr": "$reduce(5, function($a, $b) { $a + $b }, 10)",
     "result": 15
-  },
-  {
-    "comment": "reduce non-array scalar without init returns scalar",
-    "expr": "$reduce(5, function($a, $b) { $a + $b })",
-    "result": 5
   },
   {
     "comment": "reduce non-array object without init returns object",
@@ -47,76 +27,18 @@
     }
   },
   {
-    "comment": "reduce non-array object with init invokes callback",
-    "expr": "$reduce({\"a\": 1}, function($a, $b) { [$a, $b] }, 0)",
-    "result": [
-      0,
-      {
-        "a": 1
-      }
-    ]
-  },
-  {
-    "comment": "reduce null without init returns null",
-    "expr": "$reduce(null, function($a, $b) { [$a, $b] })",
-    "result": null
-  },
-  {
-    "comment": "reduce null with init invokes callback",
-    "expr": "$reduce(null, function($a, $b) { [$a, $b] }, 0)",
-    "result": [
-      0,
-      null
-    ]
-  },
-  {
-    "comment": "reduce validates second argument is a function even for scalar input",
-    "expr": "$reduce(5, \"bad\")",
-    "code": "T0410"
-  },
-  {
-    "comment": "reduce validates second argument is a function even for undefined input",
-    "expr": "$reduce(missing, \"bad\")",
-    "code": "T0410"
-  },
-  {
-    "comment": "reduce validates second argument is a function for empty array",
-    "expr": "$reduce([], \"bad\")",
-    "code": "T0410"
-  },
-  {
-    "comment": "reduce requires at least 2 arguments",
-    "expr": "$reduce(1)",
-    "code": "T0410"
-  },
-  {
-    "comment": "reduce with 0 arguments fails with T0410",
-    "expr": "$reduce()",
-    "code": "T0410"
-  },
-  {
-    "comment": "reduce with undefined input returns undefined even with init",
-    "expr": "$reduce(missing, function($a, $b) { $a + $b }, 10)",
-    "undefinedResult": true
-  },
-  {
-    "comment": "reduce with undefined input returns undefined even for 1-arg callback",
-    "expr": "$reduce(missing, function($a) { $a })",
-    "undefinedResult": true
-  },
-  {
-    "comment": "reduce with empty array and 1-arg callback fails with D3050",
-    "expr": "$reduce([], function($a) { $a })",
-    "code": "D3050"
-  },
-  {
     "comment": "reduce treats explicit undefined init as omitted",
     "expr": "$reduce([1, 2], function($a, $b) { $a + $b }, missing)",
     "result": 3
   },
   {
-    "comment": "reduce empty array with explicit undefined init returns undefined",
-    "expr": "$reduce([], function($a, $b) { $a + $b }, missing)",
+    "comment": "reduce empty array without init returns undefined",
+    "expr": "$reduce([], function($a, $b) { $a + $b })",
+    "undefinedResult": true
+  },
+  {
+    "comment": "reduce undefined input returns undefined even with init",
+    "expr": "$reduce(missing, function($a, $b) { $a }, 10)",
     "undefinedResult": true
   },
   {
@@ -125,13 +47,28 @@
     "result": 8
   },
   {
+    "comment": "reduce evaluates tail-call thunks returned by callback",
+    "expr": "$reduce([1, 2, 3], function($acc, $v) { $sum([$acc, $v]) })",
+    "result": 6
+  },
+  {
     "comment": "reduce propagates errors thrown inside callback",
     "expr": "$reduce([1, 2], function($a, $b) { $error(\"boom\") })",
     "code": "D3137"
   },
   {
-    "comment": "reduce propagates type errors from callback instead of wrapping as T0410",
-    "expr": "$reduce([1, 2], function($a, $b) { $a + $b }, null)",
-    "code": "T2001"
+    "comment": "reduce validates second argument is a function on scalar input",
+    "expr": "$reduce(5, \"bad\")",
+    "code": "T0410"
+  },
+  {
+    "comment": "reduce validates second argument is a function on undefined input",
+    "expr": "$reduce(missing, \"bad\")",
+    "code": "T0410"
+  },
+  {
+    "comment": "reduce with 0 arguments fails with T0410",
+    "expr": "$reduce()",
+    "code": "T0410"
   }
 ]

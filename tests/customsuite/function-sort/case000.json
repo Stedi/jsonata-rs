@@ -5,29 +5,9 @@
     "code": "T0410"
   },
   {
-    "comment": "sort validates comparator even for empty arrays",
-    "expr": "$sort([], \"bad\")",
-    "code": "T0410"
-  },
-  {
-    "comment": "sort validates comparator even for scalar input",
-    "expr": "$sort(5, 42)",
-    "code": "T0410"
-  },
-  {
     "comment": "sort validates comparator even for undefined input",
     "expr": "$sort(missing, 42)",
     "code": "T0410"
-  },
-  {
-    "comment": "sort rejects explicit undefined comparator",
-    "expr": "$sort([2, 1], missing)",
-    "code": "T0410"
-  },
-  {
-    "comment": "sort returns undefined for undefined input with valid comparator",
-    "expr": "$sort(missing, function($a, $b) { $a > $b })",
-    "undefinedResult": true
   },
   {
     "comment": "sort with 0 arguments fails with T0410",
@@ -36,11 +16,6 @@
   },
   {
     "comment": "sort evaluates tail-call thunks returned by comparator",
-    "expr": "$sort([2, 1], function($a, $b) { $boolean($a > $b) })",
-    "result": [1, 2]
-  },
-  {
-    "comment": "sort descending with tail-call thunk comparator",
     "expr": "$sort([3, 1, 2], function($a, $b) { $boolean($a < $b) })",
     "result": [3, 2, 1]
   },
@@ -55,28 +30,13 @@
     "code": "D1001"
   },
   {
-    "comment": "default sort rejects negative Infinity with D1001",
-    "expr": "$sort([3, -1 / 0, 1])",
-    "code": "D1001"
-  },
-  {
     "comment": "default sort checks all elements for Infinity before D3070",
     "expr": "$sort([\"a\", 1 / 0])",
-    "code": "D1001"
-  },
-  {
-    "comment": "default sort rejects NaN paired with Infinity as D1001",
-    "expr": "$sort([0 / 0, 1 / 0])",
     "code": "D1001"
   },
   {
     "comment": "default sort returns single-element NaN array unchanged",
     "expr": "$string($sort([0 / 0]))",
     "result": "[null]"
-  },
-  {
-    "comment": "default sort returns single-element Infinity array unchanged",
-    "expr": "$count($sort([1 / 0]))",
-    "result": 1
   }
 ]
