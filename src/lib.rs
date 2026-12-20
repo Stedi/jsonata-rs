@@ -26,11 +26,17 @@ fn wrap_root_input<'a>(arena: &'a Bump, input: &'a Value<'a>) -> &'a Value<'a> {
     }
 }
 
+#[derive(Debug)]
 pub struct Expression {
     ast: Ast,
 }
 
 impl Expression {
+    /// Parses a JSONata expression into a reusable [`Expression`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if `expr` fails to parse.
     pub fn parse(expr: &str) -> Result<Self> {
         Ok(Self {
             ast: parser::parse(expr)?,
@@ -41,10 +47,20 @@ impl Expression {
         &self.ast
     }
 
+    /// Evaluates this expression against a pre-parsed `input` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if evaluation fails.
     pub fn evaluate<'a>(&self, arena: &'a Bump, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
         self.evaluate_timeboxed(arena, input, None, None)
     }
 
+    /// Evaluates this expression with optional recursion depth and time limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if evaluation fails or exceeds `max_depth` or `time_limit`.
     pub fn evaluate_timeboxed<'a>(
         &self,
         arena: &'a Bump,
@@ -58,6 +74,11 @@ impl Expression {
         evaluator.evaluate(&self.ast, input, &frame)
     }
 
+    /// Parses `input` as JSON into `arena` and evaluates this expression against it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if `input` is invalid JSON or evaluation fails.
     pub fn evaluate_json<'a>(&self, arena: &'a Bump, input: &str) -> Result<&'a Value<'a>> {
         let input = Value::from_json_str(arena, input)?;
         self.evaluate(arena, input)
@@ -72,8 +93,9 @@ impl Expression {
     }
 }
 
+#[derive(Debug)]
 enum AstRef<'a> {
-    Owned(Ast),
+    Owned(Box<Ast>),
     Borrowed(&'a Ast),
 }
 
@@ -88,6 +110,7 @@ impl Deref for AstRef<'_> {
     }
 }
 
+#[derive(Debug)]
 pub struct JsonAta<'a> {
     ast: AstRef<'a>,
     frame: Frame<'a>,
@@ -97,7 +120,7 @@ pub struct JsonAta<'a> {
 impl<'a> JsonAta<'a> {
     pub fn new(expr: &str, arena: &'a Bump) -> Result<JsonAta<'a>> {
         Ok(Self {
-            ast: AstRef::Owned(parser::parse(expr)?),
+            ast: AstRef::Owned(Box::new(parser::parse(expr)?)),
             frame: Frame::new(),
             arena,
         })
@@ -141,10 +164,20 @@ impl<'a> JsonAta<'a> {
         self.evaluate_timeboxed(input, None, None)
     }
 
+    /// Evaluates this expression against a pre-parsed `input` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if evaluation fails.
     pub fn evaluate_value(&self, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
         self.evaluate_value_timeboxed(input, None, None)
     }
 
+    /// Evaluates this expression against a pre-parsed `input` value with optional limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if evaluation fails or exceeds `max_depth` or `time_limit`.
     pub fn evaluate_value_timeboxed(
         &self,
         input: &'a Value<'a>,
@@ -1037,18 +1070,15 @@ mod tests {
     #[test]
     fn expression_evaluates_concurrently() {
         let expr = std::sync::Arc::new(Expression::parse("$sum(items.(price * qty))").unwrap());
-        let handles: Vec<_> = (1..=2)
-            .map(|scale| {
-                let expr = std::sync::Arc::clone(&expr);
-                std::thread::spawn(move || {
-                    let arena = Bump::new();
-                    let json = format!(
-                        r#"{{"items":[{{"price":{scale},"qty":3}},{{"price":2,"qty":5}}]}}"#
-                    );
-                    expr.evaluate_json(&arena, &json).unwrap().as_f64()
-                })
+        let handles = [1, 2].map(|scale| {
+            let expr = std::sync::Arc::clone(&expr);
+            std::thread::spawn(move || {
+                let arena = Bump::new();
+                let json =
+                    format!(r#"{{"items":[{{"price":{scale},"qty":3}},{{"price":2,"qty":5}}]}}"#);
+                expr.evaluate_json(&arena, &json).unwrap().as_f64()
             })
-            .collect();
+        });
 
         let results: Vec<f64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         assert_eq!(results, vec![13.0, 16.0]);
@@ -1092,5 +1122,15 @@ mod tests {
 
         let input = Value::from_json_str(&arena, r#"{"x": 7}"#).unwrap();
         assert_eq!(bound.evaluate_value(input).unwrap().as_f64(), 19.0);
+    }
+
+    #[test]
+    fn expression_ast_exposes_parsed_tree() -> Result<()> {
+        let expr = Expression::parse("a.b")?;
+        assert!(matches!(
+            expr.ast().kind,
+            parser::ast::AstKind::Path(ref steps) if steps.len() == 2
+        ));
+        Ok(())
     }
 }
