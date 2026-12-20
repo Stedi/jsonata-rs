@@ -361,4 +361,37 @@ mod tests {
             check_mode(Mode::DoubleEnded);
         }
     }
+
+    #[test]
+    fn mixed_ends_and_exact_size_hint() {
+        let arena = Bump::new();
+        let range = Value::range(&arena, 1, 5);
+        let mut iter = MemberIterator::new(range);
+        assert_eq!(iter.size_hint(), (5, Some(5)));
+        assert_eq!(iter.len(), 5);
+
+        assert_eq!(*iter.next().unwrap(), 1_isize);
+        assert_eq!(iter.size_hint(), (4, Some(4)));
+        assert_eq!(*iter.next_back().unwrap(), 5_isize);
+        assert_eq!(iter.size_hint(), (3, Some(3)));
+        assert_eq!(*iter.next().unwrap(), 2_isize);
+        assert_eq!(*iter.next_back().unwrap(), 4_isize);
+        assert_eq!(iter.size_hint(), (1, Some(1)));
+        assert_eq!(*iter.next().unwrap(), 3_isize);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+
+        assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
+        assert!(iter.next_back().is_none());
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.len(), 0);
+
+        let arr = Value::array(&arena, super::super::ArrayFlags::empty());
+        arr.push(Value::number(&arena, 10));
+        arr.push(Value::number(&arena, 20));
+        let mut arr_iter = MemberIterator::new(arr);
+        assert_eq!(arr_iter.size_hint(), (2, Some(2)));
+        assert_eq!(*arr_iter.next().unwrap(), 10_isize);
+        assert_eq!(arr_iter.len(), 1);
+    }
 }

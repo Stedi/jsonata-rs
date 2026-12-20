@@ -58,7 +58,7 @@ fn eval_literal_cmp(
             Value::String(_) => Some(Err(Error::T2009BinaryOpMismatch(
                 char_index,
                 lhs.to_string(),
-                rhs.to_string(),
+                format!("{:#?}", rhs),
                 op.to_string(),
             ))),
             _ => Some(Err(Error::T2010BinaryOpTypes(char_index, op.to_string()))),
@@ -74,7 +74,7 @@ fn eval_literal_cmp(
             Value::Number(_) => Some(Err(Error::T2009BinaryOpMismatch(
                 char_index,
                 lhs.to_string(),
-                rhs.clone(),
+                format!("{:#?}", rhs),
                 op.to_string(),
             ))),
             _ => Some(Err(Error::T2010BinaryOpTypes(char_index, op.to_string()))),
@@ -367,10 +367,11 @@ impl<'a> Evaluator<'a> {
         // Fast path: single non-array input with a small object constructor.
         // Avoids wrapping `input`, building an intermediate groups HashMap, and
         // allocating throwaway BumpStrings for static literal keys.
-        if !reduce && !input.is_array() && object.len() <= 8 {
-            let result = Value::object_with_capacity(self.arena, object.len());
-            let mut seen = [""; 8];
-            let mut seen_len = 0usize;
+        // Keys are evaluated and deduplicated before values, preserving slow-path
+        // binding visibility and error precedence.
+        if !input.is_array() && object.len() <= 8 {
+            let mut entries: [Option<(&str, &Ast)>; 8] = [None; 8];
+            let mut entries_len = 0usize;
 
             for (key_ast, val_ast) in object {
                 let key_str: &str = match key_ast.kind {
@@ -387,12 +388,19 @@ impl<'a> Evaluator<'a> {
                     }
                 };
 
-                if seen[..seen_len].contains(&key_str) {
+                if entries[..entries_len]
+                    .iter()
+                    .any(|entry| entry.unwrap().0 == key_str)
+                {
                     return Err(Error::D1009MultipleKeys(char_index, key_str.to_string()));
                 }
-                seen[seen_len] = key_str;
-                seen_len += 1;
+                entries[entries_len] = Some((key_str, val_ast));
+                entries_len += 1;
+            }
 
+            let result = Value::object_with_capacity(self.arena, entries_len);
+            for entry in &entries[..entries_len] {
+                let (key_str, val_ast) = entry.unwrap();
                 let value = self.evaluate(val_ast, input, frame)?;
                 if !value.is_undefined() {
                     result.insert(key_str, value);
@@ -1479,6 +1487,9 @@ impl<'a> Evaluator<'a> {
             AstKind::Var(ref name)
                 if !is_tuple_stream && !name.is_empty() && is_plain_ast(predicate) =>
             {
+                if input.is_empty() {
+                    return Ok(result);
+                }
                 let val = self.evaluate_var(name, input, frame)?;
                 if val.is_valid_number()? {
                     let index = get_index(val.as_f64());

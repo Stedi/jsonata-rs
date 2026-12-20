@@ -1218,4 +1218,176 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn fast_path_group_object_preserves_two_pass_semantics() {
+        let arena = Bump::new();
+        let eval = |expr: &str, input: &str| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(Some(input), None)
+        };
+
+        // Binding in value must not leak to a later key in the same object.
+        assert_eq!(
+            eval(r#"{"a": $x := "b", $x: 2}"#, "{}")
+                .unwrap()
+                .serialize(false),
+            r#"{"a":"b"}"#
+        );
+        // Binding in a later key must be visible to an earlier value.
+        let bound_from_key = eval(r#"{"a": $x, $x := "b": 2}"#, "{}").unwrap();
+        assert_eq!(bound_from_key.get_entry("a").as_str().as_ref(), "b");
+        assert_eq!(bound_from_key.get_entry("b").as_f64(), 2.0);
+        // Key errors take precedence over value errors.
+        assert!(matches!(
+            eval(r#"{"a": 1 + "x", "a": 2}"#, "{}"),
+            Err(Error::D1009MultipleKeys(_, _))
+        ));
+        assert!(matches!(
+            eval(r#"{"a": 1 + "x", 123: 2}"#, "{}"),
+            Err(Error::T1003NonStringKey(_, _))
+        ));
+        // Fast-path dynamic key, duplicate key, and >8-key fallback.
+        assert_eq!(
+            eval(r#"{k: 1}"#, r#"{"k":"foo"}"#)
+                .unwrap()
+                .serialize(false),
+            r#"{"foo":1}"#
+        );
+        assert!(matches!(
+            eval(r#"{"a": 1, "a": 2}"#, "{}"),
+            Err(Error::D1009MultipleKeys(_, _))
+        ));
+        assert_eq!(
+            eval(
+                r#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9}.k9"#,
+                "{}"
+            )
+            .unwrap()
+            .as_f64(),
+            9.0
+        );
+        // Non-plain literal keys with predicates must bypass literal-key fast path.
+        assert_eq!(
+            eval(r#"{"a"[false]: 1}"#, "{}").unwrap().serialize(false),
+            "{}"
+        );
+        assert_eq!(
+            eval(r#"a{"a"[false]: $}"#, r#"{"a":[1,2]}"#)
+                .unwrap()
+                .serialize(false),
+            "{}"
+        );
+    }
+
+    #[test]
+    fn fast_path_literal_comparisons_and_errors() {
+        let arena = Bump::new();
+        let eval = |expr: &str| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(Some("{}"), None)
+        };
+
+        assert!(!eval(r#""a" < "a""#).unwrap().as_bool());
+        assert!(eval(r#""a" <= "b""#).unwrap().as_bool());
+        assert!(eval(r#""b" > "a""#).unwrap().as_bool());
+        assert!(!eval(r#""a" > "a""#).unwrap().as_bool());
+        assert!(eval(r#""b" >= "a""#).unwrap().as_bool());
+
+        // T2009 formatting must match the slow path (Value::Display uses Debug formatting).
+        let mismatch = |res: Result<&Value>| match res {
+            Err(Error::T2009BinaryOpMismatch(_, l, r, op)) => (l, r, op),
+            other => panic!("expected T2009, got {other:?}"),
+        };
+        assert_eq!(
+            mismatch(eval(r#"1 < "a""#)),
+            mismatch(eval(r#"($s := "a"; 1 < $s)"#))
+        );
+        assert_eq!(
+            mismatch(eval(r#""a" < 1"#)),
+            mismatch(eval(r#"($n := 1; "a" < $n)"#))
+        );
+
+        // Non-plain RHS literals must bypass literal fast paths.
+        assert!(!eval("1 = 1[false]").unwrap().as_bool());
+        assert!(eval("1 < 2[false]").unwrap().is_undefined());
+
+        // Undefined LHS must still evaluate RHS expressions for errors.
+        assert!(matches!(
+            eval(r#"missing < (1 + "x")"#),
+            Err(Error::T2002RightSideNotNumber(_, _))
+        ));
+        assert!(matches!(
+            eval(r#"missing = (1 + "x")"#),
+            Err(Error::T2002RightSideNotNumber(_, _))
+        ));
+    }
+
+    #[test]
+    fn fast_path_filter_and_path_edge_cases() {
+        let arena = Bump::new();
+        let eval = |expr: &str, input: &str| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(Some(input), None)
+        };
+
+        // Empty array must not eagerly validate a variable predicate.
+        let empty_var = JsonAta::new("[][$x]", &arena).unwrap();
+        empty_var.assign_var("x", Value::number(&arena, f64::INFINITY));
+        assert!(empty_var.evaluate(Some("{}"), None).unwrap().is_undefined());
+
+        // Variable predicates, bare $, tuple streams, and non-plain numeric predicates.
+        assert!(eval("[10, 20][0[false]]", "{}").unwrap().is_undefined());
+        assert!(eval("[true, false][$]", "{}").unwrap().as_bool());
+        assert_eq!(
+            eval("a@$v[$v].$v", r#"{"a":[true,false,true]}"#)
+                .unwrap()
+                .serialize(false),
+            "[true,true]"
+        );
+        assert_eq!(
+            eval("($i := 1; [10, 20, 30][$i])", "{}").unwrap().as_f64(),
+            20.0
+        );
+        assert_eq!(
+            eval("($idx := [0, 2]; [10, 20, 30][$idx])", "{}")
+                .unwrap()
+                .serialize(false),
+            "[10,30]"
+        );
+        assert_eq!(
+            eval(r#"[{"k":"a"},{"k":""}][k]"#, "{}")
+                .unwrap()
+                .serialize(false),
+            r#"{"k":"a"}"#
+        );
+        assert_eq!(eval("[1..5][1 + 1]", "{}").unwrap().as_f64(), 3.0);
+        assert_eq!(
+            eval("a@$v[1 + 1].$v", r#"{"a":[10,20,30]}"#)
+                .unwrap()
+                .as_f64(),
+            30.0
+        );
+        assert_eq!(
+            eval(r#"a@$v["hi"].$v"#, r#"{"a":[1,2]}"#)
+                .unwrap()
+                .serialize(false),
+            "[1,2]"
+        );
+        assert!(eval(r#"a@$v[""].$v"#, r#"{"a":[1,2]}"#)
+            .unwrap()
+            .is_undefined());
+
+        // Path fast-path guards: limits and array-to-sort transition.
+        let depth_limited = JsonAta::new("a.b", &arena).unwrap();
+        assert!(matches!(
+            depth_limited.evaluate_timeboxed(Some(r#"{"a":{"b":1}}"#), Some(1), None),
+            Err(Error::U1001StackOverflow)
+        ));
+        assert!(eval("a^($)", r#"{"a":[]}"#).unwrap().is_undefined());
+        assert_eq!(eval("a^($)", r#"{"a":[1]}"#).unwrap().as_f64(), 1.0);
+    }
 }
