@@ -1,0 +1,58 @@
+[
+    {
+        "comment": "wildcard on flat array returns elements",
+        "expr": "*",
+        "data": [1, 2, 3],
+        "bindings": {},
+        "result": [1, 2, 3]
+    },
+    {
+        "comment": "wildcard on nested array flattens elements",
+        "expr": "*",
+        "data": [[1, 2], [3, 4]],
+        "bindings": {},
+        "result": [1, 2, 3, 4]
+    },
+    {
+        "comment": "wildcard on empty array returns undefined",
+        "expr": "*",
+        "data": [],
+        "bindings": {},
+        "undefinedResult": true
+    },
+    {
+        "comment": "wildcard path step on root array of objects",
+        "expr": "*.a",
+        "data": [{"a": 1}, {"a": 2}],
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "comment": "wildcard after nested array literal unwraps singleton result",
+        "expr": "[[{\"a\": 1}]].*",
+        "data": {},
+        "bindings": {},
+        "result": {"a": 1}
+    },
+    {
+        "comment": "wildcard after field yielding scalar array stays undefined",
+        "expr": "a.*",
+        "data": {"a": [1, 2, 3]},
+        "bindings": {},
+        "undefinedResult": true
+    },
+    {
+        "comment": "wildcard after field yielding array of objects returns object values",
+        "expr": "a.*",
+        "data": {"a": [{"x": 1}, {"x": 2}]},
+        "bindings": {},
+        "result": [1, 2]
+    },
+    {
+        "comment": "wildcard after field yielding nested arrays flattens inner arrays",
+        "expr": "a.*",
+        "data": {"a": [[1, 2], [3, 4]]},
+        "bindings": {},
+        "result": [1, 2, 3, 4]
+    }
+]
