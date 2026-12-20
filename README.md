@@ -106,13 +106,13 @@ There are several JSONata features which are not yet implemented:
 
 ## Tests
 
-Reference JSONata contains an extensive test suite with over 1,000 tests. Currently, this implementation passes almost 800 of these. You can run them like this:
+The [JSONata test suite](tests/testsuite/TESTSUITE.md#sync-upstream-releases) syncs daily.
 
 ```bash
 cargo test testsuite
 ```
 
-In `tests/testsuite/groups` are the tests groups that are passing, while `tests/testsuite/skip` contains the groups that still require feature implementation. There may be tests in the remaining groups that do pass, but I don't want to split them up - only when a test group fully passes is it moved.
+`tests/testsuite/groups` contains active fixtures. Cargo ignores fixtures in `tests/testsuite/skip` by default. See [how the upstream suite is updated](tests/testsuite/TESTSUITE.md#sync-upstream-releases).
 
 ### Mutation testing
 
@@ -121,7 +121,6 @@ Install [cargo-mutants](https://mutants.rs/) with `cargo install --locked cargo-
 Pull requests and merge queue runs execute `./scripts/mutants --in-diff` automatically as part of the required `build` workflow in `.github/workflows/rust.yaml`, using `kache` to reuse compiled builds across runs.
 
 The library pass compiles unit tests and an in-process fail-fast fixture runner into one executable in a temporary copy (without CLI or build-script dependencies). It runs unit tests first, then ordinary fixtures interleaved across groups with cached datasets, then four expensive fixtures in parallel. The CLI pass runs only when the pattern matches `src/bin/**`, testing `--bins` and any non-`testsuite` integration tests. Both passes return a nonzero status for missed mutations or timeouts. Inspect `target/mutants/{lib,bin}/mutants.out/` for results and logs. To reproduce a finding with the normal targets, run `cargo mutants --re 'fn_split'`.
-
 ## Development status and goals
 
 ### Status
