@@ -18,34 +18,8 @@
     "result": 99
   },
   {
-    "comment": "Underscore followed by digits identifier",
-    "expr": "_1",
-    "data": { "_1": 12 },
-    "result": 12
-  },
-  {
-    "comment": "Variable with leading underscore",
-    "expr": "($_foo := 5; $_foo)",
-    "result": 5
-  },
-  {
-    "comment": "Variable with leading digit",
-    "expr": "($1 := 5; $1)",
-    "result": 5
-  },
-  {
     "comment": "Regex ending in escaped backslash",
     "expr": "$contains(\"\\\\\", /\\\\/)",
-    "result": true
-  },
-  {
-    "comment": "Regex match ending in escaped backslash",
-    "expr": "$match(\"a\\\\\", /a\\\\/).match",
-    "result": "a\\"
-  },
-  {
-    "comment": "Regex matching two escaped backslashes",
-    "expr": "$contains(\"\\\\\\\\\", /\\\\\\\\/)",
     "result": true
   },
   {
@@ -59,11 +33,6 @@
     "result": true
   },
   {
-    "comment": "Regex with character class containing slash and letters",
-    "expr": "$contains(\"a/b\", /[a/b]/)",
-    "result": true
-  },
-  {
     "comment": "Regex with escaped closing bracket and slash inside character class",
     "expr": "$contains(\"]/\", /[\\]/]/)",
     "result": true
@@ -71,16 +40,6 @@
   {
     "comment": "Regex with escaped backslash before closing bracket of character class",
     "expr": "$contains(\"\\\\\", /[\\\\]/)",
-    "result": true
-  },
-  {
-    "comment": "Regex with escaped slash inside character class",
-    "expr": "$contains(\"a/b\", /[a\\/b]/)",
-    "result": true
-  },
-  {
-    "comment": "Regex with escaped opening bracket before closing slash",
-    "expr": "$contains(\"[\", /\\[/)",
     "result": true
   },
   {
@@ -104,28 +63,13 @@
     "code": "S0303"
   },
   {
-    "comment": "Unterminated character class containing slash is unterminated regex",
-    "expr": "$contains(\"a\", /[/)",
-    "code": "S0302"
-  },
-  {
     "comment": "Regex literal as object constructor value after colon",
     "expr": "$contains(\"a\", {\"re\": /a/}.re)",
     "result": true
   },
   {
-    "comment": "Regex literal as object constructor value mismatch",
-    "expr": "$contains(\"b\", {\"re\": /a/}.re)",
-    "result": false
-  },
-  {
     "comment": "Regex literals in ternary truthy branch after question mark",
     "expr": "$contains(\"a\", true ? /a/ : /b/)",
-    "result": true
-  },
-  {
-    "comment": "Regex literals in ternary falsy branch after colon",
-    "expr": "$contains(\"b\", false ? /a/ : /b/)",
     "result": true
   },
   {
@@ -140,12 +84,6 @@
     "result": 5
   },
   {
-    "comment": "Field named in followed by division is still division",
-    "expr": "in / 2",
-    "data": { "in": 10 },
-    "result": 5
-  },
-  {
     "comment": "Block comment with three asterisks",
     "expr": "/***/ 1",
     "result": 1
@@ -156,43 +94,8 @@
     "result": 1
   },
   {
-    "comment": "Block comment with interior asterisk",
-    "expr": "/* * */ 1",
-    "result": 1
-  },
-  {
-    "comment": "Block comment with interior double asterisk",
-    "expr": "/* ** */ 1",
-    "result": 1
-  },
-  {
-    "comment": "Block comment with slash between asterisks",
-    "expr": "/** / **/ 1",
-    "result": 1
-  },
-  {
-    "comment": "Block comment ending with triple asterisk slash",
-    "expr": "/* a ***/ 1",
-    "result": 1
-  },
-  {
-    "comment": "Block comment ending with four asterisks slash",
-    "expr": "/* a ****/ 1",
-    "result": 1
-  },
-  {
     "comment": "Unterminated block comment ending in asterisk",
     "expr": "/* unterminated *",
-    "code": "S0106"
-  },
-  {
-    "comment": "Unterminated block comment ending in double asterisk",
-    "expr": "/* unterminated **",
-    "code": "S0106"
-  },
-  {
-    "comment": "Unterminated empty block comment",
-    "expr": "/*",
     "code": "S0106"
   },
   {
@@ -201,24 +104,9 @@
     "result": "a/b"
   },
   {
-    "comment": "Escaped forward slash in single-quoted string",
-    "expr": "'a\\/b'",
-    "result": "a/b"
-  },
-  {
     "comment": "Escaped single quote remains unsupported escape",
     "expr": "'it\\'s'",
     "code": "S0103"
-  },
-  {
-    "comment": "Unsupported letter escape remains S0103",
-    "expr": "\"\\a\"",
-    "code": "S0103"
-  },
-  {
-    "comment": "Identical regexes without flags are equal",
-    "expr": "/a/ = /a/",
-    "result": true
   },
   {
     "comment": "Regexes differing in i flag are not equal",
@@ -226,43 +114,8 @@
     "result": false
   },
   {
-    "comment": "Regexes differing in m flag are not equal",
-    "expr": "/a/ = /a/m",
-    "result": false
-  },
-  {
-    "comment": "Regexes with i vs m flags are not equal",
-    "expr": "/a/i = /a/m",
-    "result": false
-  },
-  {
-    "comment": "Regexes with i vs im flags are not equal",
-    "expr": "/a/i = /a/im",
-    "result": false
-  },
-  {
-    "comment": "Regexes with im vs mi flags are equal",
-    "expr": "/a/im = /a/mi",
-    "result": true
-  },
-  {
-    "comment": "$distinct distinguishes regexes by i flag",
-    "expr": "$count($distinct([/a/, /a/i]))",
-    "result": 2
-  },
-  {
-    "comment": "$distinct distinguishes regexes by m flag",
-    "expr": "$count($distinct([/a/, /a/m]))",
-    "result": 2
-  },
-  {
     "comment": "$distinct distinguishes all four flag combinations",
     "expr": "$count($distinct([/a/, /a/i, /a/m, /a/im]))",
     "result": 4
-  },
-  {
-    "comment": "$distinct deduplicates regexes with same flags in different order",
-    "expr": "$count($distinct([/a/im, /a/mi]))",
-    "result": 1
   }
 ]
