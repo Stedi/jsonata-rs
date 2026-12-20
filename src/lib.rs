@@ -70,7 +70,7 @@ impl Expression {
     ) -> Result<&'a Value<'a>> {
         let input = wrap_root_input(arena, input);
         let evaluator = Evaluator::new(arena, input, max_depth, time_limit);
-        let frame = Frame::new();
+        let frame = Frame::new_in(arena);
         evaluator.evaluate(&self.ast, input, &frame)
     }
 
@@ -87,7 +87,7 @@ impl Expression {
     pub fn bind<'a>(&'a self, arena: &'a Bump) -> JsonAta<'a> {
         JsonAta {
             ast: AstRef::Borrowed(&self.ast),
-            frame: Frame::new(),
+            frame: Frame::new_in(arena),
             arena,
         }
     }
@@ -121,7 +121,7 @@ impl<'a> JsonAta<'a> {
     pub fn new(expr: &str, arena: &'a Bump) -> Result<JsonAta<'a>> {
         Ok(Self {
             ast: AstRef::Owned(Box::new(parser::parse(expr)?)),
-            frame: Frame::new(),
+            frame: Frame::new_in(arena),
             arena,
         })
     }
@@ -1131,6 +1131,91 @@ mod tests {
             expr.ast().kind,
             parser::ast::AstKind::Path(ref steps) if steps.len() == 2
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn function_and_trampoline_calls_overflow_stack_arg_buffer() {
+        let arena = Bump::new();
+        let direct = JsonAta::new(
+            "(function($a,$b,$c,$d,$e,$f,$g,$h,$i){$a + $i})(1,2,3,4,5,6,7,8,9)",
+            &arena,
+        )
+        .unwrap();
+        assert_eq!(direct.evaluate(None, None).unwrap().as_f64(), 10.0);
+
+        let tail = JsonAta::new(
+            "($f := function($n,$a,$b,$c,$d,$e,$g,$h,$i){$n=0 ? $i : $f($n-1,$a,$b,$c,$d,$e,$g,$h,$i+1)}; $f(3,0,0,0,0,0,0,0,0))",
+            &arena,
+        )
+        .unwrap();
+        assert_eq!(tail.evaluate(None, None).unwrap().as_f64(), 3.0);
+    }
+
+    #[test]
+    fn filter_index_and_path_keep_array_flags() {
+        let arena = Bump::new();
+        let filter =
+            JsonAta::new("$filter([10, 20, 30], function($v, $i) { $i = 1 })", &arena).unwrap();
+        assert_eq!(filter.evaluate(None, None).unwrap().serialize(false), "20");
+
+        let nested = JsonAta::new("a.(b[])", &arena).unwrap();
+        assert_eq!(
+            nested
+                .evaluate(Some(r#"{"a":{"b":1}}"#), None)
+                .unwrap()
+                .serialize(false),
+            "1"
+        );
+
+        let arr = JsonAta::new("a[]", &arena).unwrap();
+        assert_eq!(
+            arr.evaluate(Some(r#"{"a":[1,2]}"#), None)
+                .unwrap()
+                .serialize(false),
+            "[1,2]"
+        );
+
+        let indexed = JsonAta::new("a.(b[0][])", &arena).unwrap();
+        assert_eq!(
+            indexed
+                .evaluate(Some(r#"{"a":{"b":[1]}}"#), None)
+                .unwrap()
+                .serialize(false),
+            "1"
+        );
+
+        let empty_sort = JsonAta::new("a^($)[]", &arena).unwrap();
+        assert!(empty_sort
+            .evaluate(Some("{}"), None)
+            .unwrap()
+            .is_undefined());
+    }
+
+    #[test]
+    fn path_sort_does_not_mutate_input_and_step_preserves_empty_or_flattens_singleton_sequence(
+    ) -> Result<()> {
+        let arena = Bump::new();
+        let sort_expr = JsonAta::new(r#"{"sorted": a^($), "orig": a}"#, &arena)?;
+        let sort_res = sort_expr.evaluate(Some(r#"{"a":[3,1,2]}"#), None)?;
+        assert_eq!(sort_res.get_entry("sorted").serialize(false), "[1,2,3]");
+        assert_eq!(sort_res.get_entry("orig").serialize(false), "[3,1,2]");
+
+        let empty_member = JsonAta::new("items.a", &arena)?;
+        assert_eq!(
+            empty_member
+                .evaluate(Some(r#"{"items":[{"a":[]},{"b":1}]}"#), None)?
+                .serialize(false),
+            "[]"
+        );
+
+        let singleton_seq = JsonAta::new("items.(a[])", &arena)?;
+        assert_eq!(
+            singleton_seq
+                .evaluate(Some(r#"{"items":[{"a":1},{"b":2}]}"#), None)?
+                .serialize(false),
+            "1"
+        );
         Ok(())
     }
 }

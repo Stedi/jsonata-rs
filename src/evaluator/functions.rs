@@ -300,7 +300,7 @@ pub fn fn_map<'a>(
 
     assert_arg!(func.is_function(), context, 2);
 
-    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+    let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::SEQUENCE);
 
     for (index, item) in arr.members().enumerate() {
         let mapped = context.apply_callback(
@@ -384,29 +384,31 @@ pub fn fn_keys<'a>(
         return Ok(Value::undefined());
     }
 
-    let mut keys = Vec::new();
-
     if obj.is_array() && obj.members().all(|member| member.is_object()) {
+        let mut keys: BumpVec<'a, &'a str> = BumpVec::new_in(context.arena);
         for sub_object in obj.members() {
             for (key, _) in sub_object.entries() {
-                // deduplicating keys from multiple objects
-                if !keys.iter().any(|item| item == key) {
-                    keys.push(key.to_string());
+                let key_str = key.as_str();
+                if !keys.contains(&key_str) {
+                    keys.push(key_str);
                 }
             }
         }
-    } else if obj.is_object() {
-        for (key, _) in obj.entries() {
-            keys.push(key.to_string());
+        let result = Value::array_with_capacity(context.arena, keys.len(), ArrayFlags::SEQUENCE);
+        for key in keys {
+            result.push(Value::string(context.arena, key));
         }
+        Ok(result)
+    } else if obj.is_object() {
+        let entries = obj.entries();
+        let result = Value::array_with_capacity(context.arena, entries.len(), ArrayFlags::SEQUENCE);
+        for (key, _) in entries {
+            result.push(Value::string(context.arena, key.as_str()));
+        }
+        Ok(result)
+    } else {
+        Ok(Value::array(context.arena, ArrayFlags::SEQUENCE))
     }
-
-    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
-    for key in keys {
-        result.push(Value::string(context.arena, &key));
-    }
-
-    Ok(result)
 }
 
 pub fn fn_merge<'a>(
@@ -780,17 +782,13 @@ pub fn fn_ceil<'a>(
     Ok(Value::number(context.arena, arg.as_f64().ceil()))
 }
 
-pub fn fn_lookup_internal<'a>(
-    context: FunctionContext<'a, '_>,
-    input: &'a Value<'a>,
-    key: &str,
-) -> &'a Value<'a> {
+pub fn fn_lookup_internal<'a>(arena: &'a Bump, input: &'a Value<'a>, key: &str) -> &'a Value<'a> {
     match input {
         Value::Array { .. } => {
-            let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+            let result = Value::array(arena, ArrayFlags::SEQUENCE);
 
             for input in input.members() {
-                let res = fn_lookup_internal(context.clone(), input, key);
+                let res = fn_lookup_internal(arena, input, key);
                 match res {
                     Value::Undefined => {}
                     Value::Array { .. } => {
@@ -820,7 +818,7 @@ pub fn fn_lookup<'a>(
         return Ok(Value::undefined());
     }
     assert_arg!(key.is_string(), context, 2);
-    Ok(fn_lookup_internal(context.clone(), input, &key.as_str()))
+    Ok(fn_lookup_internal(context.arena, input, &key.as_str()))
 }
 
 pub fn fn_count<'a>(
@@ -1348,20 +1346,22 @@ pub fn fn_sort<'a, 'e>(
         ));
     }
 
-    // TODO: This is all a bit inefficient, copying Vecs of references around, but
-    // at least it's just references.
-
-    let unsorted = arr.members().collect::<Vec<&'a Value<'a>>>();
-    let sorted = if let Some(comparator) = comparator {
-        merge_sort(unsorted, &|a: &'a Value<'a>, b: &'a Value<'a>| {
-            let result = context.evaluate_function(comparator, &[a, b])?;
-            let result = context.trampoline_evaluate_value(result)?;
-            Ok(result.is_truthy())
-        })?
+    let mut items = BumpVec::with_capacity_in(arr.len(), context.arena);
+    items.extend(arr.members());
+    if let Some(comparator) = comparator {
+        merge_sort(
+            context.arena,
+            &mut items,
+            &|a: &'a Value<'a>, b: &'a Value<'a>| {
+                let result = context.evaluate_function(comparator, &[a, b])?;
+                let result = context.trampoline_evaluate_value(result)?;
+                Ok(result.is_truthy())
+            },
+        )?;
     } else {
         let mut all_valid_numbers = true;
         let mut all_strings = true;
-        for item in &unsorted {
+        for item in &items {
             if !item.is_valid_number()? {
                 all_valid_numbers = false;
             }
@@ -1374,58 +1374,69 @@ pub fn fn_sort<'a, 'e>(
         }
 
         merge_sort(
-            unsorted,
+            context.arena,
+            &mut items,
             &|a: &'a Value<'a>, b: &'a Value<'a>| match (a, b) {
                 (Value::Number(a), Value::Number(b)) => Ok(a > b),
                 (Value::String(a), Value::String(b)) => Ok(a > b),
                 _ => Err(Error::D3070InvalidDefaultSort(context.char_index)),
             },
-        )?
-    };
+        )?;
+    }
 
-    let result = Value::array_with_capacity(context.arena, sorted.len(), ArrayFlags::empty());
-    sorted.iter().for_each(|member| result.push(member));
-
-    Ok(result)
+    Ok(Value::array_from(context.arena, items, ArrayFlags::empty()))
 }
 
-pub fn merge_sort<'a, F>(items: Vec<&'a Value<'a>>, comp: &F) -> Result<Vec<&'a Value<'a>>>
+pub fn merge_sort<'a, F>(arena: &'a Bump, items: &mut [&'a Value<'a>], comp: &F) -> Result<()>
 where
     F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
 {
-    fn merge<'a, F>(
-        left: &[&'a Value<'a>],
-        right: &[&'a Value<'a>],
+    fn sort_slice<'a, F>(
+        items: &mut [&'a Value<'a>],
+        scratch: &mut [&'a Value<'a>],
         comp: &F,
-    ) -> Result<Vec<&'a Value<'a>>>
+    ) -> Result<()>
     where
         F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
     {
-        let mut merged = Vec::with_capacity(left.len() + right.len());
+        let len = items.len();
+        if len <= 1 {
+            return Ok(());
+        }
+        let mid = len / 2;
+        let (items_left, items_right) = items.split_at_mut(mid);
+        let (scratch_left, scratch_right) = scratch.split_at_mut(mid);
+        sort_slice(items_left, scratch_left, comp)?;
+        sort_slice(items_right, scratch_right, comp)?;
+
+        let (left, right) = items.split_at(mid);
         let mut left_iter = left.iter().copied().peekable();
         let mut right_iter = right.iter().copied().peekable();
+        let mut out = scratch.iter_mut();
         while let (Some(&l), Some(&r)) = (left_iter.peek(), right_iter.peek()) {
-            if comp(l, r)? {
-                merged.push(r);
-                right_iter.next();
+            let next = if comp(l, r)? {
+                right_iter.next()
             } else {
-                merged.push(l);
-                left_iter.next();
+                left_iter.next()
+            };
+            if let (Some(slot), Some(val)) = (out.next(), next) {
+                *slot = val;
             }
         }
-        merged.extend(left_iter);
-        merged.extend(right_iter);
-        Ok(merged)
+        for (slot, val) in out.zip(left_iter.chain(right_iter)) {
+            *slot = val;
+        }
+        items.copy_from_slice(scratch);
+        Ok(())
     }
 
-    if items.len() <= 1 {
-        return Ok(items);
+    let len = items.len();
+    if len <= 1 {
+        return Ok(());
     }
-    let middle = items.len() / 2;
-    let (left, right) = items.split_at(middle);
-    let left = merge_sort(left.to_vec(), comp)?;
-    let right = merge_sort(right.to_vec(), comp)?;
-    merge(&left, &right, comp)
+    let mut scratch = BumpVec::with_capacity_in(len, arena);
+    scratch.resize(len, Value::undefined());
+    sort_slice(items, &mut scratch, comp)
 }
 
 pub fn fn_base64_encode<'a>(
