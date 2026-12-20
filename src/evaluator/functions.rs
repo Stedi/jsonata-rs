@@ -191,8 +191,7 @@ impl<'a, 'e> FunctionContext<'a, 'e> {
     }
 
     pub fn trampoline_evaluate_value(&self, value: &'a Value<'a>) -> Result<&'a Value<'a>> {
-        self.evaluator
-            .trampoline_evaluate_value(value, self.input, &self.frame)
+        self.evaluator.trampoline_evaluate_value(value)
     }
 
     fn apply_callback(
