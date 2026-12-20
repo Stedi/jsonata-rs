@@ -1,0 +1,13 @@
+[
+  { "expr": "$lowercase()", "data": "Ab", "result": "ab" },
+  { "expr": "$uppercase()", "data": "Ab", "result": "AB" },
+  { "expr": "$trim()", "data": "  a   b ", "result": "a b" },
+  { "expr": "$trim(missing)", "data": "abc", "undefinedResult": true },
+  { "expr": "$base64encode()", "data": "abc", "result": "YWJj" },
+  { "expr": "$base64decode()", "data": "YWJj", "result": "abc" },
+  { "expr": "$string(true)", "data": "abc", "result": "true" },
+  { "expr": "$string(1, missing)", "result": "1" },
+  { "expr": "$string()", "data": [1,2], "result": "[1,2]" },
+  { "expr": "$length()", "data": "abc", "result": 3 },
+  { "expr": "$length(missing)", "data": "abc", "undefinedResult": true }
+]
