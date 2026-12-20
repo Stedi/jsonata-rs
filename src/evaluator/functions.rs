@@ -860,7 +860,7 @@ pub fn fn_split<'a>(
         Pattern::Matcher(matcher) => {
             let effective_limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
             let mut results = Vec::new();
-            if effective_limit > 0 {
+            if effective_limit != 0 {
                 let matches = collect_matcher_matches(&context, matcher, text_input, None)?;
                 let utf16_units: Vec<u16> = str_value.encode_utf16().collect();
                 let mut last_end = 0usize;
@@ -1841,7 +1841,7 @@ fn collect_matcher_matches<'a>(
         return Ok(matches);
     }
     let mut current = invoke_matcher(context, matcher, str_val)?;
-    while !current.is_undefined() && matches.len() < max_count {
+    while !current.is_undefined() {
         matches.push(current);
         if matches.len() >= max_count {
             break;
@@ -2538,6 +2538,67 @@ mod pattern_tests {
                 .evaluate(None, None)
                 .unwrap();
             assert_eq!(value.as_str(), "abc", "{expr}");
+        }
+    }
+
+    #[test]
+    fn custom_matcher_replace_handles_string_and_rejects_invalid_replacement() {
+        let arena = Bump::new();
+        let replaced = JsonAta::new(
+            "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, 'X'))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None)
+        .unwrap();
+        assert_eq!(replaced.as_str(), "aXc");
+
+        let invalid = JsonAta::new(
+            "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, /x/))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None);
+        assert!(
+            matches!(invalid, Err(Error::D3012InvalidReplacementType(_))),
+            "expected D3012, got {invalid:?}"
+        );
+    }
+
+    #[test]
+    fn custom_matcher_split_includes_tail_and_skips_matcher_at_zero_limit() {
+        let arena = Bump::new();
+        let full = JsonAta::new(
+            "($m := function($s){{'match':',','start':1,'end':2,'groups':[],'next':function(){{'match':',','start':3,'end':4,'groups':[]}}}}; $split('a,b,c', $m))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None)
+        .unwrap();
+        assert_eq!(full.serialize(false), r#"["a","b","c"]"#);
+
+        let zero = JsonAta::new("($m := function($s){42}; $split('a,b,c', $m, 0))", &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(zero.serialize(false), "[]");
+    }
+
+    #[test]
+    fn custom_matcher_accepts_any_recognized_match_field() {
+        let arena = Bump::new();
+        for matcher in [
+            "function($s){{'start': 0}}",
+            "function($s){{'end': 1}}",
+            "function($s){{'groups': []}}",
+            "function($s){{'next': function(){undefined}}}",
+        ] {
+            let expr = format!("$contains('abc', {matcher})");
+            let value = JsonAta::new(&expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap();
+            assert_eq!(value.serialize(false), "true", "{expr}");
         }
     }
 }

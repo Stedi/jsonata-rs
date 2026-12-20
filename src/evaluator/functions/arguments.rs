@@ -222,6 +222,7 @@ mod tests {
             ("$uppercase('a', 'b')", 2),
             ("$string('a', true, 'extra')", 3),
             ("$join('a', ',', 'extra')", 3),
+            ("$match('abc', 'b')", 2),
             ("$each({}, function($v) { $v }, 'extra')", 3),
         ] {
             let result = JsonAta::new(expr, &arena)
