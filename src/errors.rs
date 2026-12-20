@@ -70,6 +70,8 @@ pub enum Error {
     D3100InvalidRadix(usize, f64),
     D3120EvalSyntaxError(usize, String),
     D3121EvalDynamicError(usize, String),
+    D3130UnsupportedIntegerSequence(usize, String),
+    D3131MixedDecimalDigitGroups(usize),
     D3141Assert(String),
     D3137Error(String),
     D3138Error(String),
@@ -204,7 +206,9 @@ impl Error {
             Error::D3120EvalSyntaxError(..) => "D3120",
             Error::D3121EvalDynamicError(..) => "D3121",
             Error::D3130UnsupportedSequence(..) => "D3130",
+            Error::D3130UnsupportedIntegerSequence(..) => "D3130",
             Error::D3131MixedDigitFamilies => "D3131",
+            Error::D3131MixedDecimalDigitGroups(..) => "D3131",
             Error::D3132UnknownComponent(..) => "D3132",
             Error::D3136MissingDateComponents => "D3136",
             Error::D3142WidthExceeded(..) => "D3142",
@@ -392,7 +396,11 @@ impl fmt::Display for Error {
             D3121EvalDynamicError(ref p, ref v) =>
                 write!(f, "{}: Dynamic error evaluating the expression passed to function eval: {}", p, v),
             D3130UnsupportedSequence(ref m) => write!(f, "Formatting or parsing an integer as a sequence starting with {} is not supported by this implementation", m),
+            D3130UnsupportedIntegerSequence(ref p, ref v) =>
+                write!(f, "{}: Formatting or parsing an integer as a sequence starting with {} is not supported by this implementation", p, v),
             D3131MixedDigitFamilies => write!(f, "In a decimal digit pattern, all digits must be from the same decimal group"),
+            D3131MixedDecimalDigitGroups(ref p) =>
+                write!(f, "{}: In a decimal digit pattern, all digits must be from the same decimal group", p),
             D3132UnknownComponent(ref m) => write!(f, "Unknown component specifier {} in date/time picture string", m),
             D3136MissingDateComponents => write!(f, "The date/time picture string is missing specifiers required to parse the timestamp"),
             D3142WidthExceeded(ref m) => write!(f, "A width modifier in a date/time picture string cannot be greater than 100: {}", m),
