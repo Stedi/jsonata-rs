@@ -1,0 +1,22 @@
+name: Setup kache
+description: Install kache with mise and persist the local store via GitHub Actions cache
+
+inputs:
+  key-prefix:
+    description: Job-specific prefix for the GitHub Actions cache key
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      with:
+        version: 2026.12.13
+        install_args: github:kunobi-ninja/kache
+        add_shims_to_path: false
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/kache
+        key: kache-${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'mise.lock') }}
+        restore-keys: |
+          kache-${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-

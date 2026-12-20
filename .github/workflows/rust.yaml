@@ -15,6 +15,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  KACHE_CACHE_EXECUTABLES: "1"
+  KACHE_SEED_INCREMENTAL: "0"
+
 jobs:
   tests:
     name: Tests
@@ -22,7 +26,14 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: cargo test --all-features -- --nocapture
+      - uses: ./.github/actions/setup-kache
+        with:
+          key-prefix: tests
+      - env:
+          RUSTC_WRAPPER: kache
+          KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+          KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+        run: mise exec -- cargo test --all-features -- --nocapture
 
   test_wasm:
     name: Test WebAssembly (WASI)
@@ -36,7 +47,14 @@ jobs:
           version: 2026.12.7
           install_args: wasmtime
           add_shims_to_path: false
-      - run: mise exec -- cargo test --target wasm32-wasip1
+      - uses: ./.github/actions/setup-kache
+        with:
+          key-prefix: wasm
+      - env:
+          RUSTC_WRAPPER: kache
+          KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+          KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+        run: mise exec -- cargo test --target wasm32-wasip1
 
   fmt_lint:
     name: Format/Lint
@@ -57,6 +75,9 @@ jobs:
           add_shims_to_path: false
       - name: Lint changed workflow lines
         run: mise exec -- arbitre --no-online --no-hints --shellcheck=shellcheck --pyflakes= --changed-since "$BASE_REF" --strict-exit --format=github
+      - uses: ./.github/actions/setup-kache
+        with:
+          key-prefix: lint
       - name: Cargo fmt
         run: cargo fmt --all --check
       - run: cargo fmt --manifest-path ci/Cargo.toml --check
@@ -65,7 +86,11 @@ jobs:
       - name: Check additional Rust lints on changed lines
         run: cargo run --manifest-path ci/Cargo.toml --locked -- "$BASE_REF"
       - name: Cargo clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        env:
+          RUSTC_WRAPPER: kache
+          KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+          KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+        run: mise exec -- cargo clippy --all-targets --all-features -- -D warnings
       - name: Cargo shear
         run: mise exec -- cargo shear
       - name: Check for diffs
@@ -79,7 +104,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +nightly update -Z direct-minimal-versions
-      - run: cargo test --all-features
+      - uses: ./.github/actions/setup-kache
+        with:
+          key-prefix: minimal
+      - env:
+          RUSTC_WRAPPER: kache
+          KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+          KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+        run: mise exec -- cargo test --all-features
 
   build:
     runs-on: ubuntu-latest
