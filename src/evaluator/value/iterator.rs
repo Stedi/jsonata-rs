@@ -119,4 +119,204 @@ mod tests {
         assert_eq!(*iter.next_back().unwrap(), 7_isize);
         assert!(iter.next().is_none());
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod model_tests {
+        use super::*;
+        use crate::evaluator::value::ArrayFlags;
+        use bumpalo::Bump;
+        use stateright::{Checker, Model, Property};
+
+        const MAX_LEN: usize = 4;
+
+        #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+        enum Source {
+            Array(usize),
+            Range(usize),
+        }
+
+        impl Source {
+            fn len(self) -> usize {
+                match self {
+                    Source::Array(n) | Source::Range(n) => n,
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+        enum Step {
+            Next,
+            NextBack,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            ForwardOnly,
+            BackwardOnly,
+            DoubleEnded,
+        }
+
+        #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+        struct IterState {
+            source: Source,
+            history: Vec<Step>,
+            ref_lo: usize,
+            ref_hi: usize,
+            mismatch: Option<(Option<isize>, Option<isize>)>,
+        }
+
+        struct MemberIteratorModel {
+            mode: Mode,
+            source: Source,
+        }
+
+        fn all_sources() -> Vec<Source> {
+            let mut sources = vec![Source::Array(0)];
+            for len in 1..=MAX_LEN {
+                sources.push(Source::Array(len));
+                sources.push(Source::Range(len));
+            }
+            sources
+        }
+
+        fn replay_and_step(source: Source, history: &[Step], next_step: Step) -> Option<isize> {
+            let arena = Bump::new();
+            let value: &Value = match source {
+                Source::Array(len) => {
+                    let arr = Value::array_with_capacity(&arena, len, ArrayFlags::empty());
+                    for i in 0..len {
+                        arr.push(Value::number(&arena, i as f64));
+                    }
+                    arr
+                }
+                Source::Range(len) => Value::range(&arena, 0, (len - 1) as isize),
+            };
+
+            let mut iter = MemberIterator::new(value);
+            for &step in history {
+                match step {
+                    Step::Next => {
+                        let _ = iter.next();
+                    }
+                    Step::NextBack => {
+                        let _ = iter.next_back();
+                    }
+                }
+            }
+
+            let got = match next_step {
+                Step::Next => iter.next(),
+                Step::NextBack => iter.next_back(),
+            };
+            got.map(Value::as_isize)
+        }
+
+        impl Model for MemberIteratorModel {
+            type State = IterState;
+            type Action = Step;
+
+            fn init_states(&self) -> Vec<Self::State> {
+                let len = self.source.len();
+                vec![IterState {
+                    source: self.source,
+                    history: Vec::new(),
+                    ref_lo: 0,
+                    ref_hi: len,
+                    mismatch: None,
+                }]
+            }
+
+            fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+                if state.mismatch.is_some() || state.history.len() >= state.source.len() + 2 {
+                    return;
+                }
+                match self.mode {
+                    Mode::ForwardOnly => actions.push(Step::Next),
+                    Mode::BackwardOnly => actions.push(Step::NextBack),
+                    Mode::DoubleEnded => {
+                        actions.push(Step::Next);
+                        actions.push(Step::NextBack);
+                    }
+                }
+            }
+
+            fn next_state(
+                &self,
+                last_state: &Self::State,
+                action: Self::Action,
+            ) -> Option<Self::State> {
+                let observed = replay_and_step(last_state.source, &last_state.history, action);
+                let mut ref_lo = last_state.ref_lo;
+                let mut ref_hi = last_state.ref_hi;
+                let expected = match action {
+                    Step::Next => {
+                        if ref_lo < ref_hi {
+                            let out = Some(ref_lo as isize);
+                            ref_lo += 1;
+                            out
+                        } else {
+                            None
+                        }
+                    }
+                    Step::NextBack => {
+                        if ref_lo < ref_hi {
+                            ref_hi -= 1;
+                            Some(ref_hi as isize)
+                        } else {
+                            None
+                        }
+                    }
+                };
+
+                let mut history = last_state.history.clone();
+                history.push(action);
+                let mismatch = (observed != expected).then_some((observed, expected));
+
+                Some(IterState {
+                    source: last_state.source,
+                    history,
+                    ref_lo,
+                    ref_hi,
+                    mismatch,
+                })
+            }
+
+            fn properties(&self) -> Vec<Property<Self>> {
+                vec![
+                    Property::always("matches reference", |_, s: &IterState| s.mismatch.is_none()),
+                    Property::sometimes("exhausts cleanly", |_, s: &IterState| {
+                        s.mismatch.is_none()
+                            && s.ref_lo == s.ref_hi
+                            && s.history.len() > s.source.len()
+                    }),
+                ]
+            }
+        }
+
+        fn check_mode(mode: Mode) {
+            for source in all_sources() {
+                MemberIteratorModel { mode, source }
+                    .checker()
+                    .threads(1)
+                    .spawn_bfs()
+                    .join()
+                    .assert_properties();
+            }
+        }
+
+        #[test]
+        fn stateright_member_iterator_forward() {
+            check_mode(Mode::ForwardOnly);
+        }
+
+        #[test]
+        fn stateright_member_iterator_backward() {
+            check_mode(Mode::BackwardOnly);
+        }
+
+        #[test]
+        fn stateright_member_iterator_double_ended() {
+            check_mode(Mode::DoubleEnded);
+        }
+    }
 }
