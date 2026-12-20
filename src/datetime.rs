@@ -3,8 +3,8 @@ mod format;
 mod numbers;
 mod parse;
 
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use std::borrow::Cow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{Error, Result};
 
@@ -233,53 +233,402 @@ const DAYS: [&str; 7] = [
     "Sunday",
 ];
 
+const MILLIS_PER_DAY: i64 = 86_400_000;
+const MAX_MILLIS: i64 = 8_640_000_000_000_000;
+const DAYS_BEFORE_MONTH: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+pub fn now_millis() -> i64 {
+    system_time_to_millis(SystemTime::now())
+}
+
+fn system_time_to_millis(now: SystemTime) -> i64 {
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_nanos().div_ceil(1_000_000) as i64),
+    }
+}
+
+fn is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    Some(match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return None,
+    })
+}
+
+fn day_of_year(year: i32, month: u32, day: u32) -> u32 {
+    DAYS_BEFORE_MONTH
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or(0)
+        + day
+        + u32::from(month > 2 && is_leap_year(year))
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::from(yoe) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + i64::from(m <= 2)) as i32, m, d)
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if day < 1 || day > days_in_month(year, month)? {
+        return None;
+    }
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + i64::from(doe) - 719_468)
+}
+
+fn days_from_ordinal(year: i32, ordinal: u32) -> Option<i64> {
+    let max_day = if is_leap_year(year) { 366 } else { 365 };
+    if ordinal < 1 || ordinal > max_day {
+        return None;
+    }
+    Some(days_from_civil(year, 1, 1)? + i64::from(ordinal - 1))
+}
+
+fn timestamp_millis(days: i64, hour: u32, minute: u32, second: u32, millis: u32) -> Option<i64> {
+    if hour >= 24 || minute >= 60 || second >= 60 || millis >= 1000 {
+        return None;
+    }
+    let day_ms = i64::from(((hour * 60 + minute) * 60 + second) * 1000 + millis);
+    days.checked_mul(MILLIS_PER_DAY)?.checked_add(day_ms)
+}
+
 struct Date {
-    time: DateTime<Utc>,
-    year_shift: i32,
+    days: i64,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millis: u32,
 }
 
 impl Date {
     fn new(millis: f64) -> Option<Self> {
-        // JavaScript allows dates slightly beyond chrono's range. Gregorian
-        // weekdays and leap years repeat every 400 years.
-        if !millis.is_finite() || millis.abs() > 8.64e15 {
+        if !millis.is_finite() || millis.abs() > MAX_MILLIS as f64 {
             return None;
         }
-        let millis = millis as i64;
-        const CYCLE_MILLIS: i64 = 146_097 * 86_400_000;
-        let cycles = millis / CYCLE_MILLIS;
-        Some(Self {
-            time: DateTime::from_timestamp_millis(millis % CYCLE_MILLIS)?,
-            year_shift: cycles as i32 * 400,
-        })
+        Some(Self::from_millis(millis as i64))
+    }
+
+    fn from_millis(millis: i64) -> Self {
+        let days = millis.div_euclid(MILLIS_PER_DAY);
+        let time = millis.rem_euclid(MILLIS_PER_DAY) as u32;
+        let (year, month, day) = civil_from_days(days);
+        Self {
+            days,
+            year,
+            month,
+            day,
+            hour: time / 3_600_000,
+            minute: (time / 60_000) % 60,
+            second: (time / 1_000) % 60,
+            millis: time % 1_000,
+        }
+    }
+
+    fn now() -> Self {
+        Self::from_millis(now_millis())
+    }
+
+    fn weekday(&self) -> u32 {
+        ((self.days + 3).rem_euclid(7) + 1) as u32
+    }
+
+    fn thursday(&self) -> (i32, u32, u32) {
+        civil_from_days(self.days + (4 - i64::from(self.weekday())))
     }
 
     fn component(&self, c: char) -> i32 {
-        let d = self.time;
         match c {
-            'Y' => d.year() + self.year_shift,
-            'M' => d.month() as i32,
-            'D' => d.day() as i32,
-            'd' => d.ordinal() as i32,
-            'F' => d.weekday().number_from_monday() as i32,
-            'W' => d.iso_week().week() as i32,
-            'X' => d.iso_week().year() + self.year_shift,
-            'x' | 'w' => {
-                // A week belongs to the month containing its Thursday.
-                let thursday = d + Duration::days(4 - i64::from(d.weekday().number_from_monday()));
-                if c == 'x' {
-                    thursday.month() as i32
-                } else {
-                    (thursday.day0() / 7 + 1) as i32
-                }
+            'Y' => self.year,
+            'M' => self.month as i32,
+            'D' => self.day as i32,
+            'd' => day_of_year(self.year, self.month, self.day) as i32,
+            'F' => self.weekday() as i32,
+            'W' => {
+                let (y, m, d) = self.thursday();
+                ((day_of_year(y, m, d) - 1) / 7 + 1) as i32
             }
-            'H' => d.hour() as i32,
-            'h' => d.hour12().1 as i32,
-            'm' => d.minute() as i32,
-            's' => d.second() as i32,
-            'f' => d.timestamp_subsec_millis() as i32,
-            'P' => i32::from(d.hour12().0),
+            'X' => self.thursday().0,
+            'x' => self.thursday().1 as i32,
+            'w' => ((self.thursday().2 - 1) / 7 + 1) as i32,
+            'H' => self.hour as i32,
+            'h' => match self.hour % 12 {
+                0 => 12,
+                h => h as i32,
+            },
+            'm' => self.minute as i32,
+            's' => self.second as i32,
+            'f' => self.millis as i32,
+            'P' => i32::from(self.hour >= 12),
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc_format(millis: f64, pattern: Option<&str>) -> String {
+        format_date(millis, pattern, parse_timezone_offset("+0000")).unwrap()
+    }
+
+    #[test]
+    fn formats_epoch_negative_and_boundary_timestamps() {
+        assert_eq!(utc_format(0.0, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(0.5, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(-0.5, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(-1.0, None), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc_format(-1.5, None), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc_format(-86_400_000.0, None), "1969-12-31T00:00:00.000Z");
+        assert_eq!(
+            utc_format(
+                -8.64e15,
+                Some("[Y]-[M01]-[D01] [H01]:[m01]:[s01].[f001] [FNn]")
+            ),
+            "-271821-04-20 00:00:00.000 Tuesday"
+        );
+        assert_eq!(
+            utc_format(
+                8.64e15,
+                Some("[Y]-[M01]-[D01] [H01]:[m01]:[s01].[f001] [FNn]")
+            ),
+            "275760-09-13 00:00:00.000 Saturday"
+        );
+        assert_eq!(utc_format(8.64e15 + 1000.0, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(-8.64e15 - 1000.0, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(f64::NAN, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(f64::INFINITY, Some("[Y]")), "NaN");
+    }
+
+    #[test]
+    fn formats_leap_years_ordinals_weeks_and_12h_clock() {
+        let cases = [
+            (
+                "1900-02-28T00:00:00Z",
+                "1900-02-28 d059 F3 1900-W09 x3-w1 12am",
+            ),
+            (
+                "1900-03-01T00:00:00Z",
+                "1900-03-01 d060 F4 1900-W09 x3-w1 12am",
+            ),
+            (
+                "2000-02-29T12:34:56.007Z",
+                "2000-02-29 d060 F2 2000-W09 x3-w1 12pm",
+            ),
+            (
+                "2000-12-31T23:59:59.999Z",
+                "2000-12-31 d366 F7 2000-W52 x12-w4 11pm",
+            ),
+            (
+                "2004-02-29T01:02:03.040Z",
+                "2004-02-29 d060 F7 2004-W09 x2-w4 1am",
+            ),
+            (
+                "2005-01-01T13:00:00Z",
+                "2005-01-01 d001 F6 2004-W53 x12-w5 1pm",
+            ),
+            (
+                "2007-12-31T00:00:00Z",
+                "2007-12-31 d365 F1 2008-W01 x1-w1 12am",
+            ),
+            (
+                "2009-12-31T00:00:00Z",
+                "2009-12-31 d365 F4 2009-W53 x12-w5 12am",
+            ),
+            (
+                "2010-01-03T00:00:00Z",
+                "2010-01-03 d003 F7 2009-W53 x12-w5 12am",
+            ),
+            (
+                "2100-03-01T00:00:00Z",
+                "2100-03-01 d060 F1 2100-W09 x3-w1 12am",
+            ),
+            (
+                "0000-02-29T00:00:00Z",
+                "0000-02-29 d060 F2 0000-W09 x3-w1 12am",
+            ),
+        ];
+        let pic = "[Y0001]-[M01]-[D01] d[d001] F[F1] [X0001]-W[W01] x[x1]-w[w1] [h1][P]";
+        for (iso, expected) in cases {
+            let millis = to_millis(iso, None).unwrap().unwrap();
+            assert_eq!(utc_format(millis as f64, Some(pic)), expected, "for {iso}");
+        }
+        assert_eq!(
+            utc_format(-62_288_352_000_000.0, Some("[Y]-[M01]-[D01] d[d001]")),
+            "-4-02-29 d060"
+        );
+        assert_eq!(
+            utc_format(-65_317_795_200_000.0, Some("[Y]-[M01]-[D01] d[d001]")),
+            "-100-03-01 d060"
+        );
+    }
+
+    #[test]
+    fn parses_timezone_offsets_at_boundaries() {
+        for (zone, expected) in [
+            ("+0000", "1970-01-01T00:00:00.000Z"),
+            ("-0000", "1970-01-01T00:00:00.000Z"),
+            ("0000", "1970-01-01T00:00:00.000Z"),
+            ("+0530", "1970-01-01T05:30:00.000+05:30"),
+            ("-0530", "1969-12-31T18:30:00.000-05:30"),
+            ("+1440", "1970-01-01T14:40:00.000+14:40"),
+            ("-1440", "1969-12-31T09:20:00.000-14:40"),
+            ("+2359", "1970-01-01T23:59:00.000+23:59"),
+            ("-2359", "1969-12-31T00:01:00.000-23:59"),
+            ("+0099", "1970-01-01T01:39:00.000+01:39"),
+        ] {
+            let offset = parse_timezone_offset(zone);
+            assert!(offset.is_some(), "expected {zone} to be valid");
+            assert_eq!(
+                format_date(0.0, None, offset).unwrap(),
+                expected,
+                "for {zone}"
+            );
+        }
+        for invalid in [
+            "+2400", "-2400", "+2360", "-2360", "abc", "+500", "+05:00", "",
+        ] {
+            assert!(
+                parse_timezone_offset(invalid).is_none(),
+                "expected {invalid} to be invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_iso_timestamps_and_rejects_invalid_inputs() {
+        let valid = [
+            ("1970", 0),
+            ("0000", -62_167_219_200_000),
+            ("2018", 1_514_764_800_000),
+            ("2018-02", 1_517_443_200_000),
+            ("2017-10-30", 1_509_321_600_000),
+            ("2020-02-29", 1_582_934_400_000),
+            ("2000-02-29", 951_782_400_000),
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01T00:00:00z", 0),
+            ("1970-01-01T00:00:00", 0),
+            ("1970-01-01T00:00:00.1Z", 100),
+            ("1970-01-01T00:00:00.12Z", 120),
+            ("1970-01-01T00:00:00.123Z", 123),
+            ("1970-01-01T00:00:00.123456789Z", 123),
+            ("1970-01-01T00:00:00.1234567899Z", 123),
+            ("1970-01-01T00:00:00.5", 500),
+            ("2018-02-01T09:42:13.123+0000", 1_517_478_133_123),
+            ("2018-02-01T09:42:13.123-05:30", 1_517_497_933_123),
+            ("2018-02-01T09:42:13.123+0530", 1_517_458_333_123),
+            ("2018-02-01T09:42:13-00:00", 1_517_478_133_000),
+        ];
+        for (input, expected) in valid {
+            assert_eq!(
+                to_millis(input, None).unwrap(),
+                Some(expected),
+                "for {input}"
+            );
+        }
+
+        let invalid = [
+            "foo",
+            "+001",
+            "-001",
+            "2018-00",
+            "2018-13",
+            "2018-02-29",
+            "2018-02/01",
+            "1900-02-29",
+            "2018-02-01t00:00:00Z",
+            "2018-02-01 00:00:00Z",
+            "2018-02-01T00:00-00Z",
+            "2018-02-01T24:00:00Z",
+            "2018-02-01T00:60:00Z",
+            "2018-02-01T00:00:61Z",
+            "2018-02-01T00:00:00.",
+            "2018-02-01T00:00:00+24:00",
+            "2018-02-01T00:00:00+00:60",
+            "2018-02-01T00:00:00+05",
+            "2018-02-01T00:00",
+        ];
+        for input in invalid {
+            assert!(
+                matches!(to_millis(input, None), Err(Error::D3110InvalidTimestamp(_))),
+                "expected D3110 for {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_picture_edge_cases() {
+        assert_eq!(to_millis("70-01-01", Some("[Y]-[M]-[D]")).unwrap(), Some(0));
+        assert_eq!(
+            to_millis("00-01-01", Some("[Y]-[M]-[D]")).unwrap(),
+            Some(-2_208_988_800_000)
+        );
+        assert_eq!(
+            to_millis("2020-001", Some("[Y]-[d]")).unwrap(),
+            Some(1_577_836_800_000)
+        );
+        assert_eq!(
+            to_millis("2020-366", Some("[Y]-[d]")).unwrap(),
+            Some(1_609_372_800_000)
+        );
+        assert_eq!(to_millis("2019-366", Some("[Y]-[d]")).unwrap(), None);
+        assert_eq!(to_millis("2020-000", Some("[Y]-[d]")).unwrap(), None);
+        assert_eq!(to_millis("2018-02-29", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(to_millis("2018-00-01", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(to_millis("2018-13-01", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(
+            to_millis("2018-01-01 24:00", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
+            None
+        );
+        assert_eq!(
+            to_millis("2018-01-01 00:60", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
+            None
+        );
+        assert_eq!(
+            to_millis("2018-01-01 00:00:60", Some("[Y]-[M]-[D] [H]:[m]:[s]")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn system_time_before_unix_epoch_is_negative() {
+        use std::time::Duration;
+        assert_eq!(system_time_to_millis(UNIX_EPOCH), 0);
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH + Duration::from_millis(1234)),
+            1234
+        );
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH - Duration::from_millis(1234)),
+            -1234
+        );
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH - Duration::from_nanos(1)),
+            -1
+        );
     }
 }

@@ -191,7 +191,6 @@ impl<'a> JsonAta<'a> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{DateTime, Datelike, Offset, Utc};
     use regress::Regex;
 
     use bumpalo::collections::String as BumpString;
@@ -357,20 +356,23 @@ mod tests {
     #[test]
     fn test_now_default_utc() {
         let arena = Bump::new();
+        let before = datetime::now_millis();
         let jsonata = JsonAta::new("$now()", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
+        let after = datetime::now_millis();
         let result_str = result.as_str();
 
-        println!("test_now_default_utc {}", result_str);
-
-        // Check for valid ISO 8601 format and ensure it's in UTC
-        let parsed_result = DateTime::parse_from_rfc3339(&result_str)
-            .expect("Should parse valid ISO 8601 timestamp");
-
-        assert_eq!(
-            parsed_result.offset().fix().local_minus_utc(),
-            0,
-            "Should be UTC"
+        let utc_iso = Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$").unwrap();
+        assert!(
+            utc_iso.find(&result_str).is_some(),
+            "Expected UTC ISO 8601 timestamp, got: {result_str}"
+        );
+        let parsed_millis = datetime::to_millis(&result_str, None)
+            .expect("Should parse valid ISO 8601 timestamp")
+            .expect("Should produce timestamp millis");
+        assert!(
+            (before..=after).contains(&parsed_millis),
+            "Expected {parsed_millis} within {before}..={after}"
         );
     }
 
@@ -612,15 +614,19 @@ mod tests {
             .unwrap()
             .evaluate(Some("{}"), None)
             .unwrap();
-        let parsed_utc = DateTime::parse_from_rfc3339(&utc_missing.as_str()).unwrap();
-        assert_eq!(parsed_utc.offset().fix().local_minus_utc(), 0);
+        let utc_missing_str = utc_missing.as_str();
+        assert!(utc_missing_str.ends_with('Z'), "got {utc_missing_str}");
+        assert!(datetime::to_millis(&utc_missing_str, None)
+            .unwrap()
+            .is_some());
 
         let tz_only = JsonAta::new("$now(missing, '+0100')", &arena)
             .unwrap()
             .evaluate(Some("{}"), None)
             .unwrap();
-        let parsed_tz = DateTime::parse_from_rfc3339(&tz_only.as_str()).unwrap();
-        assert_eq!(parsed_tz.offset().fix().local_minus_utc(), 3600);
+        let tz_only_str = tz_only.as_str();
+        assert!(tz_only_str.ends_with("+01:00"), "got {tz_only_str}");
+        assert!(datetime::to_millis(&tz_only_str, None).unwrap().is_some());
 
         let hour_only = JsonAta::new("$now('[H]', missing)", &arena)
             .unwrap()
@@ -937,29 +943,21 @@ mod tests {
 
     #[test]
     fn test_from_millis_formats_date() {
-        // Initialize the arena (memory pool) for JSONata
         let arena = Bump::new();
-
-        // Define the JSONata expression for formatting the date
+        let before = datetime::now_millis();
         let jsonata = JsonAta::new("$fromMillis($millis(),'[Y01][M01][D01]')", &arena).unwrap();
-
-        // Evaluate the expression
         let result = jsonata.evaluate(None, None).unwrap();
+        let after = datetime::now_millis();
 
-        // Dynamically compute the expected result
-        let now = Utc::now();
-        let expected = format!(
-            "{:02}{:02}{:02}",
-            now.year() % 100, // Last two digits of the year
-            now.month(),
-            now.day()
+        let expected_before =
+            datetime::format_date(before as f64, Some("[Y01][M01][D01]"), Some(0)).unwrap();
+        let expected_after =
+            datetime::format_date(after as f64, Some("[Y01][M01][D01]"), Some(0)).unwrap();
+
+        let actual = result.as_str();
+        assert!(
+            actual == expected_before || actual == expected_after,
+            "Expected {expected_before} or {expected_after}, got {actual}"
         );
-
-        // Store the result of `to_string` in a variable to ensure it lives long enough
-        let result_string = result.to_string();
-        let actual = result_string.trim_matches('"'); // Trim quotes if present
-
-        // Verify the result matches the expected value
-        assert_eq!(actual, expected);
     }
 }
