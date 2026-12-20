@@ -4,6 +4,7 @@ use hashbrown::HashMap;
 use jiter::{Jiter, Peek};
 
 use super::{ArrayFlags, Value};
+use crate::evaluator::projection::FieldMask;
 use crate::{Error, Result};
 
 const MAX_JSON_DEPTH: usize = 128;
@@ -83,6 +84,96 @@ fn parse_jiter_full<'a>(
     }
 }
 
+fn parse_jiter_projected<'a>(
+    arena: &'a Bump,
+    jiter: &mut Jiter<'_>,
+    peek: Peek,
+    mask: &FieldMask,
+    depth: usize,
+) -> Result<&'a Value<'a>> {
+    let fields = match mask {
+        FieldMask::Full => return parse_jiter_full(arena, jiter, peek, depth),
+        FieldMask::Fields(f) => f.as_slice(),
+    };
+
+    match peek {
+        Peek::Null => {
+            jiter.known_null().map_err(jiter_err)?;
+            Ok(Value::null(arena))
+        }
+        Peek::True => {
+            jiter.known_bool(peek).map_err(jiter_err)?;
+            Ok(Value::bool(true))
+        }
+        Peek::False => {
+            jiter.known_bool(peek).map_err(jiter_err)?;
+            Ok(Value::bool(false))
+        }
+        Peek::String => {
+            let s = jiter.known_str().map_err(jiter_err)?;
+            Ok(Value::string(arena, s))
+        }
+        Peek::Array => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+            }
+            let array = Value::array_with_capacity(arena, 4, ArrayFlags::empty());
+            if let Some(mut elem_peek) = jiter.known_array().map_err(jiter_err)? {
+                loop {
+                    array.push(parse_jiter_projected(
+                        arena,
+                        jiter,
+                        elem_peek,
+                        mask,
+                        depth + 1,
+                    )?);
+                    match jiter.array_step().map_err(jiter_err)? {
+                        Some(next) => elem_peek = next,
+                        None => break,
+                    }
+                }
+            }
+            Ok(array)
+        }
+        Peek::Object => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+            }
+            let mut object = HashMap::new_in(arena);
+            if let Some(mut key) = jiter.known_object().map_err(jiter_err)? {
+                loop {
+                    if let Some(idx) = fields.iter().position(|(k, _)| k.as_str() == key) {
+                        if object.is_empty() && !fields.is_empty() {
+                            object.reserve(fields.len());
+                        }
+                        let (ref key_str, ref child_mask) = fields[idx];
+                        let val_peek = jiter.peek().map_err(jiter_err)?;
+                        let val =
+                            parse_jiter_projected(arena, jiter, val_peek, child_mask, depth + 1)?;
+                        object.insert(BumpString::from_str_in(key_str, arena), val);
+                    } else {
+                        jiter.next_skip().map_err(jiter_err)?;
+                    }
+                    match jiter.next_key().map_err(jiter_err)? {
+                        Some(next) => key = next,
+                        None => break,
+                    }
+                }
+            }
+            Ok(arena.alloc(Value::Object(object)))
+        }
+        _ => {
+            let v = jiter.known_float(peek).map_err(jiter_err)?;
+            if !v.is_finite() {
+                return Err(Error::InvalidJson(
+                    "non-finite floating point number".to_string(),
+                ));
+            }
+            Ok(Value::number(arena, v))
+        }
+    }
+}
+
 impl<'a> Value<'a> {
     /// Parses a JSON string directly into an arena-allocated [`Value`].
     ///
@@ -96,6 +187,23 @@ impl<'a> Value<'a> {
         let val = parse_jiter_full(arena, &mut jiter, peek, 0)?;
         jiter.finish().map_err(|e| jiter_err(&e))?;
         Ok(val)
+    }
+
+    pub(crate) fn from_json_str_projected(
+        arena: &'a Bump,
+        input: &str,
+        mask: Option<&FieldMask>,
+    ) -> Result<&'a Value<'a>> {
+        match mask {
+            Some(mask) => {
+                let mut jiter = Jiter::new(input.as_bytes());
+                let peek = jiter.peek().map_err(jiter_err)?;
+                let val = parse_jiter_projected(arena, &mut jiter, peek, mask, 0)?;
+                jiter.finish().map_err(jiter_err)?;
+                Ok(val)
+            }
+            None => Self::from_json_str(arena, input),
+        }
     }
 
     pub fn from_serde_json(arena: &'a Bump, json_value: &serde_json::Value) -> &'a Value<'a> {

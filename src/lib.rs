@@ -1,6 +1,7 @@
 #![cfg_attr(not(doctest), doc = include_str!("../README.md"))]
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 use bumpalo::Bump;
 
@@ -13,7 +14,7 @@ pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ArrayFlags, Value};
 
-use evaluator::{frame::Frame, functions::lookup_builtin, Evaluator};
+use evaluator::{frame::Frame, functions::lookup_builtin, projection::FieldMask, Evaluator};
 use parser::ast::Ast;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -26,9 +27,12 @@ fn wrap_root_input<'a>(arena: &'a Bump, input: &'a Value<'a>) -> &'a Value<'a> {
     }
 }
 
+const PROJECTION_MIN_BYTES: usize = 256;
+
 #[derive(Debug)]
 pub struct Expression {
     ast: Ast,
+    field_mask: OnceLock<Option<FieldMask>>,
 }
 
 impl Expression {
@@ -40,6 +44,7 @@ impl Expression {
     pub fn parse(expr: &str) -> Result<Self> {
         Ok(Self {
             ast: parser::parse(expr)?,
+            field_mask: OnceLock::new(),
         })
     }
 
@@ -80,16 +85,40 @@ impl Expression {
     ///
     /// Returns an [`Error`] if `input` is invalid JSON or evaluation fails.
     pub fn evaluate_json<'a>(&self, arena: &'a Bump, input: &str) -> Result<&'a Value<'a>> {
-        let input = Value::from_json_str(arena, input)?;
+        let input = if input.len() >= PROJECTION_MIN_BYTES {
+            let mask = self
+                .field_mask
+                .get_or_init(|| FieldMask::from_ast(&self.ast));
+            Value::from_json_str_projected(arena, input, mask.as_ref())?
+        } else {
+            Value::from_json_str(arena, input)?
+        };
         self.evaluate(arena, input)
     }
 
     pub fn bind<'a>(&'a self, arena: &'a Bump) -> JsonAta<'a> {
         JsonAta {
             ast: AstRef::Borrowed(&self.ast),
+            field_mask: MaskRef::Borrowed(&self.field_mask),
             frame: Frame::new_in(arena),
             arena,
         }
+    }
+}
+
+#[derive(Debug)]
+enum MaskRef<'a> {
+    Owned(OnceLock<Option<FieldMask>>),
+    Borrowed(&'a OnceLock<Option<FieldMask>>),
+}
+
+impl MaskRef<'_> {
+    fn get_or_init(&self, ast: &Ast) -> Option<&FieldMask> {
+        let lock = match self {
+            MaskRef::Owned(lock) => lock,
+            MaskRef::Borrowed(lock) => lock,
+        };
+        lock.get_or_init(|| FieldMask::from_ast(ast)).as_ref()
     }
 }
 
@@ -113,6 +142,7 @@ impl Deref for AstRef<'_> {
 #[derive(Debug)]
 pub struct JsonAta<'a> {
     ast: AstRef<'a>,
+    field_mask: MaskRef<'a>,
     frame: Frame<'a>,
     arena: &'a Bump,
 }
@@ -121,6 +151,7 @@ impl<'a> JsonAta<'a> {
     pub fn new(expr: &str, arena: &'a Bump) -> Result<JsonAta<'a>> {
         Ok(Self {
             ast: AstRef::Owned(Box::new(parser::parse(expr)?)),
+            field_mask: MaskRef::Owned(OnceLock::new()),
             frame: Frame::new_in(arena),
             arena,
         })
@@ -196,6 +227,11 @@ impl<'a> JsonAta<'a> {
         time_limit: Option<usize>,
     ) -> Result<&'a Value<'a>> {
         let input = match input {
+            Some(input) if input.len() >= PROJECTION_MIN_BYTES => Value::from_json_str_projected(
+                self.arena,
+                input,
+                self.field_mask.get_or_init(&self.ast),
+            )?,
             Some(input) => Value::from_json_str(self.arena, input)?,
             None => Value::undefined(),
         };
