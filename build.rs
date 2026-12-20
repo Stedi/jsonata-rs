@@ -59,8 +59,10 @@ fn watch_test_dirs(root: &Path) {
 
     println!("cargo:rerun-if-changed={}", root.display());
 
-    let mut subdirs: Vec<_> = fs::read_dir(root)
-        .expect("Failed to read test directory")
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut subdirs: Vec<_> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_dir() && path.file_name() != Some(OsStr::new("datasets")))
