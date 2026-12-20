@@ -1197,17 +1197,13 @@ pub fn fn_number<'a>(
         Value::Number(..) => Ok(arg),
         Value::Bool(true) => Ok(Value::number(context.arena, 1)),
         Value::Bool(false) => Ok(Value::number(context.arena, 0)),
-        Value::String(s) => {
-            let result: f64 = s
-                .parse()
-                .map_err(|_e| Error::D3030NonNumericCast(context.char_index, arg.to_string()))?;
-
-            if !result.is_nan() && !result.is_infinite() {
-                Ok(Value::number(context.arena, result))
-            } else {
-                Ok(Value::undefined())
-            }
-        }
+        Value::String(s) => match s.parse::<f64>() {
+            Ok(number) if number.is_finite() => Ok(Value::number(context.arena, number)),
+            _ => Err(Error::D3030NonNumericCast(
+                context.char_index,
+                arg.to_string(),
+            )),
+        },
         _ => bad_arg!(context, 1),
     }
 }
