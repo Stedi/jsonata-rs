@@ -796,6 +796,24 @@ mod tests {
     }
 
     #[test]
+    fn length_distinguishes_incompatible_context_from_invalid_arguments() -> Result<()> {
+        let arena = Bump::new();
+        let length = JsonAta::new("$length()", &arena)?;
+        for input in ["23", "{}"] {
+            assert!(matches!(
+                length.evaluate(Some(input), None),
+                Err(error) if error.code() == "T0411"
+            ));
+        }
+        let explicit = JsonAta::new("$length(23)", &arena)?;
+        assert!(matches!(
+            explicit.evaluate(Some("\"abc\""), None),
+            Err(Error::T0410ArgumentNotValid(_, 1, _))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn evaluate_expect_type_errors() {
         for expr in [
             "$fromMillis('foo')",
