@@ -146,7 +146,10 @@ impl Field {
 fn picture(mut text: &str, max_parts: usize) -> Result<Vec<Part<'_>>> {
     let mut parts = Vec::new();
     let mut invalid_name = None;
-    while !text.is_empty() {
+    loop {
+        if text.is_empty() {
+            break;
+        }
         let part = if let Some(rest) = text.strip_prefix("[[") {
             text = rest;
             Part::Literal(Cow::Borrowed("["))

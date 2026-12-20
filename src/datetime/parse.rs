@@ -96,9 +96,6 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
                 field.match_field(text, adjacent, &mut row, next);
             }
         }
-        if row.iter().all(|&end| end == 0) {
-            return None;
-        }
         rows.push(row);
     }
     let mut fields = HashMap::new();
@@ -126,9 +123,9 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
 
 // Find all occurrences, including overlaps, in linear time (KMP).
 fn match_literal(text: &[u8], literal: &[u8], row: &mut [usize], next: &[usize]) {
-    // prefix[n] is the longest proper border of the first n bytes.
-    let mut prefix = Vec::with_capacity(literal.len() + 1);
-    prefix.extend([0, 0]);
+    // prefix[n - 1] is the longest proper border of the first n bytes.
+    let mut prefix = Vec::with_capacity(literal.len());
+    prefix.push(0);
     let mut matched = 0;
     for &ch in literal.iter().skip(1) {
         matched = advance(literal, &prefix, matched, ch);
@@ -148,10 +145,10 @@ fn match_literal(text: &[u8], literal: &[u8], row: &mut [usize], next: &[usize])
 
 fn advance(literal: &[u8], prefix: &[usize], mut matched: usize, ch: u8) -> usize {
     while literal.get(matched) != Some(&ch) {
-        if matched == 0 {
+        let Some(prev) = matched.checked_sub(1).and_then(|i| prefix.get(i).copied()) else {
             return 0;
-        }
-        matched = prefix.get(matched).copied().unwrap_or(0);
+        };
+        matched = prev;
     }
     matched + 1
 }
@@ -227,7 +224,7 @@ impl Field {
             }
             if fixed || ordinal {
                 let mut end = if fixed { i + self.min } else { run_end };
-                if end <= i || end > run_end {
+                if end > run_end {
                     continue;
                 }
                 if ordinal {
@@ -311,8 +308,8 @@ impl Field {
                     .map_or_else(|| ":".to_owned(), |(_, ch)| canonical(&ch.to_string()));
                 let (hours, minutes) = if let Some(pair) = digits.split_once(&separator) {
                     pair
-                } else if digits.len() > 2 {
-                    digits.split_at(digits.len() - 2)
+                } else if let Some(split) = digits.len().checked_sub(2).filter(|&n| n > 0) {
+                    digits.split_at(split)
                 } else {
                     (digits, "0")
                 };
@@ -430,4 +427,117 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
             field('f')? as u32,
         )
         .map(|dt| dt.and_utc().timestamp_millis() - i64::from(offset) * 60_000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_millis;
+    use crate::Error;
+
+    #[test]
+    fn iso_rejects_non_four_digit_numeric_strings() {
+        assert!(matches!(
+            to_millis("20", None),
+            Err(Error::D3110InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            to_millis("20201", None),
+            Err(Error::D3110InvalidTimestamp(_))
+        ));
+    }
+
+    #[test]
+    fn non_ascii_does_not_fold_to_ascii_month_name() {
+        assert_eq!(
+            to_millis("Apr\u{0131}l 2020", Some("[MN] [Y0001]")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn unrecognized_period_raises_missing_components_while_other_parse_failures_return_none() {
+        assert_eq!(
+            to_millis(
+                "2020-01-01 05:00 xx",
+                Some("[Y0001]-[M01]-[D01] [h01]:[m01] [P]")
+            ),
+            Err(Error::D3136MissingDateComponents)
+        );
+        assert_eq!(
+            to_millis("2020-99999999999999999999-01", Some("[Y0001]-[M01]-[D01]")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn roman_field_stops_before_non_roman_month_name() {
+        // 2020-04-01T00:00:00Z
+        assert_eq!(
+            to_millis("MMXXApril", Some("[YI][MN]")),
+            Ok(Some(1_585_699_200_000))
+        );
+    }
+
+    #[test]
+    fn timezone_matching_handles_z_modifier_gmt_sign_and_separators() {
+        // 2020-01-01T12:00:00Z
+        let expected_utc = 1_577_880_000_000;
+        assert_eq!(
+            to_millis(
+                "2020-01-01T12:00:00Z",
+                Some("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01t]")
+            ),
+            Ok(Some(expected_utc))
+        );
+        assert_eq!(
+            to_millis(
+                "2020-01-01T12:00:00Z",
+                Some("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01]")
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            to_millis(
+                "2020-01-01T14:00:00+02:00",
+                Some("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01t]")
+            ),
+            Ok(Some(expected_utc))
+        );
+        assert_eq!(
+            to_millis("2020-01-01 GMT05:00", Some("[Y0001]-[M01]-[D01] [z01:01]")),
+            Ok(None)
+        );
+        assert_eq!(
+            to_millis("2020-01-01 +05030", Some("[Y0001]-[M01]-[D01] [Z01:01]")),
+            Ok(None)
+        );
+        // [Z01] matches "+05", leaving literal ":00" to match.
+        // 2020-01-01T00:00:00+05:00 == 2019-12-31T19:00:00Z
+        assert_eq!(
+            to_millis("2020-01-01 +05:00", Some("[Y0001]-[M01]-[D01] [Z01]:00")),
+            Ok(Some(1_577_818_800_000))
+        );
+    }
+
+    #[test]
+    fn ordinal_parses_three_digit_day_of_year() {
+        // Day 100 of leap year 2020 is 2020-04-09T00:00:00Z.
+        assert_eq!(
+            to_millis("2020 100th", Some("[Y0001] [d1o]")),
+            Ok(Some(1_586_390_400_000))
+        );
+    }
+
+    #[test]
+    fn period_without_hour_and_hour_without_period_use_twelve_hour_clock() {
+        // 2020-01-01T12:00:00Z
+        assert_eq!(
+            to_millis("2020-01-01 pm", Some("[Y0001]-[M01]-[D01] [P]")),
+            Ok(Some(1_577_880_000_000))
+        );
+        assert_eq!(
+            to_millis("2020-01-01 05", Some("[Y0001]-[M01]-[D01] [h01]")),
+            Err(Error::D3136MissingDateComponents)
+        );
+    }
 }

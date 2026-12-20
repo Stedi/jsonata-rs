@@ -33,9 +33,9 @@ pub(super) fn roman(mut n: u32) -> String {
         (4, "iv"),
         (1, "i"),
     ] {
-        while n >= value {
+        while let Some(rem) = n.checked_sub(value) {
             result.push_str(symbol);
-            n -= value;
+            n = rem;
         }
     }
     result
@@ -199,4 +199,31 @@ pub(super) fn parse_words(text: &str) -> Option<i32> {
         }
     }
     sum.checked_add(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{digit_zero, parse_roman, words};
+
+    #[test]
+    fn digit_zero_checks_upper_bound_of_unicode_digit_block() {
+        assert_eq!(digit_zero('\u{0669}'), Some('\u{0660}'));
+        assert_eq!(digit_zero('\u{066a}'), None);
+    }
+
+    #[test]
+    fn parse_roman_handles_500() {
+        assert_eq!(parse_roman("d"), Some(500));
+        assert_eq!(parse_roman("md"), Some(1500));
+    }
+
+    #[test]
+    fn words_handles_hundreds_and_thousands_boundaries() {
+        assert_eq!(words(100, false), "one hundred");
+        assert_eq!(words(100, true), "one hundredth");
+        assert_eq!(words(1000, false), "one thousand");
+        assert_eq!(words(1000, true), "one thousandth");
+        assert_eq!(words(1100, false), "one thousand, one hundred");
+        assert_eq!(words(1099, false), "one thousand and ninety-nine");
+    }
 }

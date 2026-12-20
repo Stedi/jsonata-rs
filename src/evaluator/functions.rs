@@ -2121,3 +2121,34 @@ mod eval_tests {
             .contains("Dynamic error evaluating the expression passed to function eval"));
     }
 }
+
+#[cfg(test)]
+mod datetime_tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn from_millis_and_to_millis_ignore_undefined_optional_args() {
+        let arena = Bump::new();
+        let expr = JsonAta::new("$fromMillis(0, '[Y0001]', nonexistent)", &arena);
+        assert!(expr.is_ok());
+        if let Ok(expr) = expr {
+            let result = expr.evaluate(Some("{}"), None);
+            assert!(result.is_ok());
+            if let Ok(val) = result {
+                assert_eq!(val.as_str(), "1970");
+            }
+        }
+
+        let expr = JsonAta::new("$toMillis('1970-01-01', nonexistent)", &arena);
+        assert!(expr.is_ok());
+        if let Ok(expr) = expr {
+            let result = expr.evaluate(Some("{}"), None);
+            assert!(result.is_ok());
+            if let Ok(val) = result {
+                assert_eq!(val.as_f64(), 0.0);
+            }
+        }
+    }
+}

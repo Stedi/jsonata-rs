@@ -128,7 +128,7 @@ impl Field {
         let mut output = String::new();
         for (i, d) in digits.bytes().enumerate() {
             if let Some((size, sep)) = self.separator {
-                if i > 0 && size > 0 && (digits.len() - i).is_multiple_of(size) {
+                if i > 0 && (digits.len() - i).is_multiple_of(size) {
                     output.push(sep);
                 }
             }
@@ -227,5 +227,77 @@ impl Field {
             result.push_str(&self.decimal(h * 100 + m));
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Offset, Utc};
+
+    use super::{format_date, parse_timezone_offset};
+
+    #[test]
+    fn parse_timezone_offset_requires_four_digits() {
+        assert_eq!(parse_timezone_offset("+05"), None);
+        assert_eq!(parse_timezone_offset("-12345"), None);
+        assert_eq!(parse_timezone_offset("+12ab"), None);
+        assert!(parse_timezone_offset("+0530").is_some());
+    }
+
+    #[test]
+    fn format_date_iso_week_year_beyond_400_year_cycle() {
+        // 2500-06-15T00:00:00Z is past one 400-year Gregorian cycle from 1970.
+        let millis_2500 = 16_739_548_800_000.0;
+        assert_eq!(
+            format_date(millis_2500, Some("[X]"), Some(Utc.fix())),
+            Ok("2500".into())
+        );
+    }
+
+    #[test]
+    fn format_date_out_of_range_period_case() {
+        assert_eq!(
+            format_date(1e20, Some("[PN]"), Some(Utc.fix())),
+            Ok("AM".into())
+        );
+        assert_eq!(
+            format_date(1e20, Some("[Pn]"), Some(Utc.fix())),
+            Ok("am".into())
+        );
+    }
+
+    #[test]
+    fn format_date_title_case_words_and_ordinals() {
+        // 2024-01-01T00:00:00Z
+        let jan_1_2024 = 1_704_067_200_000.0;
+        let day_ms = 86_400_000.0;
+        assert_eq!(
+            format_date(jan_1_2024, Some("[YWw]"), Some(Utc.fix())),
+            Ok("Two Thousand and Twenty-Four".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024, Some("[D1o]"), Some(Utc.fix())),
+            Ok("1st".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024 + day_ms, Some("[D1o]"), Some(Utc.fix())),
+            Ok("2nd".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024 + 2.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            Ok("3rd".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024 + 10.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            Ok("11th".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024 + 11.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            Ok("12th".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024 + 12.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
+            Ok("13th".into())
+        );
     }
 }
