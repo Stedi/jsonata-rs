@@ -96,5 +96,130 @@
         "expr": "items[]{k:v}.x",
         "data": {"items": [{"k": "x", "v": 1}]},
         "result": 1
+    },
+    {
+        "expr": "Account.(Order.Product).{ 'Order': %.OrderID, 'Account': %.%.AccountName }",
+        "data": {
+            "Account": {
+                "AccountName": "Firefly",
+                "Order": [
+                    {
+                        "OrderID": "order103",
+                        "Product": [{"SKU": "p1"}, {"SKU": "p2"}]
+                    },
+                    {
+                        "OrderID": "order104",
+                        "Product": [{"SKU": "p3"}]
+                    }
+                ]
+            }
+        },
+        "result": [
+            {"Order": "order103", "Account": "Firefly"},
+            {"Order": "order103", "Account": "Firefly"},
+            {"Order": "order104", "Account": "Firefly"}
+        ]
+    },
+    {
+        "expr": "(Account.Order).(Product).{ 'SKU': SKU, 'Order': %.OrderID, 'Account': %.%.AccountName }",
+        "data": {
+            "Account": {
+                "AccountName": "Firefly",
+                "Order": [
+                    {"OrderID": "order103", "Product": [{"SKU": "p1"}]},
+                    {"OrderID": "order104", "Product": [{"SKU": "p2"}]}
+                ]
+            }
+        },
+        "result": [
+            {"SKU": "p1", "Order": "order103", "Account": "Firefly"},
+            {"SKU": "p2", "Order": "order104", "Account": "Firefly"}
+        ]
+    },
+    {
+        "expr": "Account.Order.Product.Price[%.%.OrderID='order103']",
+        "data": {
+            "Account": {
+                "Order": [
+                    {"OrderID": "order103", "Product": [{"Price": 10}, {"Price": 20}]},
+                    {"OrderID": "order104", "Product": [{"Price": 30}]}
+                ]
+            }
+        },
+        "result": [10, 20]
+    },
+    {
+        "expr": "Account.Order.Product.Price.%[%.%.AccountName='Firefly'].SKU",
+        "data": {
+            "Account": [
+                {
+                    "AccountName": "Firefly",
+                    "Order": [{"Product": [{"SKU": "p1", "Price": 10}]}]
+                },
+                {
+                    "AccountName": "Other",
+                    "Order": [{"Product": [{"SKU": "p2", "Price": 20}]}]
+                }
+            ]
+        },
+        "result": "p1"
+    },
+    {
+        "expr": "(Account.Order.Product)[%.OrderID='order104']",
+        "data": {
+            "Account": {
+                "Order": [
+                    {"OrderID": "order103", "Product": [{"SKU": "p1"}]},
+                    {"OrderID": "order104", "Product": [{"SKU": "p2"}]}
+                ]
+            }
+        },
+        "result": {"SKU": "p2"}
+    },
+    {
+        "expr": "(Account.Order.Product)[%.%.AccountName='Firefly'].SKU",
+        "data": {
+            "Account": [
+                {
+                    "AccountName": "Firefly",
+                    "Order": [{"Product": [{"SKU": "p1"}]}]
+                },
+                {
+                    "AccountName": "Other",
+                    "Order": [{"Product": [{"SKU": "p2"}]}]
+                }
+            ]
+        },
+        "result": "p1"
+    },
+    {
+        "expr": "a@$A.b@$B.{ 'a': $A, 'b': $B, 'p': $sort($keys(%)) }",
+        "data": {"a": 1, "b": 2},
+        "result": {"a": 1, "b": 2, "p": ["a", "b"]}
+    },
+    {
+        "expr": "a@$A.b@$B.{ 'gp': %.% }",
+        "data": {"a": 1, "b": 2},
+        "code": "S0217"
+    },
+    {
+        "expr": "[[10, 20]].(([{'x': 1}, {'x': 2}].x).($ + 1))",
+        "data": {},
+        "result": [2, 3]
+    },
+    {
+        "expr": "[[10, 20]].((([{'x': 1}, {'x': 2}].x)).($ + 1))",
+        "data": {},
+        "result": [2, 3]
+    },
+    {
+        "expr": "($g := function() { $keys({'a': 1})[] }; $g())",
+        "data": {},
+        "result": ["a"]
+    },
+    {
+        "expr": "($f := function() { [{'k': 'a', 'v': 1}] }; $g := function() { $f(){k: v} }; $g())",
+        "data": {},
+        "result": {"a": 1}
     }
 ]

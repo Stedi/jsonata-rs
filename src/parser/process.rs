@@ -97,12 +97,8 @@ fn seek_parent(node: &mut Ast, slot_id: usize, ctx: &mut AncestryContext) -> Res
         }
         AstKind::Path(ref mut steps) => {
             node.tuple = true;
-            let mut idx = steps.len();
-            while idx > 0 {
-                idx -= 1;
-                if let Some(step) = steps.get_mut(idx) {
-                    seek_parent(step, slot_id, ctx)?;
-                }
+            for step in steps.iter_mut().rev() {
+                seek_parent(step, slot_id, ctx)?;
                 if ctx.slot(slot_id).is_none_or(|s| s.level == 0) {
                     break;
                 }
@@ -125,22 +121,18 @@ fn resolve_ancestry(
     };
 
     for slot_id in slots {
-        let mut idx = steps.len().saturating_sub(1);
+        let mut iter = steps.iter_mut().rev().skip(1).peekable();
         while ctx.slot(slot_id).is_some_and(|s| s.level > 0) {
-            if idx == 0 {
+            let Some(mut step) = iter.next() else {
                 path_seeking.push(slot_id);
                 break;
+            };
+            while step.focus.is_some() && iter.peek().is_some_and(|prev| prev.focus.is_some()) {
+                if let Some(prev) = iter.next() {
+                    step = prev;
+                }
             }
-            idx -= 1;
-            while idx > 0
-                && steps.get(idx).is_some_and(|s| s.focus.is_some())
-                && steps.get(idx - 1).is_some_and(|s| s.focus.is_some())
-            {
-                idx -= 1;
-            }
-            if let Some(step) = steps.get_mut(idx) {
-                seek_parent(step, slot_id, ctx)?;
-            }
+            seek_parent(step, slot_id, ctx)?;
         }
     }
 
@@ -468,17 +460,11 @@ fn process_binary(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed>
             let lhs_node = process_ast(take(lhs), ctx)?;
             let rhs_node = process_ast(take(rhs), ctx)?;
             let mut seeking = Vec::new();
-            match op {
-                BinaryOp::Bind => {
-                    seeking.extend(rhs_node.seeking);
-                }
-                BinaryOp::Apply => {
-                    node.keep_array |= lhs_node.ast.keep_array || rhs_node.ast.keep_array;
-                }
-                _ => {
-                    seeking.extend(lhs_node.seeking);
-                    seeking.extend(rhs_node.seeking);
-                }
+            if op == BinaryOp::Apply {
+                node.keep_array |= lhs_node.ast.keep_array || rhs_node.ast.keep_array;
+            } else {
+                seeking.extend(lhs_node.seeking);
+                seeking.extend(rhs_node.seeking);
             }
             node.kind = AstKind::Binary(op, Box::new(lhs_node.ast), Box::new(rhs_node.ast));
             Ok(Processed { ast: node, seeking })
@@ -584,14 +570,7 @@ fn process_predicate(
     let predicate = process_ast(take(rhs), ctx)?;
     let mut unresolved = Vec::new();
     for slot_id in predicate.seeking {
-        let level = ctx.slot(slot_id).map_or(0, |s| s.level);
-        if level == 1 {
-            seek_parent(node, slot_id, ctx)?;
-        } else if level > 1 {
-            if let Some(slot) = ctx.slot_mut(slot_id) {
-                slot.level -= 1;
-            }
-        }
+        seek_parent(node, slot_id, ctx)?;
         if ctx.slot(slot_id).is_some_and(|s| s.level > 0) {
             unresolved.push(slot_id);
         }
@@ -617,6 +596,11 @@ fn process_predicate(
 
     if !unresolved.is_empty() {
         resolve_ancestry(&mut lhs_proc.ast, &mut lhs_proc.seeking, unresolved, ctx)?;
+    }
+
+    if !in_path && lhs_proc.ast.tuple {
+        lhs_proc.ast.stages = lhs_proc.ast.predicates.take();
+        lhs_proc.ast = Ast::new(AstKind::Path(vec![lhs_proc.ast]), char_index);
     }
 
     Ok(lhs_proc)
