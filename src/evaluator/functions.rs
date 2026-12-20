@@ -157,24 +157,11 @@ pub fn fn_append<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-    if args.is_empty() {
-        return Err(Error::T0410ArgumentNotValid(
-            context.char_index,
-            1,
-            context.name.to_string(),
-        ));
-    }
-    if args.len() < 2 {
-        return Err(Error::T0410ArgumentNotValid(
-            context.char_index,
-            2,
-            context.name.to_string(),
-        ));
-    }
-
-    let arg1 = args[0];
-    let arg2 = args[1];
+    let (arg1, arg2) = match args {
+        [arg1, arg2] => (*arg1, *arg2),
+        [] => bad_arg!(context, 1),
+        _ => bad_arg!(context, 2),
+    };
 
     if arg1.is_undefined() {
         return Ok(arg2);
@@ -184,30 +171,17 @@ pub fn fn_append<'a>(
         return Ok(arg1);
     }
 
-    let arg1_len = if arg1.is_array() { arg1.len() } else { 1 };
-    let arg2_len = if arg2.is_array() { arg2.len() } else { 1 };
-
     let flags = match arg1 {
         Value::Array(_, flags) => *flags,
         Value::Range(_) => ArrayFlags::empty(),
         _ => ArrayFlags::SEQUENCE,
     };
 
-    let result = Value::array_with_capacity(context.arena, arg1_len + arg2_len, flags);
+    let mut values = BumpVec::new_in(context.arena);
+    fn_append_internal(&mut values, arg1);
+    fn_append_internal(&mut values, arg2);
 
-    if arg1.is_array() {
-        arg1.members().for_each(|m| result.push(m));
-    } else {
-        result.push(arg1);
-    }
-
-    if arg2.is_array() {
-        arg2.members().for_each(|m| result.push(m));
-    } else {
-        result.push(arg2)
-    }
-
-    Ok(result)
+    Ok(Value::array_from(context.arena, values, flags))
 }
 
 pub fn fn_boolean<'a>(
@@ -216,13 +190,10 @@ pub fn fn_boolean<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = if let Some(&arg) = args.first() {
-        arg
-    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
-        context.input.get_member(0)
-    } else {
-        context.input
-    };
+    let arg = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| context.input.unwrap_wrapped());
     Ok(match arg {
         Value::Undefined => Value::undefined(),
         Value::Null => Value::bool(false),
@@ -246,9 +217,7 @@ pub fn fn_boolean<'a>(
         Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => {
             Value::bool(false)
         }
-        Value::Range(ref range) => {
-            Value::bool(!range.is_empty() && !(range.len() == 1 && range.start() == 0))
-        }
+        Value::Range(ref range) => Value::bool(range.len() != 1 || range.start() != 0),
     })
 }
 
@@ -380,10 +349,12 @@ pub fn fn_merge<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 1);
     max_args!(context, args, 1);
 
-    let mut array_of_objects = args[0];
+    let Some(&first) = args.first() else {
+        bad_arg!(context, 1);
+    };
+    let mut array_of_objects = first;
 
     if array_of_objects.is_undefined() {
         return Ok(Value::undefined());
@@ -1071,24 +1042,12 @@ pub fn fn_lookup<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-    if args.is_empty() {
-        return Err(Error::T0410ArgumentNotValid(
-            context.char_index,
-            1,
-            context.name.to_string(),
-        ));
-    }
-    if args.len() < 2 {
-        return Err(Error::T0410ArgumentNotValid(
-            context.char_index,
-            2,
-            context.name.to_string(),
-        ));
-    }
-    let input = args[0];
-    let key = args[1];
-    if input.is_undefined() || key.is_undefined() {
+    let (input, key) = match args {
+        [input, key] => (*input, *key),
+        [] => bad_arg!(context, 1),
+        _ => bad_arg!(context, 2),
+    };
+    if key.is_undefined() {
         return Ok(Value::undefined());
     }
     assert_arg!(key.is_string(), context, 2);
@@ -1099,10 +1058,13 @@ pub fn fn_count<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 1);
     max_args!(context, args, 1);
 
-    let count = match args[0] {
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
+
+    let count = match arg {
         Value::Array(a, _) => a.len() as f64,
         Value::Range(r) => r.len() as f64,
         Value::Undefined => 0.0,
@@ -1116,10 +1078,11 @@ pub fn fn_max<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 1);
     max_args!(context, args, 1);
 
-    let arg = args[0];
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     // $max(undefined) and $max([]) return undefined
     if arg.is_undefined() || (arg.is_array() && arg.is_empty()) {
@@ -1141,10 +1104,11 @@ pub fn fn_min<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 1);
     max_args!(context, args, 1);
 
-    let arg = args[0];
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     // $min(undefined) and $min([]) return undefined
     if arg.is_undefined() || (arg.is_array() && arg.is_empty()) {
@@ -1366,9 +1330,10 @@ pub fn single<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
-    min_args!(context, args, 1);
 
-    let arr = args[0];
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
     let func = if let Some(&func) = args.get(1) {
         assert_arg!(func.is_function(), context, 2);
         Some(func)
@@ -1518,9 +1483,10 @@ pub fn fn_reverse<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
-    min_args!(context, args, 1);
 
-    let arr = args[0];
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     if arr.is_undefined() {
         return Ok(Value::undefined());
@@ -1591,9 +1557,10 @@ pub fn fn_sort<'a, 'e>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
-    min_args!(context, args, 1);
 
-    let arr = args[0];
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
     let comparator = if let Some(&comp) = args.get(1) {
         assert_arg!(comp.is_function(), context, 2);
         Some(comp)
@@ -1648,11 +1615,7 @@ pub fn fn_sort<'a, 'e>(
         )?
     };
 
-    let flags = match arr {
-        Value::Array(_, flags) => *flags,
-        _ => ArrayFlags::empty(),
-    };
-    let result = Value::array_with_capacity(context.arena, sorted.len(), flags);
+    let result = Value::array_with_capacity(context.arena, sorted.len(), ArrayFlags::empty());
     sorted.iter().for_each(|member| result.push(member));
 
     Ok(result)
@@ -1671,19 +1634,19 @@ where
         F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
     {
         let mut merged = Vec::with_capacity(left.len() + right.len());
-        let mut left_index = 0;
-        let mut right_index = 0;
-        while left_index < left.len() && right_index < right.len() {
-            if comp(left[left_index], right[right_index])? {
-                merged.push(right[right_index]);
-                right_index += 1;
+        let mut left_iter = left.iter().copied().peekable();
+        let mut right_iter = right.iter().copied().peekable();
+        while let (Some(&l), Some(&r)) = (left_iter.peek(), right_iter.peek()) {
+            if comp(l, r)? {
+                merged.push(r);
+                right_iter.next();
             } else {
-                merged.push(left[left_index]);
-                left_index += 1;
+                merged.push(l);
+                left_iter.next();
             }
         }
-        merged.extend_from_slice(&left[left_index..]);
-        merged.extend_from_slice(&right[right_index..]);
+        merged.extend(left_iter);
+        merged.extend(right_iter);
         Ok(merged)
     }
 
@@ -1759,9 +1722,10 @@ pub fn fn_reduce<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 3);
-    min_args!(context, args, 1);
 
-    let sequence = args[0];
+    let Some(&sequence) = args.first() else {
+        bad_arg!(context, 1);
+    };
     let func = args.get(1).copied().unwrap_or_else(Value::undefined);
     assert_arg!(func.is_function(), context, 2);
 
@@ -1778,15 +1742,16 @@ pub fn fn_reduce<'a>(
 
     let init = args.get(2).copied().filter(|v| !v.is_undefined());
 
-    let (mut accumulator, mut index) = if init.is_none() && !sequence.is_empty() {
-        (sequence.get_member(0), 1)
-    } else {
-        (init.unwrap_or_else(Value::undefined), 0)
+    let mut members = sequence.members().enumerate();
+    let mut accumulator = match init {
+        Some(init) => init,
+        None => match members.next() {
+            Some((_, first)) => first,
+            None => return Ok(Value::undefined()),
+        },
     };
 
-    let len = sequence.len();
-    while index < len {
-        let value = sequence.get_member(index);
+    for (index, value) in members {
         let mut callback_args = Vec::with_capacity(arity.min(4));
         callback_args.push(accumulator);
         callback_args.push(value);
@@ -1799,7 +1764,6 @@ pub fn fn_reduce<'a>(
 
         let next = context.evaluate_function(func, &callback_args)?;
         accumulator = context.trampoline_evaluate_value(next)?;
-        index += 1;
     }
 
     Ok(accumulator)
@@ -2357,5 +2321,161 @@ mod simple_builtin_tests {
             let err = expr.evaluate(Some("{}"), None).unwrap_err();
             assert_eq!(err.code(), "T0410", "expected T0410 for {expr_src}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta, Value};
+
+    fn eval_ok<'a>(arena: &'a Bump, expr: &str, input: Option<&str>) -> &'a Value<'a> {
+        let parsed = JsonAta::new(expr, arena).expect("expression should parse");
+        parsed
+            .evaluate(input, None)
+            .expect("expression should evaluate")
+    }
+
+    fn eval_err(expr: &str, input: Option<&str>) -> Error {
+        let arena = Bump::new();
+        let parsed = JsonAta::new(expr, &arena).expect("expression should parse");
+        parsed
+            .evaluate(input, None)
+            .expect_err("expression should fail")
+    }
+
+    #[test]
+    fn append_preserves_array_and_range_flags_and_validates_args() {
+        let arena = Bump::new();
+
+        assert_eq!(
+            eval_ok(&arena, "$append([], 1)", None).serialize(false),
+            "[1]"
+        );
+        assert_eq!(
+            eval_ok(&arena, "$append([], [])", None).serialize(false),
+            "[]"
+        );
+
+        let single_range = JsonAta::new("$append($r, [])", &arena).expect("parse");
+        single_range.assign_var("r", Value::range(&arena, 1, 1));
+        assert_eq!(
+            single_range
+                .evaluate(None, None)
+                .expect("eval")
+                .serialize(false),
+            "[1]"
+        );
+
+        let multi_range = JsonAta::new("$append($r, 9)", &arena).expect("parse");
+        multi_range.assign_var("r", Value::range(&arena, 1, 3));
+        assert_eq!(
+            multi_range
+                .evaluate(None, None)
+                .expect("eval")
+                .serialize(false),
+            "[1,2,3,9]"
+        );
+
+        assert!(matches!(
+            eval_err("$append()", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 1, _)
+        ));
+        assert!(matches!(
+            eval_err("$append(1)", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+        assert!(matches!(
+            eval_err("$append(1, 2, 3)", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+    }
+
+    #[test]
+    fn boolean_handles_range_variants_and_implicit_context() {
+        let arena = Bump::new();
+
+        for (start, end, expected) in [(0, 0, false), (1, 1, true), (0, 1, true), (1, 3, true)] {
+            let expr = JsonAta::new("$boolean($r)", &arena).expect("parse");
+            expr.assign_var("r", Value::range(&arena, start, end));
+            assert_eq!(
+                expr.evaluate(None, None).expect("eval").as_bool(),
+                expected,
+                "for range {start}..{end}"
+            );
+        }
+
+        assert!(eval_ok(&arena, "$boolean()", Some(r#"{"k":1}"#)).as_bool());
+        assert!(!eval_ok(&arena, "$boolean()", Some("{}")).as_bool());
+        assert!(eval_ok(&arena, "$boolean()", Some("[1]")).as_bool());
+        assert!(!eval_ok(&arena, "$boolean()", Some("[]")).as_bool());
+        assert!(!eval_ok(&arena, "$not()", Some(r#"{"k":1}"#)).as_bool());
+        assert!(eval_ok(&arena, "$not()", Some("{}")).as_bool());
+    }
+
+    #[test]
+    fn lookup_validates_args_and_handles_undefined_key() {
+        let arena = Bump::new();
+
+        assert!(eval_ok(&arena, r#"$lookup({"a": 1}, missing)"#, Some("{}")).is_undefined());
+        assert!(eval_ok(&arena, r#"$lookup(missing, "a")"#, Some("{}")).is_undefined());
+
+        assert!(matches!(
+            eval_err("$lookup()", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 1, _)
+        ));
+        assert!(matches!(
+            eval_err(r#"$lookup({"a": 1})"#, Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+        assert!(matches!(
+            eval_err(r#"$lookup({"a": 1}, "a", "extra")"#, Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+        assert!(matches!(
+            eval_err("$lookup(missing, 123)", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+    }
+
+    #[test]
+    fn count_handles_range_and_required_arg_checks() {
+        let arena = Bump::new();
+
+        let count_range = JsonAta::new("$count($r)", &arena).expect("parse");
+        count_range.assign_var("r", Value::range(&arena, 1, 5));
+        assert_eq!(
+            count_range.evaluate(None, None).expect("eval").as_f64(),
+            5.0
+        );
+
+        for expr in [
+            "$count()",
+            "$max()",
+            "$min()",
+            "$merge()",
+            "$reverse()",
+            "$sort()",
+            "$single()",
+            "$reduce()",
+        ] {
+            assert!(
+                matches!(
+                    eval_err(expr, Some("{}")),
+                    Error::T0410ArgumentNotValid(_, 1, _)
+                ),
+                "expected T0410 arg 1 for {expr}"
+            );
+        }
+
+        assert_eq!(
+            eval_ok(&arena, "$reverse(42)", Some("{}")).serialize(false),
+            "[42]"
+        );
+        assert_eq!(
+            eval_err(r#"$merge([{"a": 1}, 2])"#, Some("{}")).code(),
+            "T0412"
+        );
     }
 }
