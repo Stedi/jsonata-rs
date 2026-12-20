@@ -127,6 +127,10 @@ impl<'a> Evaluator<'a> {
             } => self.evaluate_function(input, proc, args, is_partial, frame, None)?,
             AstKind::Wildcard => self.evaluate_wildcard(input)?,
             AstKind::Descendent => self.evaluate_descendants(input)?,
+            AstKind::Parent(ref ancestor) => ancestor
+                .as_deref()
+                .and_then(|label| frame.lookup(label))
+                .unwrap_or_else(Value::undefined),
             AstKind::Transform {
                 ref pattern,
                 ref update,
@@ -913,6 +917,9 @@ impl<'a> Evaluator<'a> {
                         if let Some(ref index_var) = step.index {
                             output_tuple
                                 .insert(index_var, Value::number(self.arena, binding_index as f64));
+                        }
+                        if let Some(ref ancestor_label) = step.ancestor {
+                            output_tuple.insert(ancestor_label, tuple.get_entry("@"));
                         }
                     }
                     result.push(output_tuple);

@@ -16,6 +16,7 @@ pub enum Error {
     S0202UnexpectedToken(usize, String, String),
     S0204UnknownOperator(usize, String),
     S0203ExpectedTokenBeforeEnd(usize, String),
+    S0207UnexpectedEnd(usize),
     S0208InvalidFunctionParam(usize, String),
     S0209InvalidPredicate(usize),
     S0210MultipleGroupBy(usize),
@@ -25,6 +26,7 @@ pub enum Error {
     S0214ExpectedVarRight(usize, String),
     S0215BindingAfterPredicates(usize),
     S0216BindingAfterSort(usize),
+    S0217InvalidParent(usize),
     S0301EmptyRegex(usize),
     S0302UnterminatedRegex(usize),
     // This variant is not present in the JS implementation
@@ -141,6 +143,7 @@ impl Error {
             Error::S0202UnexpectedToken(..) => "S0202",
             Error::S0203ExpectedTokenBeforeEnd(..) => "S0203",
             Error::S0204UnknownOperator(..) => "S0204",
+            Error::S0207UnexpectedEnd(..) => "S0207",
             Error::S0208InvalidFunctionParam(..) => "S0208",
             Error::S0209InvalidPredicate(..) => "S0209",
             Error::S0210MultipleGroupBy(..) => "S0210",
@@ -150,6 +153,7 @@ impl Error {
             Error::S0214ExpectedVarRight(..) => "S0214",
             Error::S0215BindingAfterPredicates(..) => "S0215",
             Error::S0216BindingAfterSort(..) => "S0216",
+            Error::S0217InvalidParent(..) => "S0217",
             Error::S0301EmptyRegex(..) => "S0301",
             Error::S0302UnterminatedRegex(..) => "S0302",
             Error::S0303InvalidRegex(..) => "S0303",
@@ -267,6 +271,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: Expected `{}` before end of expression", p, t),
             S0204UnknownOperator(ref p, ref t) =>
                 write!(f, "{}: Unknown operator: `{}`", p, t),
+            S0207UnexpectedEnd(ref p) =>
+                write!(f, "{}: Unexpected end of expression", p),
             S0208InvalidFunctionParam(ref p, ref k) =>
                 write!(f, "{}: Parameter `{}` of function definition must be a variable name (start with $)", p, k),
             S0209InvalidPredicate(ref p) =>
@@ -285,6 +291,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: A context variable binding must precede any predicates on a step", p),
             S0216BindingAfterSort(ref p) =>
                 write!(f, "{}: A context variable binding must precede the 'order-by' clause on a step", p),
+            S0217InvalidParent(ref p) =>
+                write!(f, "{}: The object representing the 'parent' cannot be derived from this expression", p),
             S0301EmptyRegex(ref p) =>
                 write!(f, "{}: Empty regular expressions are not allowed", p),
             S0302UnterminatedRegex(ref p) =>

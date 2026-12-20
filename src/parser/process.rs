@@ -1,217 +1,539 @@
-use crate::{Error, Result};
 use std::mem::take;
 
-use super::*;
+use crate::{Error, Result};
 
-impl Ast {
-    pub fn process(self) -> Result<Ast> {
-        process_ast(self)
+use super::ast::*;
+
+struct ParentSlot {
+    label: String,
+    level: usize,
+}
+
+#[derive(Default)]
+struct AncestryContext {
+    slots: Vec<ParentSlot>,
+    next_label: usize,
+}
+
+impl AncestryContext {
+    fn new_slot(&mut self) -> usize {
+        let idx = self.slots.len();
+        let label = format!("!{}", self.next_label);
+        self.next_label += 1;
+        self.slots.push(ParentSlot { label, level: 1 });
+        idx
+    }
+
+    fn slot(&self, id: usize) -> Option<&ParentSlot> {
+        self.slots.get(id)
+    }
+
+    fn slot_mut(&mut self, id: usize) -> Option<&mut ParentSlot> {
+        self.slots.get_mut(id)
     }
 }
 
-pub fn process_ast(node: Ast) -> Result<Ast> {
-    let mut node = node;
-    let keep_array = node.keep_array;
+struct Processed {
+    ast: Ast,
+    seeking: Vec<usize>,
+}
 
-    let mut result = match node.kind {
-        AstKind::Name(..) => process_name(node)?,
-        AstKind::Block(..) => process_block(node)?,
-        AstKind::Unary(..) => process_unary(node)?,
-        AstKind::Binary(..) => process_binary(node)?,
-        AstKind::GroupBy(ref mut lhs, ref mut rhs) => process_group_by(node.char_index, lhs, rhs)?,
-        AstKind::OrderBy(ref mut lhs, ref mut rhs) => process_order_by(node.char_index, lhs, rhs)?,
+impl Processed {
+    fn plain(ast: Ast) -> Self {
+        Self {
+            ast,
+            seeking: Vec::new(),
+        }
+    }
+}
+
+impl Ast {
+    pub fn process(self) -> Result<Self> {
+        let mut ctx = AncestryContext::default();
+        let mut processed = process_ast(self, &mut ctx)?;
+        if matches!(processed.ast.kind, AstKind::Parent(_)) || !processed.seeking.is_empty() {
+            return Err(Error::S0217InvalidParent(processed.ast.char_index));
+        }
+        resolve_parent_labels(&mut processed.ast, &ctx);
+        Ok(processed.ast)
+    }
+}
+
+fn seek_parent(node: &mut Ast, slot_id: usize, ctx: &mut AncestryContext) -> Result<()> {
+    match node.kind {
+        AstKind::Name(_) | AstKind::Wildcard => {
+            let level = {
+                let Some(slot) = ctx.slot_mut(slot_id) else {
+                    return Err(Error::S0217InvalidParent(node.char_index));
+                };
+                slot.level = slot.level.saturating_sub(1);
+                slot.level
+            };
+            if level == 0 {
+                if let Some(ref existing_label) = node.ancestor {
+                    let existing = existing_label.clone();
+                    if let Some(slot) = ctx.slot_mut(slot_id) {
+                        slot.label = existing;
+                    }
+                } else if let Some(slot) = ctx.slot(slot_id) {
+                    node.ancestor = Some(slot.label.clone());
+                }
+                node.tuple = true;
+            }
+            Ok(())
+        }
+        AstKind::Parent(_) => {
+            if let Some(slot) = ctx.slot_mut(slot_id) {
+                slot.level += 1;
+            }
+            Ok(())
+        }
+        AstKind::Block(ref mut exprs) => {
+            if let Some(last) = exprs.last_mut() {
+                node.tuple = true;
+                seek_parent(last, slot_id, ctx)?;
+            }
+            Ok(())
+        }
+        AstKind::Path(ref mut steps) => {
+            node.tuple = true;
+            let mut idx = steps.len();
+            while idx > 0 {
+                idx -= 1;
+                if let Some(step) = steps.get_mut(idx) {
+                    seek_parent(step, slot_id, ctx)?;
+                }
+                if ctx.slot(slot_id).is_none_or(|s| s.level == 0) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        _ => Err(Error::S0217InvalidParent(node.char_index)),
+    }
+}
+
+fn resolve_ancestry(
+    path: &mut Ast,
+    path_seeking: &mut Vec<usize>,
+    slots: Vec<usize>,
+    ctx: &mut AncestryContext,
+) -> Result<()> {
+    let AstKind::Path(ref mut steps) = path.kind else {
+        path_seeking.extend(slots);
+        return Ok(());
+    };
+
+    for slot_id in slots {
+        let mut idx = steps.len().saturating_sub(1);
+        while ctx.slot(slot_id).is_some_and(|s| s.level > 0) {
+            if idx == 0 {
+                path_seeking.push(slot_id);
+                break;
+            }
+            idx -= 1;
+            while idx > 0
+                && steps.get(idx).is_some_and(|s| s.focus.is_some())
+                && steps.get(idx - 1).is_some_and(|s| s.focus.is_some())
+            {
+                idx -= 1;
+            }
+            if let Some(step) = steps.get_mut(idx) {
+                seek_parent(step, slot_id, ctx)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_parent_labels(node: &mut Ast, ctx: &AncestryContext) {
+    if let AstKind::Parent(ref mut label) = node.kind {
+        if let Some(slot_id) = label
+            .as_deref()
+            .and_then(|s| s.strip_prefix('!'))
+            .and_then(|id| id.parse::<usize>().ok())
+        {
+            if let Some(slot) = ctx.slot(slot_id) {
+                *label = Some(slot.label.clone());
+            }
+        }
+    }
+
+    if let Some((_, ref mut pairs)) = node.group_by {
+        for (k, v) in pairs {
+            resolve_parent_labels(k, ctx);
+            resolve_parent_labels(v, ctx);
+        }
+    }
+    if let Some(ref mut preds) = node.predicates {
+        for p in preds {
+            resolve_parent_labels(p, ctx);
+        }
+    }
+    if let Some(ref mut stages) = node.stages {
+        for s in stages {
+            resolve_parent_labels(s, ctx);
+        }
+    }
+
+    match node.kind {
+        AstKind::Block(ref mut exprs) | AstKind::Path(ref mut exprs) => {
+            for e in exprs {
+                resolve_parent_labels(e, ctx);
+            }
+        }
+        AstKind::Unary(UnaryOp::Minus(ref mut inner)) | AstKind::Filter(ref mut inner) => {
+            resolve_parent_labels(inner, ctx);
+        }
+        AstKind::Unary(UnaryOp::ArrayConstructor(ref mut exprs)) => {
+            for e in exprs {
+                resolve_parent_labels(e, ctx);
+            }
+        }
+        AstKind::Unary(UnaryOp::ObjectConstructor(ref mut pairs)) => {
+            for (k, v) in pairs {
+                resolve_parent_labels(k, ctx);
+                resolve_parent_labels(v, ctx);
+            }
+        }
+        AstKind::Binary(_, ref mut lhs, ref mut rhs) => {
+            resolve_parent_labels(lhs, ctx);
+            resolve_parent_labels(rhs, ctx);
+        }
+        AstKind::GroupBy(ref mut lhs, ref mut pairs) => {
+            resolve_parent_labels(lhs, ctx);
+            for (k, v) in pairs {
+                resolve_parent_labels(k, ctx);
+                resolve_parent_labels(v, ctx);
+            }
+        }
+        AstKind::OrderBy(ref mut lhs, ref mut terms) => {
+            resolve_parent_labels(lhs, ctx);
+            for (expr, _) in terms {
+                resolve_parent_labels(expr, ctx);
+            }
+        }
+        AstKind::Sort(ref mut terms) => {
+            for (expr, _) in terms {
+                resolve_parent_labels(expr, ctx);
+            }
+        }
         AstKind::Function {
             ref mut proc,
             ref mut args,
             ..
         } => {
-            process_function(proc, args)?;
-            node
+            resolve_parent_labels(proc, ctx);
+            for arg in args {
+                resolve_parent_labels(arg, ctx);
+            }
         }
         AstKind::Lambda { ref mut body, .. } => {
-            process_lambda(body)?;
-            node
+            resolve_parent_labels(body, ctx);
         }
-        AstKind::Ternary { .. } => process_ternary(node)?,
-        AstKind::Transform { .. } => process_transform(node)?,
-        AstKind::Parent => unimplemented!("Parent not yet implemented"),
-        _ => node,
+        AstKind::Ternary {
+            ref mut cond,
+            ref mut truthy,
+            ref mut falsy,
+        } => {
+            resolve_parent_labels(cond, ctx);
+            resolve_parent_labels(truthy, ctx);
+            if let Some(ref mut f) = falsy {
+                resolve_parent_labels(f, ctx);
+            }
+        }
+        AstKind::Transform {
+            ref mut pattern,
+            ref mut update,
+            ref mut delete,
+        } => {
+            resolve_parent_labels(pattern, ctx);
+            resolve_parent_labels(update, ctx);
+            if let Some(ref mut d) = delete {
+                resolve_parent_labels(d, ctx);
+            }
+        }
+        AstKind::Empty
+        | AstKind::Null
+        | AstKind::Bool(_)
+        | AstKind::String(_)
+        | AstKind::Number(_)
+        | AstKind::Regex(_)
+        | AstKind::Name(_)
+        | AstKind::Var(_)
+        | AstKind::Wildcard
+        | AstKind::Descendent
+        | AstKind::Parent(_)
+        | AstKind::PartialArg
+        | AstKind::Index(_) => {}
+    }
+}
+
+fn process_ast(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
+    let keep_array = node.keep_array;
+
+    let mut result = match node.kind {
+        AstKind::Name(..) => Processed::plain(process_name(node)),
+        AstKind::Block(..) => process_block(node, ctx)?,
+        AstKind::Unary(..) => process_unary(node, ctx)?,
+        AstKind::Binary(..) => process_binary(node, ctx)?,
+        AstKind::GroupBy(ref mut lhs, ref mut rhs) => {
+            process_group_by(node.char_index, lhs, rhs, ctx)?
+        }
+        AstKind::OrderBy(ref mut lhs, ref mut rhs) => {
+            process_order_by(node.char_index, lhs, rhs, ctx)?
+        }
+        AstKind::Function { .. } => process_function(node, ctx)?,
+        AstKind::Lambda { ref mut body, .. } => {
+            process_lambda(body, ctx)?;
+            Processed::plain(node)
+        }
+        AstKind::Ternary { .. } => process_ternary(node, ctx)?,
+        AstKind::Transform { .. } => process_transform(node, ctx)?,
+        AstKind::Parent(ref mut label) => {
+            let slot_id = ctx.new_slot();
+            *label = Some(format!("!{slot_id}"));
+            Processed {
+                ast: node,
+                seeking: vec![slot_id],
+            }
+        }
+        _ => Processed::plain(node),
     };
 
     if keep_array {
-        result.keep_array = true;
+        result.ast.keep_array = true;
     }
 
     Ok(result)
 }
 
-// Turn a Name into a Path with a single step
-fn process_name(node: Ast) -> Result<Ast> {
+fn process_name(node: Ast) -> Ast {
     let char_index = node.char_index;
     let keep_singleton_array = node.keep_array;
     let mut result = Ast::new(AstKind::Path(vec![node]), char_index);
     result.keep_singleton_array = keep_singleton_array;
-    Ok(result)
+    result
 }
 
-// Process each expression in a block
-fn process_block(node: Ast) -> Result<Ast> {
-    let mut node = node;
-    if let AstKind::Block(ref mut exprs) = node.kind {
-        for expr in exprs {
-            *expr = process_ast(take(expr))?;
-        }
+fn block_expression(block: &mut Ast, seeking: &mut Vec<usize>, part: Processed) -> Ast {
+    seeking.extend(part.seeking);
+    let first_is_cons = matches!(
+        part.ast.kind,
+        AstKind::Path(ref steps) if steps.first().is_some_and(|s| s.cons_array)
+    );
+    if part.ast.cons_array || first_is_cons {
+        block.cons_array = true;
     }
-    Ok(node)
+    part.ast
 }
 
-fn process_ternary(node: Ast) -> Result<Ast> {
-    let mut node = node;
-    if let AstKind::Ternary {
+fn process_block(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
+    let exprs = if let AstKind::Block(ref mut exprs) = node.kind {
+        take(exprs)
+    } else {
+        unreachable!()
+    };
+    let mut seeking = Vec::new();
+    let mut processed = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        let p = process_ast(expr, ctx)?;
+        processed.push(block_expression(&mut node, &mut seeking, p));
+    }
+    node.kind = AstKind::Block(processed);
+    Ok(Processed { ast: node, seeking })
+}
+
+fn process_ternary(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
+    let (cond, truthy, falsy) = if let AstKind::Ternary {
         ref mut cond,
         ref mut truthy,
         ref mut falsy,
     } = node.kind
     {
-        **cond = process_ast(take(cond))?;
-        **truthy = process_ast(take(truthy))?;
-        if let Some(ref mut falsy) = falsy {
-            **falsy = process_ast(take(falsy))?;
-        }
+        (take(cond), take(truthy), falsy.take())
     } else {
         unreachable!()
-    }
+    };
 
-    Ok(node)
+    let mut seeking = Vec::new();
+    let cond = process_ast(*cond, ctx)?;
+    seeking.extend(cond.seeking);
+    let truthy = process_ast(*truthy, ctx)?;
+    seeking.extend(truthy.seeking);
+    let falsy = match falsy {
+        Some(f) => {
+            let f = process_ast(*f, ctx)?;
+            seeking.extend(f.seeking);
+            Some(Box::new(f.ast))
+        }
+        None => None,
+    };
+
+    node.kind = AstKind::Ternary {
+        cond: Box::new(cond.ast),
+        truthy: Box::new(truthy.ast),
+        falsy,
+    };
+    Ok(Processed { ast: node, seeking })
 }
 
-fn process_transform(node: Ast) -> Result<Ast> {
-    let mut node = node;
+fn process_transform(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
     if let AstKind::Transform {
         ref mut pattern,
         ref mut update,
         ref mut delete,
     } = node.kind
     {
-        **pattern = process_ast(take(pattern))?;
-        **update = process_ast(take(update))?;
+        **pattern = process_ast(take(pattern), ctx)?.ast;
+        **update = process_ast(take(update), ctx)?.ast;
         if let Some(ref mut delete) = delete {
-            **delete = process_ast(take(delete))?;
+            **delete = process_ast(take(delete), ctx)?.ast;
         }
     }
-
-    Ok(node)
+    Ok(Processed::plain(node))
 }
 
-fn process_unary(node: Ast) -> Result<Ast> {
-    let mut node = node;
-
+fn process_unary(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
     match node.kind {
-        // Pre-process negative numbers
         AstKind::Unary(UnaryOp::Minus(value)) => {
-            let mut result = process_ast(*value)?;
-            match result.kind {
+            let mut result = process_ast(*value, ctx)?;
+            match result.ast.kind {
                 AstKind::Number(ref mut v) => {
                     *v = -*v;
                     Ok(result)
                 }
-                _ => Ok(Ast::new(
-                    AstKind::Unary(UnaryOp::Minus(Box::new(result))),
-                    node.char_index,
-                )),
+                _ => {
+                    let out = Ast::new(
+                        AstKind::Unary(UnaryOp::Minus(Box::new(result.ast))),
+                        node.char_index,
+                    );
+                    Ok(Processed {
+                        ast: out,
+                        seeking: result.seeking,
+                    })
+                }
             }
         }
 
-        // Process all of the expressions in an array constructor
         AstKind::Unary(UnaryOp::ArrayConstructor(ref mut exprs)) => {
-            for expr in exprs {
-                *expr = process_ast(take(expr))?;
+            let raw = take(exprs);
+            let mut seeking = Vec::new();
+            let mut processed = Vec::with_capacity(raw.len());
+            for expr in raw {
+                let p = process_ast(expr, ctx)?;
+                seeking.extend(p.seeking);
+                processed.push(p.ast);
             }
-            Ok(node)
+            node.kind = AstKind::Unary(UnaryOp::ArrayConstructor(processed));
+            Ok(Processed { ast: node, seeking })
         }
 
-        // Process all the keys and values in an object constructor
         AstKind::Unary(UnaryOp::ObjectConstructor(ref mut object)) => {
-            for pair in object {
-                let key = take(&mut pair.0);
-                let value = take(&mut pair.1);
-                *pair = (process_ast(key)?, process_ast(value)?);
+            let raw = take(object);
+            let mut seeking = Vec::new();
+            let mut processed = Vec::with_capacity(raw.len());
+            for (k, v) in raw {
+                let k = process_ast(k, ctx)?;
+                seeking.extend(k.seeking);
+                let v = process_ast(v, ctx)?;
+                seeking.extend(v.seeking);
+                processed.push((k.ast, v.ast));
             }
-            Ok(node)
+            node.kind = AstKind::Unary(UnaryOp::ObjectConstructor(processed));
+            Ok(Processed { ast: node, seeking })
         }
 
         _ => unreachable!(),
     }
 }
 
-fn process_binary(node: Ast) -> Result<Ast> {
-    let mut node = node;
-
+fn process_binary(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
     match node.kind {
         AstKind::Binary(BinaryOp::Map, ref mut lhs, ref mut rhs) => {
-            process_path(node.char_index, lhs, rhs)
+            process_path(node.char_index, lhs, rhs, ctx)
         }
         AstKind::Binary(BinaryOp::Predicate, ref mut lhs, ref mut rhs) => {
-            process_predicate(node.char_index, lhs, rhs)
+            process_predicate(node.char_index, lhs, rhs, ctx)
         }
         AstKind::Binary(BinaryOp::FocusBind, ref mut lhs, ref mut rhs) => {
-            process_focus_bind(node.char_index, node.keep_array, lhs, rhs)
+            process_focus_bind(node.char_index, node.keep_array, lhs, rhs, ctx)
         }
         AstKind::Binary(BinaryOp::IndexBind, ref mut lhs, ref mut rhs) => {
-            process_index_bind(node.char_index, lhs, rhs)
+            process_index_bind(node.char_index, lhs, rhs, ctx)
         }
         AstKind::Binary(ref op, ref mut lhs, ref mut rhs) => {
-            **lhs = process_ast(take(lhs))?;
-            **rhs = process_ast(take(rhs))?;
-            if *op == BinaryOp::Apply {
-                node.keep_array |= lhs.keep_array || rhs.keep_array;
+            let op = op.clone();
+            let lhs_node = process_ast(take(lhs), ctx)?;
+            let rhs_node = process_ast(take(rhs), ctx)?;
+            let mut seeking = Vec::new();
+            match op {
+                BinaryOp::Bind => {
+                    seeking.extend(rhs_node.seeking);
+                }
+                BinaryOp::Apply => {
+                    node.keep_array |= lhs_node.ast.keep_array || rhs_node.ast.keep_array;
+                }
+                _ => {
+                    seeking.extend(lhs_node.seeking);
+                    seeking.extend(rhs_node.seeking);
+                }
             }
-            Ok(node)
+            node.kind = AstKind::Binary(op, Box::new(lhs_node.ast), Box::new(rhs_node.ast));
+            Ok(Processed { ast: node, seeking })
         }
         _ => unreachable!(),
     }
 }
 
-fn process_path(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut Box<Ast>) -> Result<Ast> {
-    let left_step = process_ast(take(lhs))?;
-    let mut rest = process_ast(take(rhs))?;
+fn process_path(
+    char_index: usize,
+    lhs: &mut Box<Ast>,
+    rhs: &mut Box<Ast>,
+    ctx: &mut AncestryContext,
+) -> Result<Processed> {
+    let left_step = process_ast(take(lhs), ctx)?;
+    let mut rest = process_ast(take(rhs), ctx)?;
+    let mut seeking = Vec::new();
 
-    // If the left_step is a path itself, start with that. Otherwise, start a new path
-    let mut result = if matches!(left_step.kind, AstKind::Path(_)) {
-        left_step
-    } else {
-        Ast::new(AstKind::Path(vec![left_step]), char_index)
-    };
-
-    // TODO: If the lhs is a Parent (parser.js:997)
-    // TODO: If the rhs is a Function (parser.js:1001)
+    let mut result =
+        if matches!(left_step.ast.kind, AstKind::Path(_)) && left_step.ast.group_by.is_some() {
+            let mut block = Ast::new(AstKind::Block(Vec::new()), left_step.ast.char_index);
+            let wrapped = block_expression(&mut block, &mut seeking, left_step);
+            block.kind = AstKind::Block(vec![wrapped]);
+            Ast::new(AstKind::Path(vec![block]), char_index)
+        } else if matches!(left_step.ast.kind, AstKind::Path(_)) {
+            seeking.extend(left_step.seeking);
+            left_step.ast
+        } else {
+            if matches!(left_step.ast.kind, AstKind::Parent(_)) {
+                seeking.extend(left_step.seeking);
+            }
+            Ast::new(AstKind::Path(vec![left_step.ast]), char_index)
+        };
 
     if let AstKind::Path(ref mut steps) = result.kind {
-        if let AstKind::Path(ref mut rest_steps) = rest.kind {
-            // If the rest is a path, merge in the steps
+        if let AstKind::Path(ref mut rest_steps) = rest.ast.kind {
             steps.append(rest_steps);
         } else {
-            // If there are predicates on the rest, they become stages of the step
-            rest.stages = rest.predicates.take();
-            steps.push(rest);
+            rest.ast.stages = rest.ast.predicates.take();
+            steps.push(rest.ast);
         }
 
         let mut keep_singleton_array = false;
-        let last_index = steps.len() - 1;
+        let last_index = steps.len().saturating_sub(1);
 
         for (step_index, step) in steps.iter_mut().enumerate() {
             match step.kind {
-                // Steps can't be literal values other than strings
                 AstKind::Number(..) | AstKind::Bool(..) | AstKind::Null => {
                     return Err(Error::S0213InvalidStep(step.char_index, "TODO".to_string()));
                 }
 
-                // Steps that are string literals should become Names
                 AstKind::String(ref s) => {
                     step.kind = AstKind::Name(s.clone());
                 }
 
-                // If the first or last step is an array constructor, it shouldn't be flattened
                 AstKind::Unary(UnaryOp::ArrayConstructor(..))
                     if step_index == 0 || step_index == last_index =>
                 {
@@ -221,41 +543,62 @@ fn process_path(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut Box<Ast>) -> Re
                 _ => (),
             }
 
-            // Any step that signals keeping a singleton array should be plagged on the path
             keep_singleton_array = keep_singleton_array || step.keep_array;
         }
 
         result.keep_singleton_array = keep_singleton_array;
     }
 
-    Ok(result)
+    resolve_ancestry(&mut result, &mut seeking, rest.seeking, ctx)?;
+
+    Ok(Processed {
+        ast: result,
+        seeking,
+    })
 }
 
-fn process_predicate(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut Box<Ast>) -> Result<Ast> {
-    let mut result = process_ast(take(lhs))?;
+fn process_predicate(
+    char_index: usize,
+    lhs: &mut Box<Ast>,
+    rhs: &mut Box<Ast>,
+    ctx: &mut AncestryContext,
+) -> Result<Processed> {
+    let mut lhs_proc = process_ast(take(lhs), ctx)?;
     let mut in_path = false;
 
-    let node = if let AstKind::Path(ref mut steps) = result.kind {
+    let node = if let AstKind::Path(ref mut steps) = lhs_proc.ast.kind {
         in_path = true;
-        let last_index = steps.len() - 1;
-        &mut steps[last_index]
+        if let Some(last) = steps.last_mut() {
+            last
+        } else {
+            &mut lhs_proc.ast
+        }
     } else {
-        &mut result
+        &mut lhs_proc.ast
     };
 
-    // Predicates can't follow group-by
     if node.group_by.is_some() {
         return Err(Error::S0209InvalidPredicate(char_index));
     }
 
-    let filter = Ast::new(
-        AstKind::Filter(Box::new(process_ast(take(rhs))?)),
-        char_index,
-    );
+    let predicate = process_ast(take(rhs), ctx)?;
+    let mut unresolved = Vec::new();
+    for slot_id in predicate.seeking {
+        let level = ctx.slot(slot_id).map_or(0, |s| s.level);
+        if level == 1 {
+            seek_parent(node, slot_id, ctx)?;
+        } else if level > 1 {
+            if let Some(slot) = ctx.slot_mut(slot_id) {
+                slot.level -= 1;
+            }
+        }
+        if ctx.slot(slot_id).is_some_and(|s| s.level > 0) {
+            unresolved.push(slot_id);
+        }
+    }
 
-    // TODO: seekingParent (parser.js:1074)
+    let filter = Ast::new(AstKind::Filter(Box::new(predicate.ast)), char_index);
 
-    // Add the filter to the node. If it's a step in a path, it goes in stages, otherwise in predicates
     if in_path {
         match node.stages {
             None => node.stages = Some(vec![filter]),
@@ -272,7 +615,11 @@ fn process_predicate(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut Box<Ast>) 
         }
     }
 
-    Ok(result)
+    if !unresolved.is_empty() {
+        resolve_ancestry(&mut lhs_proc.ast, &mut lhs_proc.seeking, unresolved, ctx)?;
+    }
+
+    Ok(lhs_proc)
 }
 
 fn process_focus_bind(
@@ -280,14 +627,17 @@ fn process_focus_bind(
     keep_array: bool,
     lhs: &mut Box<Ast>,
     rhs: &mut Box<Ast>,
-) -> Result<Ast> {
-    let mut result = process_ast(take(lhs))?;
-    let step = if let AstKind::Path(ref mut steps) = result.kind {
-        // Left hand side was a path, so we want to operate on the last step
-        let last_index = steps.len() - 1;
-        &mut steps[last_index]
+    ctx: &mut AncestryContext,
+) -> Result<Processed> {
+    let mut result = process_ast(take(lhs), ctx)?;
+    let step = if let AstKind::Path(ref mut steps) = result.ast.kind {
+        if let Some(last) = steps.last_mut() {
+            last
+        } else {
+            &mut result.ast
+        }
     } else {
-        &mut result
+        &mut result.ast
     };
 
     if step.stages.is_some() || step.predicates.is_some() {
@@ -307,28 +657,34 @@ fn process_focus_bind(
     } else {
         unreachable!()
     };
-    step.focus = Some(focus);
 
+    step.focus = Some(focus);
     step.tuple = true;
 
     Ok(result)
 }
 
-fn process_index_bind(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut Box<Ast>) -> Result<Ast> {
-    let mut result = process_ast(take(lhs))?;
+fn process_index_bind(
+    char_index: usize,
+    lhs: &mut Box<Ast>,
+    rhs: &mut Box<Ast>,
+    ctx: &mut AncestryContext,
+) -> Result<Processed> {
+    let mut result = process_ast(take(lhs), ctx)?;
     let mut is_path = false;
 
-    let step = if let AstKind::Path(ref mut steps) = result.kind {
-        // Left hand side was a path, so we want to operate on the last step
+    let step = if let AstKind::Path(ref mut steps) = result.ast.kind {
         is_path = true;
-        let last_index = steps.len() - 1;
-        &mut steps[last_index]
-    } else {
-        // Convert predicates to stages as this will become the first step in a new path
-        if result.predicates.is_some() {
-            result.stages = result.predicates.take();
+        if let Some(last) = steps.last_mut() {
+            last
+        } else {
+            &mut result.ast
         }
-        &mut result
+    } else {
+        if result.ast.predicates.is_some() {
+            result.ast.stages = result.ast.predicates.take();
+        }
+        &mut result.ast
     };
 
     step.tuple = true;
@@ -347,76 +703,121 @@ fn process_index_bind(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut Box<Ast>)
         }
     }
 
-    // Turn it into a path
     Ok(if !is_path {
-        Ast::new(AstKind::Path(vec![result]), char_index)
+        Processed {
+            ast: Ast::new(AstKind::Path(vec![result.ast]), char_index),
+            seeking: result.seeking,
+        }
     } else {
         result
     })
 }
 
-fn process_group_by(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut Object) -> Result<Ast> {
-    let mut result = process_ast(take(lhs))?;
+fn process_group_by(
+    char_index: usize,
+    lhs: &mut Box<Ast>,
+    rhs: &mut Object,
+    ctx: &mut AncestryContext,
+) -> Result<Processed> {
+    let mut result = process_ast(take(lhs), ctx)?;
 
-    // Can only have a single grouping expression
-    if result.group_by.is_some() {
+    if result.ast.group_by.is_some() {
         return Err(Error::S0210MultipleGroupBy(char_index));
     }
 
-    // Process all the key, value pairs
     for pair in rhs.iter_mut() {
         let key = take(&mut pair.0);
         let value = take(&mut pair.1);
-        *pair = (process_ast(key)?, process_ast(value)?);
+        *pair = (process_ast(key, ctx)?.ast, process_ast(value, ctx)?.ast);
     }
 
-    result.group_by = Some((char_index, take(rhs)));
+    result.ast.group_by = Some((char_index, take(rhs)));
 
     Ok(result)
 }
 
-fn process_order_by(char_index: usize, lhs: &mut Box<Ast>, rhs: &mut SortTerms) -> Result<Ast> {
-    let lhs = process_ast(take(lhs))?;
+fn process_order_by(
+    char_index: usize,
+    lhs: &mut Box<Ast>,
+    rhs: &mut SortTerms,
+    ctx: &mut AncestryContext,
+) -> Result<Processed> {
+    let lhs = process_ast(take(lhs), ctx)?;
+    let mut seeking = lhs.seeking;
 
-    // If the left hand side is not a path, make it one
-    let mut result = if matches!(lhs.kind, AstKind::Path(_)) {
-        lhs
+    let mut result = if matches!(lhs.ast.kind, AstKind::Path(_)) {
+        lhs.ast
     } else {
-        Ast::new(AstKind::Path(vec![lhs]), char_index)
+        Ast::new(AstKind::Path(vec![lhs.ast]), char_index)
     };
 
-    // Process all the sort terms
-    for pair in rhs.iter_mut() {
-        *pair = (process_ast(take(&mut pair.0))?, pair.1);
+    let mut sort_seeking = Vec::new();
+    let mut processed_terms = Vec::with_capacity(rhs.len());
+    for (expr, descending) in take(rhs) {
+        let processed = process_ast(expr, ctx)?;
+        sort_seeking.extend(processed.seeking);
+        processed_terms.push((processed.ast, descending));
     }
+    let sort_step = Ast::new(AstKind::Sort(processed_terms), char_index);
 
     if let AstKind::Path(ref mut steps) = result.kind {
-        steps.push(Ast::new(AstKind::Sort(take(rhs)), char_index));
+        steps.push(sort_step);
     }
 
-    Ok(result)
+    resolve_ancestry(&mut result, &mut seeking, sort_seeking, ctx)?;
+
+    Ok(Processed {
+        ast: result,
+        seeking,
+    })
 }
 
-fn process_function(proc: &mut Box<Ast>, args: &mut [Ast]) -> Result<()> {
-    **proc = process_ast(take(&mut *proc))?;
-    for arg in args.iter_mut() {
-        *arg = process_ast(take(arg))?;
+fn process_function(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
+    let (name, proc, args, is_partial) = if let AstKind::Function {
+        ref mut name,
+        ref mut proc,
+        ref mut args,
+        is_partial,
+    } = node.kind
+    {
+        (take(name), take(proc), take(args), is_partial)
+    } else {
+        unreachable!()
+    };
+
+    let mut seeking = Vec::new();
+    let mut processed_args = Vec::with_capacity(args.len());
+    for arg in args {
+        let p = process_ast(arg, ctx)?;
+        seeking.extend(p.seeking);
+        processed_args.push(p.ast);
     }
-    Ok(())
+    let processed_proc = process_ast(*proc, ctx)?;
+
+    node.kind = AstKind::Function {
+        name,
+        proc: Box::new(processed_proc.ast),
+        args: processed_args,
+        is_partial,
+    };
+    Ok(Processed { ast: node, seeking })
 }
 
-fn process_lambda(body: &mut Box<Ast>) -> Result<()> {
-    let new_body = process_ast(take(body))?;
+fn process_lambda(body: &mut Box<Ast>, ctx: &mut AncestryContext) -> Result<()> {
+    let new_body = process_ast(take(body), ctx)?.ast;
     let new_body = tail_call_optimize(new_body)?;
     **body = new_body;
     Ok(())
 }
 
 fn tail_call_optimize(mut expr: Ast) -> Result<Ast> {
+    if expr.predicates.is_some() || expr.group_by.is_some() || expr.keep_array {
+        return Ok(expr);
+    }
     match &mut expr.kind {
         AstKind::Function {
             is_partial: false, ..
-        } if expr.predicates.is_none() => {
+        } => {
             let char_index = expr.char_index;
             let thunk = Ast::new(
                 AstKind::Lambda {
@@ -439,20 +840,11 @@ fn tail_call_optimize(mut expr: Ast) -> Result<Ast> {
             Ok(expr)
         }
         AstKind::Block(statements) => {
-            let length = statements.len();
-            if length > 0 {
-                statements[length - 1] = tail_call_optimize(take(&mut statements[length - 1]))?;
+            if let Some(last) = statements.last_mut() {
+                *last = tail_call_optimize(take(last))?;
             }
             Ok(expr)
         }
         _ => Ok(expr),
     }
 }
-
-/*
-    keep_array is used on individual nodes
-    keep_singleton_array is used on Paths
-    cons_array is for special handling of paths that start or end with an array constructor
-    predicates is used on individual nodes
-    stages are used in steps in a Path
-*/

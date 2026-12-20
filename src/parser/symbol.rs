@@ -51,7 +51,7 @@ impl Symbol for Token {
             )),
             TokenKind::Asterisk => Ok(Ast::new(AstKind::Wildcard, self.char_index)),
             TokenKind::Descendent => Ok(Ast::new(AstKind::Descendent, self.char_index)),
-            TokenKind::PercentSign => Ok(Ast::new(AstKind::Parent, self.char_index)),
+            TokenKind::PercentSign => Ok(Ast::new(AstKind::Parent(None), self.char_index)),
 
             // Block of expressions
             TokenKind::LeftParen => {
@@ -138,6 +138,8 @@ impl Symbol for Token {
                     self.char_index,
                 ))
             }
+
+            TokenKind::End => Err(Error::S0207UnexpectedEnd(self.char_index)),
 
             _ => Err(Error::S0211InvalidUnary(
                 self.char_index,
