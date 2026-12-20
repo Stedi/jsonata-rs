@@ -1,0 +1,6 @@
+[
+  { "expr": "$each({'a':'abc'}, function($v, $k, $obj){ $uppercase($lookup($obj, $k)) })", "result": "ABC" },
+  { "expr": "$map(['a','b'], $uppercase)", "result": ["A", "B"] },
+  { "expr": "$filter(['', 'yes'], $length)", "result": "yes" },
+  { "expr": "$each({'a':'ab'}, $length)", "result": 2 }
+]
