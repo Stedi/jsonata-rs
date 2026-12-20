@@ -1,0 +1,543 @@
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use std::collections::HashMap;
+
+use super::{numbers, picture, Date, Field, Part, Presentation, DAYS, MONTHS};
+use crate::{Error, Result};
+
+pub fn to_millis(text: &str, pattern: Option<&str>) -> Result<Option<i64>> {
+    let Some(pattern) = pattern else {
+        return iso(text)
+            .map(Some)
+            .ok_or_else(|| Error::D3110InvalidTimestamp(text.into()));
+    };
+    // Bound the matching table as in JSONata. Always validate the entire
+    // picture first, even when a match is impossible.
+    let length = text.encode_utf16().count();
+    let limit = length.min(1_000_000 / (length + 1));
+    let parts = picture(pattern, limit)?;
+    if parts.is_empty() || parts.len() > limit {
+        return Ok(None);
+    }
+    if parts
+        .iter()
+        .any(|p| matches!(p, Part::Literal(s) if s.encode_utf16().count() > length))
+    {
+        return Ok(None);
+    }
+    let text = canonical(text);
+    let Some(fields) = match_picture(&parts, &text) else {
+        return Ok(None);
+    };
+    timestamp(fields)
+}
+
+fn iso(text: &str) -> Option<i64> {
+    if text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit()) {
+        let date = NaiveDate::from_ymd_opt(text.parse().ok()?, 1, 1)?;
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
+    }
+    if text.len() == 7 || text.len() == 10 {
+        let full = if text.len() == 7 {
+            format!("{text}-01")
+        } else {
+            text.to_owned()
+        };
+        let date = NaiveDate::parse_from_str(&full, "%Y-%m-%d").ok()?;
+        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
+    }
+    if text.as_bytes().get(10) != Some(&b'T') {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(text)
+        .or_else(|_| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .map(|d| d.timestamp_millis())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+                .map(|d| d.and_utc().timestamp_millis())
+        })
+        .ok()
+}
+
+// Match case-insensitively without expanding a character (ß) or folding
+// a non-ASCII character onto an ASCII one (ſ).
+fn canonical(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                return c.to_ascii_lowercase();
+            }
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(ch), None) if !ch.is_ascii() => ch,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+// Work backwards. Each cell holds the greedy end of this part for which
+// the remaining picture matches, or zero for failure. Parts are nonempty.
+// This avoids recursive backtracking even with many adjacent variable fields.
+fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
+    let mut rows = Vec::with_capacity(parts.len() + 1);
+    let mut last = vec![0; text.len() + 1];
+    *last.last_mut()? = text.len();
+    rows.push(last);
+    for (index, part) in parts.iter().enumerate().rev() {
+        let next = rows.last()?;
+        let mut row = vec![0; text.len() + 1];
+        match part {
+            Part::Literal(s) => {
+                match_literal(text.as_bytes(), canonical(s).as_bytes(), &mut row, next)
+            }
+            Part::Field(field) => {
+                let adjacent = matches!(parts.get(index+1), Some(Part::Field(f))
+                    if f.component == 'f' || (f.presentation == Presentation::Decimal && !"Zz".contains(f.component)));
+                field.match_field(text, adjacent, &mut row, next);
+            }
+        }
+        rows.push(row);
+    }
+    let mut fields = HashMap::new();
+    let mut start = 0;
+    for (part, row) in parts.iter().zip(rows.iter().rev()) {
+        let end = *row.get(start)?;
+        if end == 0 {
+            return None;
+        }
+        if let Part::Field(field) = part {
+            let value = text.get(start..end)?;
+            match field.parse(value) {
+                Some(number) => {
+                    fields.insert(field.component, number);
+                }
+                // An unrecognized period leaves a gap in a 12-hour time.
+                None if field.component == 'P' => {}
+                None => return None,
+            }
+        }
+        start = end;
+    }
+    (!fields.is_empty()).then_some(fields)
+}
+
+// Find all occurrences, including overlaps, in linear time (KMP).
+fn match_literal(text: &[u8], literal: &[u8], row: &mut [usize], next: &[usize]) {
+    // prefix[n - 1] is the longest proper border of the first n bytes.
+    let mut prefix = Vec::with_capacity(literal.len());
+    prefix.push(0);
+    let mut matched = 0;
+    for &ch in literal.iter().skip(1) {
+        matched = advance(literal, &prefix, matched, ch);
+        prefix.push(matched);
+    }
+    matched = 0;
+    for (i, &ch) in text.iter().enumerate() {
+        matched = advance(literal, &prefix, matched, ch);
+        let end = i + 1;
+        if matched == literal.len() && matches!(next.get(end), Some(1..)) {
+            if let Some(cell) = row.get_mut(end - matched) {
+                *cell = end;
+            }
+        }
+    }
+}
+
+fn advance(literal: &[u8], prefix: &[usize], mut matched: usize, ch: u8) -> usize {
+    while literal.get(matched) != Some(&ch) {
+        let Some(prev) = matched.checked_sub(1).and_then(|i| prefix.get(i).copied()) else {
+            return 0;
+        };
+        matched = prev;
+    }
+    matched + 1
+}
+
+fn match_words(text: &[u8], row: &mut [usize], next: &[usize]) {
+    let mut by_initial: [Vec<&[u8]>; 128] = std::array::from_fn(|_| Vec::new());
+    for word in numbers::tokens().map(|(s, _)| s).chain([" ", ",", "-"]) {
+        if let Some(words) = word
+            .bytes()
+            .next()
+            .and_then(|ch| by_initial.get_mut(usize::from(ch)))
+        {
+            words.push(word.as_bytes());
+        }
+    }
+    for (i, &initial) in text.iter().enumerate().rev() {
+        let Some(words) = by_initial.get(usize::from(initial)) else {
+            continue;
+        };
+        let (_, suffix) = text.split_at(i);
+        let to = words.iter().find_map(|word| {
+            if !suffix.starts_with(word) {
+                return None;
+            }
+            match_end(row, next, i + word.len())
+        });
+        if let (Some(cell), Some(to)) = (row.get_mut(i), to) {
+            *cell = to;
+        }
+    }
+}
+
+// Prefer extending this field over ending it at the next valid boundary.
+fn match_end(row: &[usize], next: &[usize], end: usize) -> Option<usize> {
+    match *row.get(end)? {
+        0 => (*next.get(end)? != 0).then_some(end),
+        to => Some(to),
+    }
+}
+
+impl Field {
+    fn match_field(&self, text: &str, adjacent: bool, row: &mut [usize], next: &[usize]) {
+        let bytes = text.as_bytes();
+        if matches!(self.component, 'Z' | 'z') {
+            self.match_zone(bytes, adjacent, row, next);
+            return;
+        }
+        // Fractions are parsed as digits even for a non-decimal presentation.
+        let kind = if self.component == 'f' {
+            &Presentation::Decimal
+        } else {
+            &self.presentation
+        };
+        if *kind == Presentation::Words {
+            match_words(bytes, row, next);
+            return;
+        }
+        let fixed = adjacent
+            && *kind == Presentation::Decimal
+            && (self.component != 'f'
+                || (self.presentation == Presentation::Decimal && self.max == Some(self.min)));
+        let ordinal = self.modifier == Some('o') && *kind == Presentation::Decimal;
+        let mut run_end = bytes.len();
+        for (i, &byte) in bytes.iter().enumerate().rev() {
+            let valid = match kind {
+                Presentation::Decimal => byte.is_ascii_digit(),
+                Presentation::Roman => b"ivxlcdm".contains(&byte),
+                _ => byte.is_ascii_alphabetic(),
+            };
+            if !valid {
+                run_end = i;
+                continue;
+            }
+            if fixed || ordinal {
+                let mut end = if fixed { i + self.min } else { run_end };
+                if end > run_end {
+                    continue;
+                }
+                if ordinal {
+                    if !matches!(bytes.get(end..end + 2), Some(b"st" | b"nd" | b"rd" | b"th")) {
+                        continue;
+                    }
+                    end += 2;
+                }
+                if let (Some(1..), Some(cell)) = (next.get(end), row.get_mut(i)) {
+                    *cell = end;
+                }
+            } else if let (Some(to), Some(cell)) = (match_end(row, next, i + 1), row.get_mut(i)) {
+                *cell = to;
+            }
+        }
+    }
+
+    fn match_zone(&self, text: &[u8], adjacent: bool, row: &mut [usize], next: &[usize]) {
+        let prefix = if self.component == 'z' { "gmt" } else { "" };
+        let separator = self.separator.map(|(_, ch)| canonical(&ch.to_string()));
+        for (i, (&byte, cell)) in text.iter().zip(row).enumerate() {
+            if self.modifier == Some('t') && byte == b'z' && matches!(next.get(i + 1), Some(1..)) {
+                *cell = i + 1;
+                continue;
+            }
+            let sign = i + prefix.len();
+            if !text.split_at(i).1.starts_with(prefix.as_bytes())
+                || !matches!(text.get(sign), Some(b'+' | b'-'))
+            {
+                continue;
+            }
+            let start = sign + 1;
+            let compact = separator.is_none() && self.min > 2;
+            let max = if compact { 4 } else { 2 };
+            for len in (1..=max).rev() {
+                let end = start + len;
+                if !text
+                    .get(start..end)
+                    .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+                {
+                    continue;
+                }
+                if adjacent && separator.is_none() && matches!(self.min, 2 | 4) && len != self.min {
+                    continue;
+                }
+                let sep = separator.as_deref().unwrap_or(":");
+                let after = end + sep.len();
+                if !compact
+                    && text.split_at(end).1.starts_with(sep.as_bytes())
+                    && text
+                        .get(after..after + 2)
+                        .is_some_and(|s| s.iter().all(u8::is_ascii_digit))
+                    && matches!(next.get(after + 2), Some(1..))
+                {
+                    *cell = after + 2;
+                    break;
+                }
+                if separator.is_none() && matches!(next.get(end), Some(1..)) {
+                    *cell = end;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn parse(&self, value: &str) -> Option<i32> {
+        match self.component {
+            'f' => {
+                let digits = &value[..value.len().min(3)];
+                return Some(digits.parse::<i32>().ok()? * 10i32.pow(3 - digits.len() as u32));
+            }
+            'Z' | 'z' => {
+                if value == "z" {
+                    return Some(0);
+                }
+                let value = value.strip_prefix("gmt").unwrap_or(value);
+                let sign = if value.starts_with('-') { -1 } else { 1 };
+                let digits = &value[1..];
+                let separator = self
+                    .separator
+                    .map_or_else(|| ":".to_owned(), |(_, ch)| canonical(&ch.to_string()));
+                let (hours, minutes) = if let Some(pair) = digits.split_once(&separator) {
+                    pair
+                } else if let Some(split) = digits.len().checked_sub(2).filter(|&n| n > 0) {
+                    digits.split_at(split)
+                } else {
+                    (digits, "0")
+                };
+                return Some(
+                    sign * (hours.parse::<i32>().ok()? * 60 + minutes.parse::<i32>().ok()?),
+                );
+            }
+            _ => {}
+        }
+        match self.presentation {
+            Presentation::Decimal => {
+                let digits = if self.modifier == Some('o') {
+                    &value[..value.len() - 2]
+                } else {
+                    value
+                };
+                digits.parse().ok()
+            }
+            Presentation::Letters => value.bytes().try_fold(0i32, |n, b| {
+                n.checked_mul(26)?.checked_add(i32::from(b - b'a' + 1))
+            }),
+            Presentation::Roman => numbers::parse_roman(value),
+            Presentation::Words => numbers::parse_words(value),
+            Presentation::Name => {
+                let names: &[&str] = match self.component {
+                    'M' | 'x' => &MONTHS,
+                    'F' => &DAYS,
+                    'P' => {
+                        return match value {
+                            "am" => Some(0),
+                            "pm" => Some(1),
+                            _ => None,
+                        }
+                    }
+                    _ => return None,
+                };
+                names
+                    .iter()
+                    .position(|name| {
+                        name[..name.len().min(self.max.unwrap_or(name.len()))]
+                            .eq_ignore_ascii_case(value)
+                    })
+                    .map(|index| index as i32 + 1)
+            }
+        }
+    }
+}
+
+fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
+    if "XxWw".chars().any(|c| fields.contains_key(&c)) {
+        return Err(Error::D3136MissingDateComponents);
+    }
+    let now = Date {
+        time: Utc::now(),
+        year_shift: 0,
+    };
+    let ordinal = fields.contains_key(&'d');
+    let twelve_hour = fields.contains_key(&'h') || fields.contains_key(&'P');
+    let date = if ordinal { "Yd" } else { "YMD" };
+    let time = if twelve_hour { "Phmsf" } else { "Hmsf" };
+    // Leading omissions use the current date/time, trailing omissions use
+    // the start of the period. A gap between supplied fields is an error.
+    let mut started = false;
+    let mut gap = false;
+    for c in date.chars().chain(time.chars()) {
+        if fields.contains_key(&c) {
+            if gap {
+                return Err(Error::D3136MissingDateComponents);
+            }
+            started = true;
+            continue;
+        }
+        let default = if started {
+            gap = true;
+            i32::from("MDd".contains(c))
+        } else {
+            now.component(c)
+        };
+        fields.insert(c, default);
+    }
+    let field = |key| {
+        fields
+            .get(&key)
+            .copied()
+            .ok_or(Error::D3136MissingDateComponents)
+    };
+    let mut year = field('Y')?;
+    // Date.UTC interprets years 0..99 as 1900..1999.
+    if (0..100).contains(&year) {
+        year += 1900;
+    }
+    let date = if ordinal {
+        NaiveDate::from_yo_opt(year, field('d')? as u32)
+    } else {
+        NaiveDate::from_ymd_opt(year, field('M')? as u32, field('D')? as u32)
+    };
+    let hour = if twelve_hour {
+        field('h')? % 12 + field('P')? * 12
+    } else {
+        field('H')?
+    };
+    let offset = fields
+        .get(&'Z')
+        .or_else(|| fields.get(&'z'))
+        .copied()
+        .unwrap_or(0);
+    let Some(date) = date else {
+        return Ok(None);
+    };
+    Ok(date
+        .and_hms_milli_opt(
+            hour as u32,
+            field('m')? as u32,
+            field('s')? as u32,
+            field('f')? as u32,
+        )
+        .map(|dt| dt.and_utc().timestamp_millis() - i64::from(offset) * 60_000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::to_millis;
+    use crate::Error;
+
+    #[test]
+    fn iso_rejects_non_four_digit_numeric_strings() {
+        assert!(matches!(
+            to_millis("20", None),
+            Err(Error::D3110InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            to_millis("20201", None),
+            Err(Error::D3110InvalidTimestamp(_))
+        ));
+    }
+
+    #[test]
+    fn non_ascii_does_not_fold_to_ascii_month_name() {
+        assert_eq!(
+            to_millis("Apr\u{0131}l 2020", Some("[MN] [Y0001]")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn unrecognized_period_raises_missing_components_while_other_parse_failures_return_none() {
+        assert_eq!(
+            to_millis(
+                "2020-01-01 05:00 xx",
+                Some("[Y0001]-[M01]-[D01] [h01]:[m01] [P]")
+            ),
+            Err(Error::D3136MissingDateComponents)
+        );
+        assert_eq!(
+            to_millis("2020-99999999999999999999-01", Some("[Y0001]-[M01]-[D01]")),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn roman_field_stops_before_non_roman_month_name() {
+        // 2020-04-01T00:00:00Z
+        assert_eq!(
+            to_millis("MMXXApril", Some("[YI][MN]")),
+            Ok(Some(1_585_699_200_000))
+        );
+    }
+
+    #[test]
+    fn timezone_matching_handles_z_modifier_gmt_sign_and_separators() {
+        // 2020-01-01T12:00:00Z
+        let expected_utc = 1_577_880_000_000;
+        assert_eq!(
+            to_millis(
+                "2020-01-01T12:00:00Z",
+                Some("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01t]")
+            ),
+            Ok(Some(expected_utc))
+        );
+        assert_eq!(
+            to_millis(
+                "2020-01-01T12:00:00Z",
+                Some("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01]")
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            to_millis(
+                "2020-01-01T14:00:00+02:00",
+                Some("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01t]")
+            ),
+            Ok(Some(expected_utc))
+        );
+        assert_eq!(
+            to_millis("2020-01-01 GMT05:00", Some("[Y0001]-[M01]-[D01] [z01:01]")),
+            Ok(None)
+        );
+        assert_eq!(
+            to_millis("2020-01-01 +05030", Some("[Y0001]-[M01]-[D01] [Z01:01]")),
+            Ok(None)
+        );
+        // [Z01] matches "+05", leaving literal ":00" to match.
+        // 2020-01-01T00:00:00+05:00 == 2019-12-31T19:00:00Z
+        assert_eq!(
+            to_millis("2020-01-01 +05:00", Some("[Y0001]-[M01]-[D01] [Z01]:00")),
+            Ok(Some(1_577_818_800_000))
+        );
+    }
+
+    #[test]
+    fn ordinal_parses_three_digit_day_of_year() {
+        // Day 100 of leap year 2020 is 2020-04-09T00:00:00Z.
+        assert_eq!(
+            to_millis("2020 100th", Some("[Y0001] [d1o]")),
+            Ok(Some(1_586_390_400_000))
+        );
+    }
+
+    #[test]
+    fn period_without_hour_and_hour_without_period_use_twelve_hour_clock() {
+        // 2020-01-01T12:00:00Z
+        assert_eq!(
+            to_millis("2020-01-01 pm", Some("[Y0001]-[M01]-[D01] [P]")),
+            Ok(Some(1_577_880_000_000))
+        );
+        assert_eq!(
+            to_millis("2020-01-01 05", Some("[Y0001]-[M01]-[D01] [h01]")),
+            Err(Error::D3136MissingDateComponents)
+        );
+    }
+}

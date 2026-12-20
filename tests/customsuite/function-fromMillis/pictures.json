@@ -1,0 +1,30 @@
+[
+  {
+    "comment": "Both limits of the JavaScript date range are valid, including their weekdays",
+    "expr": "[-8640000000000000, 8640000000000000].$fromMillis($, '[Y] [MNn] [D] [FNn]')",
+    "result": ["-271821 April 20 Tuesday", "275760 September 13 Saturday"]
+  },
+  {
+    "comment": "Invalid offsets keep the default picture's padding and timezone separator",
+    "expr": "$fromMillis(0, undefined, 'abc')",
+    "result": "0NaN-NaN-NaNTNaN:NaN:NaN.NaN+0N:aN"
+  },
+  {
+    "comment": "Zero offset still validates the number of timezone digits",
+    "expr": "$fromMillis(0, '[Z010101t]')",
+    "code": "D3134",
+    "strictExpectedError": true
+  },
+  {
+    "comment": "A decimal field cannot mix digit families",
+    "expr": "$fromMillis(0, '[Y1١]')",
+    "code": "D3131",
+    "strictExpectedError": true
+  },
+  {
+    "comment": "Unsupported integer presentations must not silently render as decimal",
+    "expr": "$fromMillis(0, '[Yabc]')",
+    "code": "D3130",
+    "strictExpectedError": true
+  }
+]

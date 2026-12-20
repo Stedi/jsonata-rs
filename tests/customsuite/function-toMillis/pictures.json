@@ -1,0 +1,24 @@
+[
+  {
+    "comment": "Adjacent date and time fields with a variable fraction and a negative sub-hour offset",
+    "expr": "$toMillis('20240229010203.005-00:45', '[Y0001][M01][D01][H01][m01][s01].[f][Z]')",
+    "result": 1709171223005
+  },
+  {
+    "comment": "An invalid field at the end of an already unmatchable picture still raises an error",
+    "expr": "$toMillis('', '[Y][M][D][Q]')",
+    "code": "D3132",
+    "strictExpectedError": true
+  },
+  {
+    "comment": "Omitting minutes between hours and seconds leaves a gap",
+    "expr": "$toMillis('2024-02-29 01:03', '[Y]-[M]-[D] [H]:[s]')",
+    "code": "D3136",
+    "strictExpectedError": true
+  },
+  {
+    "comment": "Literal matches can overlap when the preceding field has variable width",
+    "expr": "$toMillis('201111102', '[Y]111[M01]')",
+    "result": 1296518400000
+  }
+]

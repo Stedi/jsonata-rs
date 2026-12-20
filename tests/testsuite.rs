@@ -88,6 +88,11 @@ fn test_case(resource: &str) {
 
                 match result {
                     Ok(result) => {
+                        assert!(
+                            case["strictExpectedError"] != true,
+                            "Expected error {}, but evaluation succeeded",
+                            case["code"]
+                        );
                         let expected_result = &case["result"];
 
                         if case["undefinedResult"] == true {
