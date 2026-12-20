@@ -196,9 +196,17 @@ impl<'a> Matcher<'a> {
 
                 for item in CustomMatches::new(context, matcher, text_input).take(limit) {
                     let m = item?;
-                    let start = match_offset(m.get_entry("start"));
-                    let end = match_offset(m.get_entry("end"));
-                    let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
+                    let start = match_offset(m.get_entry("start")).min(utf16_units.len());
+                    let match_len = match m.get_entry("match") {
+                        Value::String(s) => s.encode_utf16().count(),
+                        _ => 0,
+                    };
+                    let (lo, hi) = if last_end <= start {
+                        (last_end, start)
+                    } else {
+                        (start, last_end)
+                    };
+                    let slice = utf16_units.get(lo..hi).unwrap_or(&[]);
                     out.push_str(&String::from_utf16_lossy(slice));
 
                     match replacement {
@@ -217,7 +225,7 @@ impl<'a> Matcher<'a> {
                         }
                         _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
                     }
-                    last_end = end;
+                    last_end = start.saturating_add(match_len).min(utf16_units.len());
                 }
 
                 let tail = utf16_units.get(last_end..).unwrap_or(&[]);

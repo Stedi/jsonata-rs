@@ -106,5 +106,17 @@
         "expr": "[$contains('a', λ($s){{'start': 0}}), $contains('a', λ($s){{'end': 1}}), $contains('a', λ($s){{'groups': []}}), $contains('a', λ($s){{'next': λ(){undefined}}})]",
         "data": null,
         "result": [true, true, true, true]
+    },
+    {
+        "description": "$replace with custom matcher advances by start + match.length when end is out of bounds",
+        "expr": "($m := λ($s){{'match':'x','start':0,'end':999,'groups':[]}}; $replace('abc', $m, 'y'))",
+        "data": null,
+        "result": "ybc"
+    },
+    {
+        "description": "$replace with custom matcher clamps start and does not lose prefix when end < start",
+        "expr": "($m := λ($s){{'match':'x','start':5,'end':2,'groups':[]}}; $replace('abc', $m, 'y'))",
+        "data": null,
+        "result": "abcy"
     }
 ]
