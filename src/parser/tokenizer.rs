@@ -555,35 +555,34 @@ impl<'a> Tokenizer<'a> {
                                 'u' => {
                                     let codepoint = self.get_codepoint()?;
 
-                                    let unicode = match char::try_from(codepoint as u32) {
+                                    let unicode = match char::try_from(u32::from(codepoint)) {
                                         Ok(code) => code,
-                                        Err(_) => match (self.bump(), self.bump()) {
-                                            // The codepoint was not valid UTF-8, look for another one that could be part
-                                            // of a surrogate pair
-                                            ('\\', 'u') => {
-                                                match decode_utf16(
-                                                    [codepoint, self.get_codepoint()?]
-                                                        .iter()
-                                                        .copied(),
-                                                )
-                                                .next()
+                                        Err(_) => {
+                                            if (0xD800..=0xDBFF).contains(&codepoint)
+                                                && self.peek() == '\\'
+                                                && self.peek_second() == 'u'
+                                            {
+                                                let saved_chars = self.chars.clone();
+                                                let saved_byte_index = self.byte_index;
+                                                let saved_char_index = self.char_index;
+                                                self.bump();
+                                                self.bump();
+                                                let low = self.get_codepoint()?;
+                                                if let Some(Ok(code)) =
+                                                    decode_utf16([codepoint, low].iter().copied())
+                                                        .next()
                                                 {
-                                                    Some(Ok(code)) => code,
-                                                    _ => {
-                                                        return Err(
-                                                            Error::S0104InvalidUnicodeEscape(
-                                                                self.start_char_index,
-                                                            ),
-                                                        )
-                                                    }
+                                                    code
+                                                } else {
+                                                    self.chars = saved_chars;
+                                                    self.byte_index = saved_byte_index;
+                                                    self.char_index = saved_char_index;
+                                                    char::REPLACEMENT_CHARACTER
                                                 }
+                                            } else {
+                                                char::REPLACEMENT_CHARACTER
                                             }
-                                            _ => {
-                                                return Err(Error::S0104InvalidUnicodeEscape(
-                                                    self.start_char_index,
-                                                ))
-                                            }
-                                        },
+                                        }
                                     };
 
                                     self.buffer.push(unicode);
@@ -1208,5 +1207,22 @@ mod tests {
             Tokenizer::new("10e1000").next_token().unwrap_err(),
             Error::S0102LexedNumberOutOfRange(..)
         ));
+    }
+
+    #[test]
+    fn lone_surrogate_escapes_emit_replacement_character() {
+        for (input, expected) in [
+            (r#""\uD800\n""#, "\u{FFFD}\n"),
+            (r#""\uD800xu""#, "\u{FFFD}xu"),
+            (r#""\uDC00\u0041""#, "\u{FFFD}A"),
+            (r#""\uD800\u0041""#, "\u{FFFD}A"),
+        ] {
+            let tok = Tokenizer::new(input).next_token().unwrap();
+            assert!(
+                matches!(tok.kind, TokenKind::Str(ref s) if s == expected),
+                "expected {expected:?} for {input}, got {:?}",
+                tok.kind
+            );
+        }
     }
 }

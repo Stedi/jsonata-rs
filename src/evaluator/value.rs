@@ -71,6 +71,11 @@ pub enum Value<'a> {
         update: std::boxed::Box<Ast>,
         delete: Option<std::boxed::Box<Ast>>,
     },
+    RegexNext {
+        regex: std::boxed::Box<RegexLiteral>,
+        text: BumpString<'a>,
+        offset: usize,
+    },
 }
 
 #[allow(clippy::mut_from_ref)]
@@ -310,7 +315,11 @@ impl<'a> Value<'a> {
     pub fn is_function(&self) -> bool {
         matches!(
             *self,
-            Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. }
+            Value::Lambda { .. }
+                | Value::NativeFn { .. }
+                | Value::Transformer { .. }
+                | Value::Regex(..)
+                | Value::RegexNext { .. }
         )
     }
 
@@ -335,7 +344,10 @@ impl<'a> Value<'a> {
             },
             Value::Object(ref o) => !o.is_empty(),
             Value::Regex(_) => true, // Treat Regex as truthy if it exists
-            Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => false,
+            Value::Lambda { .. }
+            | Value::NativeFn { .. }
+            | Value::Transformer { .. }
+            | Value::RegexNext { .. } => false,
             Value::Range(ref r) => !r.is_empty() && !(r.len() == 1 && r.start() == 0),
         }
     }
@@ -374,7 +386,8 @@ impl<'a> Value<'a> {
                 }
             }
             Value::NativeFn { arity, .. } => arity,
-            Value::Transformer { .. } => 1,
+            Value::Transformer { .. } | Value::Regex(..) => 1,
+            Value::RegexNext { .. } => 0,
             _ => panic!("Not a function"),
         }
     }
@@ -553,6 +566,15 @@ impl<'a> Value<'a> {
             } => Value::transformer(arena, pattern, update, delete),
             Self::Range(range) => Value::range_from(arena, range),
             Self::Regex(regex) => arena.alloc(Value::Regex(regex.clone())),
+            Self::RegexNext {
+                regex,
+                text,
+                offset,
+            } => arena.alloc(Value::RegexNext {
+                regex: regex.clone(),
+                text: BumpString::from_str_in(text.as_str(), arena),
+                offset: *offset,
+            }),
         }
     }
 

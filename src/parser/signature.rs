@@ -434,7 +434,8 @@ fn value_symbol(value: &Value<'_>) -> u8 {
         Value::Lambda { .. }
         | Value::NativeFn { .. }
         | Value::Transformer { .. }
-        | Value::Regex(_) => b'f',
+        | Value::Regex(_)
+        | Value::RegexNext { .. } => b'f',
         Value::String(_) => b's',
         Value::Number(_) => b'n',
         Value::Bool(_) => b'b',
@@ -701,5 +702,9 @@ mod tests {
         )
         .expect("valid");
         assert_eq!(parsed.evaluate(Some("9"), None).expect("ok").as_f64(), 9.0);
+
+        let parsed =
+            JsonAta::new(r#"(λ($f)<f>{$f().match})((/a/("abac")).next)"#, &arena).expect("valid");
+        assert_eq!(parsed.evaluate(None, None).expect("ok").as_str(), "a");
     }
 }
