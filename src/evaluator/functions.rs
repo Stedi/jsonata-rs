@@ -2019,8 +2019,9 @@ pub fn fn_average<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
+    min_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let arg = args[0];
 
     if arg.is_undefined() {
         return Ok(Value::undefined());
@@ -2053,8 +2054,9 @@ pub fn fn_shuffle<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
+    min_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let arg = args[0];
     if arg.is_undefined() {
         return Ok(Value::undefined());
     }
@@ -2076,18 +2078,27 @@ pub fn fn_shuffle<'a>(
 
 fn spread_inner<'a>(arena: &'a Bump, arg: &'a Value<'a>) -> &'a Value<'a> {
     if arg.is_array() {
-        let result = Value::array(arena, ArrayFlags::SEQUENCE);
+        let result = Value::array(arena, ArrayFlags::empty());
+        let mut has_non_undefined = false;
         for member in arg.members() {
             let spread = spread_inner(arena, member);
+            if spread.is_undefined() {
+                continue;
+            }
+            has_non_undefined = true;
             if spread.is_array() {
                 for sub in spread.members() {
                     result.push(sub);
                 }
-            } else if !spread.is_undefined() {
+            } else {
                 result.push(spread);
             }
         }
-        result
+        if has_non_undefined {
+            result
+        } else {
+            Value::undefined()
+        }
     } else if arg.is_object() {
         let result = Value::array(arena, ArrayFlags::SEQUENCE);
         for (k, v) in arg.entries() {
@@ -2314,6 +2325,43 @@ mod datetime_tests {
             if let Ok(val) = result {
                 assert_eq!(val.as_f64(), 0.0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod simple_builtin_tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn spread_array_preserves_singleton_and_average_shuffle_require_arg() {
+        let arena = Bump::new();
+        for (expr_src, expected) in [
+            (r#"$spread([{}, {"a": 1}])"#, r#"[{"a":1}]"#),
+            (r#"$spread([{"a": 1}])"#, r#"[{"a":1}]"#),
+            (r#"$spread([{}])"#, r#"[]"#),
+            (r#"$spread({"a": 1})"#, r#"{"a":1}"#),
+            (r#"$spread([1])"#, r#"[1]"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some("{}"), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
+
+        for expr_src in ["$spread([])", "$spread({})", "$spread([missing])"] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            assert!(
+                expr.evaluate(Some("{}"), None).unwrap().is_undefined(),
+                "expected undefined for {expr_src}"
+            );
+        }
+
+        for expr_src in ["$average()", "$shuffle()"] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let err = expr.evaluate(Some("{}"), None).unwrap_err();
+            assert_eq!(err.code(), "T0410", "expected T0410 for {expr_src}");
         }
     }
 }
