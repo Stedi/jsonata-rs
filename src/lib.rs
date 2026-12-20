@@ -922,4 +922,46 @@ mod tests {
         let result = jsonata.evaluate(None, None).unwrap();
         assert_eq!(result.as_f64(), 6.0);
     }
+
+    #[test]
+    fn function_chaining_composes_functions() -> Result<()> {
+        let arena = Bump::new();
+        let jsonata = JsonAta::new(r#"($trim ~> $uppercase)("  hello  ")"#, &arena)?;
+        let result = jsonata.evaluate(None, None)?;
+        assert_eq!(result.as_str(), "HELLO");
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_timeboxed_enforces_depth_and_time_limits() -> Result<()> {
+        let arena = Bump::new();
+        let jsonata = JsonAta::new(
+            "($f := function($n) { $n = 0 ? 0 : $f($n - 1) }; $f(10))",
+            &arena,
+        )?;
+        let depth_err = jsonata.evaluate_timeboxed(None, Some(3), None);
+        assert!(matches!(depth_err, Err(Error::U1001StackOverflow)));
+
+        let timeout_err = jsonata.evaluate_timeboxed(None, None, Some(0));
+        assert!(matches!(timeout_err, Err(Error::U1001Timeout)));
+        Ok(())
+    }
+
+    #[test]
+    fn invoking_builtin_or_bound_function_without_dollar_suggests_dollar() -> Result<()> {
+        let arena = Bump::new();
+        let builtin_err = JsonAta::new(r#"uppercase("hi")"#, &arena)?.evaluate(None, None);
+        assert!(matches!(
+            builtin_err,
+            Err(Error::T1005InvokedNonFunctionSuggest(_, ref name)) if name == "uppercase"
+        ));
+
+        let bound_err =
+            JsonAta::new("($myfn := function($x) { $x }; myfn(1))", &arena)?.evaluate(None, None);
+        assert!(matches!(
+            bound_err,
+            Err(Error::T1005InvokedNonFunctionSuggest(_, ref name)) if name == "myfn"
+        ));
+        Ok(())
+    }
 }

@@ -18,13 +18,15 @@ use crate::{Error, Result};
 
 static CHAIN_AST: OnceLock<Ast> = OnceLock::new();
 
-fn chain_ast() -> &'static Ast {
-    CHAIN_AST.get_or_init(|| {
-        crate::parser::parse("function($f, $g) { function($x){ $g($f($x)) } }")
-            .expect("valid chain AST")
-    })
+fn chain_ast() -> Result<&'static Ast> {
+    if let Some(ast) = CHAIN_AST.get() {
+        return Ok(ast);
+    }
+    let ast = crate::parser::parse("function($f, $g) { function($x){ $g($f($x)) } }")?;
+    Ok(CHAIN_AST.get_or_init(|| ast))
 }
 
+#[derive(Debug)]
 struct EvaluatorInternal {
     depth: usize,
     started_at: Option<Instant>,
@@ -32,6 +34,7 @@ struct EvaluatorInternal {
     time_limit: Option<usize>,
 }
 
+#[derive(Debug)]
 pub struct Evaluator<'a> {
     arena: &'a Bump,
     root_input: &'a Value<'a>,
@@ -617,7 +620,7 @@ impl<'a> Evaluator<'a> {
 
                     if lhs.is_function() {
                         // Apply function chaining
-                        let chain = self.evaluate(chain_ast(), Value::undefined(), frame)?;
+                        let chain = self.evaluate(chain_ast()?, Value::undefined(), frame)?;
 
                         Ok(self.apply_function(
                             lhs_ast.char_index,
@@ -1241,7 +1244,7 @@ impl<'a> Evaluator<'a> {
         if evaluated_proc.is_undefined() {
             if let AstKind::Path(ref steps) = proc.kind {
                 if let Some(AstKind::Name(ref name)) = steps.first().map(|s| &s.kind) {
-                    if frame.lookup(name).is_some() {
+                    if frame.lookup(name).is_some() || lookup_builtin(name).is_some() {
                         return Err(Error::T1007PartialNonFunctionSuggest(
                             proc.char_index,
                             name.clone(),
