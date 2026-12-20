@@ -362,14 +362,58 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
+        let reduce = input.has_flags(ArrayFlags::TUPLE_STREAM);
+
+        // Fast path: single non-array input with a small object constructor.
+        // Avoids wrapping `input`, building an intermediate groups HashMap, and
+        // allocating throwaway BumpStrings for static literal keys.
+        if !reduce && !input.is_array() && object.len() <= 8 {
+            let result = Value::object_with_capacity(self.arena, object.len());
+            let mut seen = [""; 8];
+            let mut seen_len = 0usize;
+
+            for (key_ast, val_ast) in object {
+                let key_str: &str = match key_ast.kind {
+                    AstKind::String(ref s) if is_plain_ast(key_ast) => s.as_str(),
+                    _ => {
+                        let key = self.evaluate(key_ast, input, frame)?;
+                        if key.is_undefined() {
+                            continue;
+                        }
+                        match key {
+                            Value::String(ref s) => s.as_str(),
+                            _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
+                        }
+                    }
+                };
+
+                if seen[..seen_len].contains(&key_str) {
+                    return Err(Error::D1009MultipleKeys(char_index, key_str.to_string()));
+                }
+                seen[seen_len] = key_str;
+                seen_len += 1;
+
+                let value = self.evaluate(val_ast, input, frame)?;
+                if !value.is_undefined() {
+                    result.insert(key_str, value);
+                }
+            }
+
+            return Ok(result);
+        }
+
+        enum GroupData<'a> {
+            Single(&'a Value<'a>),
+            Many(BumpVec<'a, &'a Value<'a>>, ArrayFlags),
+        }
+
         struct Group<'a> {
-            pub data: &'a Value<'a>,
+            pub data: GroupData<'a>,
             pub index: usize,
         }
 
         let mut groups: ArenaHashMap<&'a str, Group<'a>, DefaultHashBuilder, &'a Bump> =
             ArenaHashMap::with_capacity_in(object.len(), self.arena);
-        let reduce = input.has_flags(ArrayFlags::TUPLE_STREAM);
 
         let input = if input.is_array() && input.is_empty() && !reduce {
             let input = Value::array_with_capacity(self.arena, 1, input.get_flags());
@@ -391,17 +435,25 @@ impl<'a> Evaluator<'a> {
             };
 
             for (index, pair) in object.iter().enumerate() {
-                let key = if reduce {
-                    self.evaluate(&pair.0, &item["@"], tuple_frame.as_ref().unwrap())?
-                } else {
-                    self.evaluate(&pair.0, item, frame)?
-                };
-                if key.is_undefined() {
-                    continue;
-                }
-                let key_str = match key {
-                    Value::String(ref s) => s.as_str(),
-                    _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
+                let key_str = match pair.0.kind {
+                    AstKind::String(ref s) if is_plain_ast(&pair.0) => {
+                        // Reuse arena-allocated key only when inserting into groups
+                        self.arena.alloc_str(s.as_str())
+                    }
+                    _ => {
+                        let key = if reduce {
+                            self.evaluate(&pair.0, &item["@"], tuple_frame.as_ref().unwrap())?
+                        } else {
+                            self.evaluate(&pair.0, item, frame)?
+                        };
+                        if key.is_undefined() {
+                            continue;
+                        }
+                        match key {
+                            Value::String(ref s) => s.as_str(),
+                            _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
+                        }
+                    }
                 };
 
                 match groups.entry(key_str) {
@@ -410,13 +462,32 @@ impl<'a> Evaluator<'a> {
                         if group.index != index {
                             return Err(Error::D1009MultipleKeys(char_index, key_str.to_string()));
                         }
-                        group.data = fn_append(
-                            self.fn_context("append", char_index, input, frame),
-                            &[group.data, item],
-                        )?;
+                        match &mut group.data {
+                            GroupData::Single(first) => {
+                                if first.is_undefined() {
+                                    *first = item;
+                                } else if !item.is_undefined() {
+                                    let flags = if first.is_array() {
+                                        first.get_flags()
+                                    } else {
+                                        ArrayFlags::SEQUENCE
+                                    };
+                                    let mut vec = BumpVec::with_capacity_in(4, self.arena);
+                                    fn_append_internal(&mut vec, first);
+                                    fn_append_internal(&mut vec, item);
+                                    group.data = GroupData::Many(vec, flags);
+                                }
+                            }
+                            GroupData::Many(vec, _) => {
+                                fn_append_internal(vec, item);
+                            }
+                        }
                     }
                     HashEntry::Vacant(entry) => {
-                        entry.insert(Group { data: item, index });
+                        entry.insert(Group {
+                            data: GroupData::Single(item),
+                            index,
+                        });
                     }
                 };
             }
@@ -425,8 +496,12 @@ impl<'a> Evaluator<'a> {
         let result = Value::object_with_capacity(self.arena, groups.len());
 
         for (key, group) in groups {
+            let group_value = match group.data {
+                GroupData::Single(v) => v,
+                GroupData::Many(vec, flags) => Value::array_from(self.arena, vec, flags),
+            };
             let value = if reduce {
-                let tuple = self.reduce_tuple_stream(char_index, group.data, input, frame)?;
+                let tuple = self.reduce_tuple_stream(char_index, group_value, input, frame)?;
                 let context = &tuple["@"];
                 // TODO: Do we need this? JSONata does this, but it's difficult with the mutability
                 // of our values.
@@ -434,7 +509,7 @@ impl<'a> Evaluator<'a> {
                 let tuple_frame = Frame::from_tuple(frame, tuple);
                 self.evaluate(&object[group.index].1, context, &tuple_frame)?
             } else {
-                self.evaluate(&object[group.index].1, group.data, frame)?
+                self.evaluate(&object[group.index].1, group_value, frame)?
             };
             if !value.is_undefined() {
                 result.insert(key, value);
