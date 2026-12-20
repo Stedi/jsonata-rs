@@ -1,0 +1,30 @@
+[
+    {
+        "expr": "$formatNumber(42, '%%')",
+        "dataset": null,
+        "bindings": {},
+        "code": "D3086",
+        "strictExpectedError": true
+    },
+    {
+        "expr": "$formatNumber(42, '‰‰')",
+        "dataset": null,
+        "bindings": {},
+        "code": "D3086",
+        "strictExpectedError": true
+    },
+    {
+        "expr": "$formatNumber(42, '%‰')",
+        "dataset": null,
+        "bindings": {},
+        "code": "D3086",
+        "strictExpectedError": true
+    },
+    {
+        "expr": "$formatNumber(42, '---')",
+        "dataset": null,
+        "bindings": {},
+        "code": "D3086",
+        "strictExpectedError": true
+    }
+]

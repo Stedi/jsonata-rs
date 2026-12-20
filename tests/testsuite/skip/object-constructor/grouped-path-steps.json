@@ -1,0 +1,21 @@
+{
+    "description": "any step can follow the map that follows a reduce",
+    "expr": "items{k:v}.*",
+    "data": {
+        "items": [
+            {
+                "k": "x",
+                "v": 1
+            },
+            {
+                "k": "y",
+                "v": 2
+            }
+        ]
+    },
+    "bindings": {},
+    "result": [
+        1,
+        2
+    ]
+}

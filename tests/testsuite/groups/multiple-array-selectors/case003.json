@@ -1,0 +1,129 @@
+[
+    {
+        "description": "issue #766: an array of indexes followed by another index applies to the selected sequence",
+        "expr": "$arr[[0, 1]][1]",
+        "dataset": null,
+        "bindings": {
+            "arr": [
+                [
+                    1,
+                    2
+                ],
+                [
+                    3,
+                    4
+                ],
+                [
+                    5,
+                    6
+                ]
+            ]
+        },
+        "result": [
+            3,
+            4
+        ]
+    },
+    {
+        "description": "issue #766: a boolean predicate followed by an index applies to the matching sequence",
+        "expr": "$arr[$[0] > 1][0]",
+        "dataset": null,
+        "bindings": {
+            "arr": [
+                [
+                    1,
+                    2
+                ],
+                [
+                    3,
+                    4
+                ],
+                [
+                    5,
+                    6
+                ]
+            ]
+        },
+        "result": [
+            3,
+            4
+        ]
+    },
+    {
+        "description": "issue #766: an index that differs per item filters the sequence, so the next index selects from the matches",
+        "expr": "$arr[$count($)][0]",
+        "dataset": null,
+        "bindings": {
+            "arr": [
+                [
+                    1,
+                    2,
+                    3
+                ],
+                [
+                    9
+                ],
+                [
+                    7,
+                    8,
+                    1,
+                    1
+                ]
+            ]
+        },
+        "result": [
+            9
+        ]
+    },
+    {
+        "description": "issue #766: a variable index that selects a non-array item",
+        "expr": "$arr[$i][0]",
+        "dataset": null,
+        "bindings": {
+            "arr": [
+                1,
+                2,
+                3
+            ],
+            "i": 2
+        },
+        "result": 3
+    },
+    {
+        "description": "issue #766: a variable index past the end of the array",
+        "expr": "$arr[$i][0]",
+        "dataset": null,
+        "bindings": {
+            "arr": [
+                [
+                    1,
+                    2
+                ]
+            ],
+            "i": 5
+        },
+        "undefinedResult": true
+    },
+    {
+        "description": "issue #766: a variable index followed by a path step is not affected",
+        "expr": "rows[$r].$sum($)",
+        "data": {
+            "rows": [
+                [
+                    1,
+                    2,
+                    3
+                ],
+                [
+                    4,
+                    5,
+                    6
+                ]
+            ]
+        },
+        "bindings": {
+            "r": 1
+        },
+        "result": 15
+    }
+]
