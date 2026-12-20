@@ -420,6 +420,7 @@ fn tail_call_optimize(mut expr: Ast) -> Result<Ast> {
                 AstKind::Lambda {
                     name: String::from("thunk"),
                     args: vec![],
+                    signature: None,
                     thunk: true,
                     body: Box::new(expr),
                 },

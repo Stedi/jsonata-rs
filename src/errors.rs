@@ -29,6 +29,8 @@ pub enum Error {
     S0302UnterminatedRegex(usize),
     // This variant is not present in the JS implementation
     S0303InvalidRegex(usize, String),
+    S0401InvalidTypeParameter(usize, String),
+    S0402ChoiceWithParameterizedType(usize, String),
 
     // Runtime errors
     D1001NumberOfOutRange(f64),
@@ -57,6 +59,7 @@ pub enum Error {
 
     // Type errors
     T0410ArgumentNotValid(usize, usize, String),
+    T0411ContextNotCompatible(usize, usize, String),
     T0412ArgumentMustBeArrayOfType(usize, usize, String, String),
     T1003NonStringKey(usize, String),
     T1005InvokedNonFunctionSuggest(usize, String),
@@ -124,6 +127,8 @@ impl Error {
             Error::S0301EmptyRegex(..) => "S0301",
             Error::S0302UnterminatedRegex(..) => "S0302",
             Error::S0303InvalidRegex(..) => "S0303",
+            Error::S0401InvalidTypeParameter(..) => "S0401",
+            Error::S0402ChoiceWithParameterizedType(..) => "S0402",
 
             // Runtime errors
             Error::D1001NumberOfOutRange(..) => "D1001",
@@ -152,6 +157,7 @@ impl Error {
 
             // Type errors
             Error::T0410ArgumentNotValid(..) => "T0410",
+            Error::T0411ContextNotCompatible(..) => "T0411",
             Error::T0412ArgumentMustBeArrayOfType(..) => "T0412",
             Error::T1003NonStringKey(..) => "T1003",
             Error::T1005InvokedNonFunctionSuggest(..) => "T1005",
@@ -234,6 +240,10 @@ impl fmt::Display for Error {
             S0303InvalidRegex(ref p, ref message) =>
                 // The error message from `regress::Regex` a "regex parse error: " prefix, so don't be redundant here.
                 write!(f, "{}: {}", p, message),
+            S0401InvalidTypeParameter(ref p, _) =>
+                write!(f, "{}: Type parameters can only be applied to functions and arrays", p),
+            S0402ChoiceWithParameterizedType(ref p, _) =>
+                write!(f, "{}: Choice groups containing parameterized types are not supported", p),
 
             // Runtime errors
             D1001NumberOfOutRange(ref n) => write!(f, "Number out of range: {}", n),
@@ -283,6 +293,8 @@ impl fmt::Display for Error {
             // Type errors
             T0410ArgumentNotValid(ref p, ref i, ref t) =>
                 write!(f, "{}: Argument {} of function {} does not match function signature", p, i, t),
+            T0411ContextNotCompatible(ref p, ref i, ref t) =>
+                write!(f, "{}: Context value is not a compatible type with argument {} of function {}", p, i, t),
             T0412ArgumentMustBeArrayOfType(ref p, ref i, ref t, ref ty) =>
                 write!(f, "{}: Argument {} of function {} must be an array of {}", p, i, t, ty),
             T1003NonStringKey(ref p, ref v) =>

@@ -1,5 +1,6 @@
 // Re-export for use in evaluator.
 pub use super::expressions::RegexLiteral;
+pub use super::signature::Signature;
 
 // Object constructor, represented by tuples of (key, value)
 pub type Object = Vec<(Ast, Ast)>;
@@ -98,6 +99,7 @@ pub enum AstKind {
         name: String,
         args: Vec<Ast>,
         body: Box<Ast>,
+        signature: Option<Box<Signature>>,
         thunk: bool,
     },
     Ternary {
