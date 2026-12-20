@@ -449,12 +449,17 @@ impl<'a> Evaluator<'a> {
             | BinaryOp::GreaterThanEqual => {
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
 
-                if lhs.is_undefined() || rhs.is_undefined() {
-                    return Ok(Value::undefined());
+                for operand in [lhs, rhs] {
+                    if !matches!(
+                        operand,
+                        Value::Number(_) | Value::String(_) | Value::Undefined
+                    ) {
+                        return Err(Error::T2010BinaryOpTypes(node.char_index, op.to_string()));
+                    }
                 }
 
-                if !((lhs.is_number() || lhs.is_string()) && (rhs.is_number() || rhs.is_string())) {
-                    return Err(Error::T2010BinaryOpTypes(node.char_index, op.to_string()));
+                if lhs.is_undefined() || rhs.is_undefined() {
+                    return Ok(Value::undefined());
                 }
 
                 if lhs.is_number() && rhs.is_number() {
