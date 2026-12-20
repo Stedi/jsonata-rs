@@ -43,5 +43,35 @@
     "comment": "Calendars and eras cannot be parsed, even when the timestamp cannot match",
     "expr": "$toMillis('2018-02-05', '[Y]-[M]-[D] [C]')",
     "code": "D3133"
+  },
+  {
+    "comment": "Separator-only text does not parse as a number in words",
+    "expr": "$toMillis('2018-01-01 ,', '[Y]-[M]-[D] [Hw]')",
+    "undefinedResult": true
+  },
+  {
+    "comment": "Bare conjunction text does not parse as a number in words",
+    "expr": "$toMillis('2018-01-01 and', '[Y]-[M]-[D] [Hw]')",
+    "undefinedResult": true
+  },
+  {
+    "comment": "Trailing conjunction after a word number does not parse",
+    "expr": "$toMillis('2018-01-01 zero and', '[Y]-[M]-[D] [Hw]')",
+    "undefinedResult": true
+  },
+  {
+    "comment": "Explicit zero still parses as hour zero in words",
+    "expr": "$toMillis('2018-01-01 zero', '[Y]-[M]-[D] [Hw]')",
+    "result": 1514764800000
+  },
+  {
+    "comment": "Words whose prefixes are also number words parse completely",
+    "expr": "[$toMillis('2018-01-01 fourteen', '[Y]-[M]-[D] [Hw]'), $toMillis('2018-01-01 sixteen', '[Y]-[M]-[D] [Hw]'), $toMillis('2018-01-01 tenth', '[Y]-[M]-[D] [Dwo]')]",
+    "result": [1514815200000, 1514822400000, 1515542400000]
+  },
+  {
+    "comment": "A decimal period specifier is still matched as am/pm and does not fix the preceding field width",
+    "expr": "[$toMillis('2018-01-01 12pm', '[Y]-[M]-[D] [h1][P1]'), $toMillis('2018-01-01 12:30:45.12pm', '[Y]-[M]-[D] [h]:[m]:[s].[f001][P1]'), $toMillis('2018-01-01 12:30+1pm', '[Y]-[M]-[D] [h]:[m][Z01][P1]')]",
+    "result": [1514808000000, 1514809845120, 1514806200000]
   }
 ]

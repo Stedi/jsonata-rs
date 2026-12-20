@@ -186,14 +186,17 @@ pub(super) fn tokens() -> impl Iterator<Item = (&'static str, i32)> {
             ("hundredth", 100),
             ("thousand", 1000),
             ("thousandth", 1000),
-            ("and", 0),
         ])
 }
 
 pub(super) fn parse_words(text: &str) -> Option<i32> {
     let mut sum = 0i32;
     let mut current = 0i32;
-    for word in text.split([' ', ',', '-']).filter(|s| !s.is_empty()) {
+    for word in text
+        .split(", ")
+        .flat_map(|s| s.split(" and "))
+        .flat_map(|s| s.split([' ', '-']))
+    {
         let (_, value) = tokens().find(|&(s, _)| s == word)?;
         match value {
             100 => current = current.checked_mul(100)?,

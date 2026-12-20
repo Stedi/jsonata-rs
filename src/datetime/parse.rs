@@ -99,7 +99,7 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
             }
             Part::Field(field) => {
                 let adjacent = matches!(parts.get(index+1), Some(Part::Field(f))
-                    if f.component == 'f' || (f.presentation == Presentation::Decimal && !"Zz".contains(f.component)));
+                    if f.component == 'f' || (f.presentation == Presentation::Decimal && !"ZzP".contains(f.component)));
                 field.match_field(text, adjacent, &mut row, next);
             }
         }
@@ -164,7 +164,10 @@ fn advance(literal: &[u8], prefix: &[usize], mut matched: usize, ch: u8) -> usiz
 fn match_words(text: &[u8], row: &mut [usize], next: &[usize]) {
     static BY_INITIAL: LazyLock<[Vec<&[u8]>; 128]> = LazyLock::new(|| {
         let mut by_initial: [Vec<&[u8]>; 128] = std::array::from_fn(|_| Vec::new());
-        for word in numbers::tokens().map(|(s, _)| s).chain([" ", ",", "-"]) {
+        for word in numbers::tokens()
+            .map(|(s, _)| s)
+            .chain(["and", " ", ",", "-"])
+        {
             if let Some(words) = word
                 .bytes()
                 .next()
@@ -417,7 +420,11 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
         NaiveDate::from_ymd_opt(year, field('M')? as u32, field('D')? as u32)
     };
     let hour = if twelve_hour {
-        field('h')? % 12 + field('P')? * 12
+        let h = field('h')?;
+        if h == 0 {
+            return Err(Error::D3136MissingDateComponents);
+        }
+        h % 12 + field('P')? * 12
     } else {
         field('H')?
     };
@@ -540,10 +547,9 @@ mod tests {
 
     #[test]
     fn period_without_hour_and_hour_without_period_use_twelve_hour_clock() {
-        // 2020-01-01T12:00:00Z
         assert_eq!(
             to_millis("2020-01-01 pm", Some("[Y0001]-[M01]-[D01] [P]")),
-            Ok(Some(1_577_880_000_000))
+            Err(Error::D3136MissingDateComponents)
         );
         assert_eq!(
             to_millis("2020-01-01 05", Some("[Y0001]-[M01]-[D01] [h01]")),

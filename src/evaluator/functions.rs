@@ -3,7 +3,6 @@ use chrono::{Offset, Utc};
 use hashbrown::{DefaultHashBuilder, HashMap};
 use rand::RngExt;
 use regress::{Range, Regex};
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -1190,24 +1189,20 @@ pub fn fn_now<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
 
+    let picture = optional_string_arg!(context, args, 1);
+    let timezone = optional_string_arg!(context, args, 2);
+    let offset = match timezone.as_deref() {
+        Some(zone) => datetime::parse_timezone_offset(zone).ok_or_else(|| {
+            Error::T0410ArgumentNotValid(context.char_index, 2, context.name.to_string())
+        })?,
+        None => Utc.fix(),
+    };
     let now = Utc::now();
-
-    let (picture, timezone) = match args {
-        [picture, timezone] => (picture.as_str(), timezone.as_str()),
-        [picture] => (picture.as_str(), Cow::Borrowed("")),
-        [] => (Cow::Borrowed(""), Cow::Borrowed("")),
-        _ => return Ok(Value::string(context.arena, "")),
-    };
-
-    let offset = if timezone.is_empty() {
-        Utc.fix()
-    } else {
-        datetime::parse_timezone_offset(&timezone)
-            .ok_or_else(|| Error::T0410ArgumentNotValid(2, 1, context.name.to_string()))?
-    };
-    // Without a picture or a timezone, the default picture is ISO 8601.
-    let picture = (!picture.is_empty() || !timezone.is_empty()).then_some(&*picture);
-    let formatted = datetime::format_date(now.timestamp_millis() as f64, picture, Some(offset))?;
+    let formatted = datetime::format_date(
+        now.timestamp_millis() as f64,
+        picture.as_deref(),
+        Some(offset),
+    )?;
     Ok(Value::string(context.arena, &formatted))
 }
 
