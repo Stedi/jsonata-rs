@@ -88,6 +88,14 @@ struct Analyzer<'a> {
     bail: bool,
 }
 
+fn builtin_uses_implicit_ctx(name: &str, arg_count: usize) -> bool {
+    match name {
+        "each" | "sift" => arg_count < 2,
+        "boolean" | "clone" | "keys" | "merge" | "not" | "spread" | "string" => arg_count == 0,
+        _ => false,
+    }
+}
+
 impl<'a> Analyzer<'a> {
     fn bail_full(&mut self) {
         self.bail = true;
@@ -189,6 +197,10 @@ impl<'a> Analyzer<'a> {
             },
 
             AstKind::Var(name) => {
+                if name == "eval" {
+                    self.bail_full();
+                    return;
+                }
                 if name.is_empty() {
                     if matches!(ctx, Context::Unknown) {
                         self.bail_full();
@@ -324,13 +336,12 @@ impl<'a> Analyzer<'a> {
                     return;
                 }
                 if let AstKind::Var(name) = &proc.kind {
+                    if name == "eval" {
+                        self.bail_full();
+                        return;
+                    }
                     if lookup_builtin(name).is_some() {
-                        let uses_implicit_ctx = match name.as_str() {
-                            "each" => args.len() < 2,
-                            "boolean" | "keys" | "merge" | "not" | "string" => args.is_empty(),
-                            _ => false,
-                        };
-                        if uses_implicit_ctx {
+                        if builtin_uses_implicit_ctx(name, args.len()) {
                             self.mark_context_full(ctx);
                         }
                         let arg_consume_full = !matches!(name.as_str(), "count" | "exists");
@@ -456,6 +467,10 @@ impl<'a> Analyzer<'a> {
                 },
 
                 AstKind::Var(name) => {
+                    if name == "eval" {
+                        self.bail_full();
+                        break;
+                    }
                     if name.is_empty() {
                         if matches!(cur, Context::Unknown) {
                             self.bail_full();
@@ -606,7 +621,7 @@ impl<'a> Analyzer<'a> {
 mod tests {
     use bumpalo::Bump;
 
-    use super::FieldMask;
+    use super::{builtin_uses_implicit_ctx, FieldMask};
     use crate::{Expression, Value};
 
     fn assert_projected_matches_full(expr_str: &str, json: &str) {
@@ -663,6 +678,14 @@ mod tests {
             "$keys($)",
             "$string()",
             "$each(function($v, $k) { $k })",
+            "$eval('price')",
+            "$eval('$$.price', a)",
+            "a.$eval('$$.price')",
+            "'price' ~> $eval",
+            "$map(['price'], $eval)",
+            "$clone().price",
+            "$spread().price",
+            "$sift(function($v) { $v = 42 }).price",
             "$ ~> |a|{'x': 1}|",
         ] {
             let e = Expression::parse(full_expr).unwrap();
@@ -671,6 +694,16 @@ mod tests {
                 "expected None (full parse) for `{full_expr}`"
             );
         }
+
+        // Verify implicit-context classification for built-ins landing in parallel PRs
+        // (#266 spread, #268 clone/sift) so adding them to lookup_builtin keeps full context.
+        assert!(builtin_uses_implicit_ctx("clone", 0));
+        assert!(!builtin_uses_implicit_ctx("clone", 1));
+        assert!(builtin_uses_implicit_ctx("spread", 0));
+        assert!(!builtin_uses_implicit_ctx("spread", 1));
+        assert!(builtin_uses_implicit_ctx("sift", 0));
+        assert!(builtin_uses_implicit_ctx("sift", 1));
+        assert!(!builtin_uses_implicit_ctx("sift", 2));
 
         // Parent AST nodes also force full parsing.
         assert!(FieldMask::from_ast(&crate::parser::ast::Ast::new(
