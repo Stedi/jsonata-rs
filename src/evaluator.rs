@@ -542,11 +542,6 @@ impl<'a> Evaluator<'a> {
                 let rhs = isize::try_from(rhs_f as i128)
                     .map_err(|_| Error::D1001NumberOfOutRange(rhs_f))?;
 
-                let size = rhs as i128 - lhs as i128 + 1;
-                if size > 10_000_000 {
-                    return Err(Error::D2014RangeOutOfBounds(node.char_index, size as isize));
-                }
-
                 Ok(Value::range(self.arena, lhs, rhs))
             }
 
@@ -748,11 +743,11 @@ impl<'a> Evaluator<'a> {
                     result = Value::wrap_in_array(
                         self.arena,
                         result,
-                        ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
+                        ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON),
                     );
                 } else {
-                    result =
-                        result.clone_array_with_flags(self.arena, *flags | ArrayFlags::SINGLETON);
+                    result = result
+                        .clone_array_with_flags(self.arena, flags.union(ArrayFlags::SINGLETON));
                 }
             }
         }
@@ -1374,21 +1369,23 @@ impl<'a> Evaluator<'a> {
                 ref update,
                 ref delete,
             } => {
-                if evaluated_args.is_empty() {
-                    return Err(Error::T0410ArgumentNotValid(
-                        char_index,
-                        1,
-                        "transform".to_string(),
-                    ));
-                }
-                if evaluated_args.len() > 1 {
-                    return Err(Error::T0410ArgumentNotValid(
-                        char_index,
-                        2,
-                        "transform".to_string(),
-                    ));
-                }
-                let input = evaluated_args[0];
+                let input = match evaluated_args {
+                    [] => {
+                        return Err(Error::T0410ArgumentNotValid(
+                            char_index,
+                            1,
+                            "transform".to_string(),
+                        ));
+                    }
+                    [input] => input,
+                    _ => {
+                        return Err(Error::T0410ArgumentNotValid(
+                            char_index,
+                            2,
+                            "transform".to_string(),
+                        ));
+                    }
+                };
                 self.apply_transformer(input, pattern, update, delete, frame)
             }
             _ => Err(Error::T1006InvokedNonFunction(char_index)),
@@ -1765,13 +1762,33 @@ mod tests {
             );
         }
 
-        // Value::Range inside input belongs to the cloned copy and must not falsely trigger D1014
+        // Nested Value::Range inside an array in input belongs to the cloned copy and must not falsely trigger D1014
+        let range_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        range_arr.push(Value::range(&arena, 1, 3));
         let root_with_range = Value::object(&arena);
-        root_with_range.insert("r", Value::range(&arena, 1, 3));
+        root_with_range.insert("r", range_arr);
         let expr = JsonAta::new(r#"$v ~> |r|{}|"#, &arena).unwrap();
         expr.assign_var("v", root_with_range);
         let out = expr.evaluate(None, None).unwrap();
-        assert_eq!(out.serialize(false), r#"{"r":[1,2,3]}"#);
+        assert_eq!(out.serialize(false), r#"{"r":[[1,2,3]]}"#);
+
+        // Transformer argument count errors report the exact offending argument index
+        let no_args = JsonAta::new(r#"(|$|{"b": 2}|)()"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(
+            matches!(no_args, Error::T0410ArgumentNotValid(_, 1, _)),
+            "expected T0410 arg 1, got {no_args}"
+        );
+        let too_many_args = JsonAta::new(r#"(|$|{"b": 2}|)({}, {})"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(
+            matches!(too_many_args, Error::T0410ArgumentNotValid(_, 2, _)),
+            "expected T0410 arg 2, got {too_many_args}"
+        );
 
         // Self-aliasing update `|a|$|` must not panic or corrupt the object
         let expr = JsonAta::new(r#"$ ~> |a|$|"#, &arena).unwrap();
@@ -1857,6 +1874,10 @@ mod tests {
             (r#"a in [a]"#, r#"{"a":{"k":1}}"#, "true"),
             (r#"a in a"#, r#"{"a":{"k":1}}"#, "true"),
             (r#"$abs in [$abs]"#, "{}", "true"),
+            (r#"({"f": $abs} ~> |$|{}|).f in [$abs]"#, "{}", "true"),
+            (r#"({"f": $abs} ~> |$|{}|).f in [$floor]"#, "{}", "false"),
+            (r#"({"flag": true} ~> |$|{}|).flag in [true]"#, "{}", "true"),
+            (r#"true in [false]"#, "{}", "false"),
             (r#"($f := function(){1}; $f in [$f])"#, "{}", "true"),
             (r#"-0 in [0]"#, "{}", "true"),
             (r#"null in [null]"#, "{}", "true"),
@@ -1866,5 +1887,20 @@ mod tests {
             let out = expr.evaluate(Some(input), None).unwrap();
             assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
         }
+    }
+
+    #[test]
+    fn range_operator_exact_size_limit_boundary() {
+        let arena = Bump::new();
+
+        // Size past the 10,000,000 limit reports the exact inclusive count (rhs - lhs + 1)
+        let over_limit = JsonAta::new("[0..10000002]", &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(
+            matches!(over_limit, Error::D2014RangeOutOfBounds(_, 10_000_003)),
+            "expected D2014 with size 10_000_003, got {over_limit}"
+        );
     }
 }
