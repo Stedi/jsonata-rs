@@ -12,7 +12,7 @@ pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ArrayFlags, Value};
 
-use evaluator::{frame::Frame, functions::*, Evaluator};
+use evaluator::{frame::Frame, functions::lookup_builtin, Evaluator};
 use parser::ast::Ast;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -46,6 +46,9 @@ impl<'a> JsonAta<'a> {
         arity: usize,
         implementation: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
     ) {
+        if lookup_builtin(name).is_some() {
+            return;
+        }
         self.frame.bind(
             name,
             Value::nativefn(self.arena, name, arity, implementation),
@@ -101,7 +104,7 @@ impl<'a> JsonAta<'a> {
         let input = match input {
             Some(input) => {
                 let input_ast = parser::parse(input)?;
-                let evaluator = Evaluator::new(None, self.arena, None, None);
+                let evaluator = Evaluator::new(self.arena, Value::undefined(), None, None);
                 evaluator.evaluate(&input_ast, Value::undefined(), &Frame::new())?
             }
             None => Value::undefined(),
@@ -114,77 +117,7 @@ impl<'a> JsonAta<'a> {
             input
         };
 
-        macro_rules! bind_native {
-            ($name:literal, $arity:literal, $fn:ident) => {
-                self.frame
-                    .bind($name, Value::nativefn(&self.arena, $name, $arity, $fn));
-            };
-        }
-
-        self.frame.bind("$", input);
-        bind_native!("abs", 1, fn_abs);
-        bind_native!("append", 2, fn_append);
-        bind_native!("assert", 2, fn_assert);
-        bind_native!("average", 1, fn_average);
-        bind_native!("base64decode", 1, fn_base64_decode);
-        bind_native!("base64encode", 1, fn_base64_encode);
-        bind_native!("boolean", 1, fn_boolean);
-        bind_native!("ceil", 1, fn_ceil);
-        bind_native!("contains", 2, fn_contains);
-        bind_native!("count", 1, fn_count);
-        bind_native!("distinct", 1, fn_distinct);
-        bind_native!("each", 2, fn_each);
-        bind_native!("error", 1, fn_error);
-        bind_native!("eval", 2, fn_eval);
-        bind_native!("exists", 1, fn_exists);
-        bind_native!("fromMillis", 3, from_millis);
-        bind_native!("toMillis", 2, to_millis);
-        bind_native!("single", 2, single);
-        bind_native!("filter", 2, fn_filter);
-        bind_native!("floor", 1, fn_floor);
-        bind_native!("formatBase", 2, fn_format_base);
-        bind_native!("formatNumber", 3, fn_format_number);
-        bind_native!("join", 2, fn_join);
-        bind_native!("keys", 1, fn_keys);
-        bind_native!("length", 1, fn_length);
-        bind_native!("lookup", 2, fn_lookup);
-        bind_native!("lowercase", 1, fn_lowercase);
-        bind_native!("map", 2, fn_map);
-        bind_native!("match", 2, fn_match);
-        bind_native!("max", 1, fn_max);
-        bind_native!("merge", 1, fn_merge);
-        bind_native!("min", 1, fn_min);
-        bind_native!("not", 1, fn_not);
-        bind_native!("now", 2, fn_now);
-        bind_native!("number", 1, fn_number);
-        bind_native!("pad", 2, fn_pad);
-        bind_native!("power", 2, fn_power);
-        bind_native!("random", 0, fn_random);
-        bind_native!("reduce", 3, fn_reduce);
-        bind_native!("replace", 4, fn_replace);
-        bind_native!("reverse", 1, fn_reverse);
-        bind_native!("round", 2, fn_round);
-        bind_native!("shuffle", 1, fn_shuffle);
-        bind_native!("sort", 2, fn_sort);
-        bind_native!("split", 3, fn_split);
-        bind_native!("spread", 1, fn_spread);
-        bind_native!("sqrt", 1, fn_sqrt);
-        bind_native!("string", 1, fn_string);
-        bind_native!("substring", 3, fn_substring);
-        bind_native!("substringBefore", 2, fn_substring_before);
-        bind_native!("substringAfter", 2, fn_substring_after);
-        bind_native!("sum", 1, fn_sum);
-        bind_native!("trim", 1, fn_trim);
-        bind_native!("type", 1, fn_type);
-        bind_native!("uppercase", 1, fn_uppercase);
-        bind_native!("zip", 1, fn_zip);
-        bind_native!("millis", 0, fn_millis);
-        bind_native!("uuid", 0, fn_uuid);
-
-        let chain_ast = Some(parser::parse(
-            "function($f, $g) { function($x){ $g($f($x)) } }",
-        )?);
-        let evaluator = Evaluator::new(chain_ast, self.arena, max_depth, time_limit);
+        let evaluator = Evaluator::new(self.arena, input, max_depth, time_limit);
         evaluator.evaluate(&self.ast, input, &self.frame)
     }
 }
@@ -340,6 +273,27 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn root_input_var_is_not_overridden_by_user_binding() {
+        let arena = Bump::new();
+        let jsonata = JsonAta::new("$$.a", &arena).unwrap();
+
+        let override_val = Value::object_with_capacity(&arena, 1);
+        override_val.insert("a", Value::number(&arena, 2));
+        jsonata.assign_var("$", override_val);
+
+        let result = jsonata.evaluate(Some(r#"{"a": 1}"#), None).unwrap();
+        assert_eq!(result.as_f64(), 1.0);
+
+        let binding: serde_json::Value = serde_json::from_str(r#"{"a": 3}"#).unwrap();
+        let mut bindings = HashMap::new();
+        bindings.insert("$", &binding);
+        let result = jsonata
+            .evaluate(Some(r#"{"a": 1}"#), Some(&bindings))
+            .unwrap();
+        assert_eq!(result.as_f64(), 1.0);
     }
 
     #[test]
@@ -959,5 +913,55 @@ mod tests {
             actual == expected_before || actual == expected_after,
             "Expected {expected_before} or {expected_after}, got {actual}"
         );
+    }
+
+    #[test]
+    fn builtin_can_be_shadowed_by_local_binding() {
+        let arena = Bump::new();
+        let jsonata = JsonAta::new("($sum := function($x) { $x + 1 }; $sum(5))", &arena).unwrap();
+        let result = jsonata.evaluate(None, None).unwrap();
+        assert_eq!(result.as_f64(), 6.0);
+    }
+
+    #[test]
+    fn function_chaining_composes_functions() -> Result<()> {
+        let arena = Bump::new();
+        let jsonata = JsonAta::new(r#"($trim ~> $uppercase)("  hello  ")"#, &arena)?;
+        let result = jsonata.evaluate(None, None)?;
+        assert_eq!(result.as_str(), "HELLO");
+        Ok(())
+    }
+
+    #[test]
+    fn evaluate_timeboxed_enforces_depth_and_time_limits() -> Result<()> {
+        let arena = Bump::new();
+        let jsonata = JsonAta::new(
+            "($f := function($n) { $n = 0 ? 0 : $f($n - 1) }; $f(10))",
+            &arena,
+        )?;
+        let depth_err = jsonata.evaluate_timeboxed(None, Some(3), None);
+        assert!(matches!(depth_err, Err(Error::U1001StackOverflow)));
+
+        let timeout_err = jsonata.evaluate_timeboxed(None, None, Some(0));
+        assert!(matches!(timeout_err, Err(Error::U1001Timeout)));
+        Ok(())
+    }
+
+    #[test]
+    fn invoking_builtin_or_bound_function_without_dollar_suggests_dollar() -> Result<()> {
+        let arena = Bump::new();
+        let builtin_err = JsonAta::new(r#"uppercase("hi")"#, &arena)?.evaluate(None, None);
+        assert!(matches!(
+            builtin_err,
+            Err(Error::T1005InvokedNonFunctionSuggest(_, ref name)) if name == "uppercase"
+        ));
+
+        let bound_err =
+            JsonAta::new("($myfn := function($x) { $x }; myfn(1))", &arena)?.evaluate(None, None);
+        assert!(matches!(
+            bound_err,
+            Err(Error::T1005InvokedNonFunctionSuggest(_, ref name)) if name == "myfn"
+        ));
+        Ok(())
     }
 }

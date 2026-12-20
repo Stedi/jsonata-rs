@@ -10,11 +10,23 @@ use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 use std::cell::RefCell;
 use std::collections::{hash_map, HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::parser::ast::*;
 use crate::{Error, Result};
 
+static CHAIN_AST: OnceLock<Ast> = OnceLock::new();
+
+fn chain_ast() -> Result<&'static Ast> {
+    if let Some(ast) = CHAIN_AST.get() {
+        return Ok(ast);
+    }
+    let ast = crate::parser::parse("function($f, $g) { function($x){ $g($f($x)) } }")?;
+    Ok(CHAIN_AST.get_or_init(|| ast))
+}
+
+#[derive(Debug)]
 struct EvaluatorInternal {
     depth: usize,
     started_at: Option<Instant>,
@@ -22,25 +34,30 @@ struct EvaluatorInternal {
     time_limit: Option<usize>,
 }
 
+#[derive(Debug)]
 pub struct Evaluator<'a> {
-    chain_ast: Option<Ast>,
     arena: &'a Bump,
+    root_input: &'a Value<'a>,
+    has_limits: bool,
     internal: RefCell<EvaluatorInternal>,
 }
 
 impl<'a> Evaluator<'a> {
     pub fn new(
-        chain_ast: Option<Ast>,
         arena: &'a Bump,
+        root_input: &'a Value<'a>,
         max_depth: Option<usize>,
         time_limit: Option<usize>,
     ) -> Self {
+        let has_limits = max_depth.is_some() || time_limit.is_some();
+        let started_at = time_limit.map(|_| Instant::now());
         Evaluator {
-            chain_ast,
             arena,
+            root_input,
+            has_limits,
             internal: RefCell::new(EvaluatorInternal {
                 depth: 0,
-                started_at: None,
+                started_at,
                 max_depth,
                 time_limit,
             }),
@@ -65,20 +82,19 @@ impl<'a> Evaluator<'a> {
     }
 
     fn check_limits(&self, inc_or_dec: bool) -> Result<()> {
+        if !self.has_limits {
+            return Ok(());
+        }
         let mut internal = self.internal.borrow_mut();
         internal.depth = if inc_or_dec {
             internal.depth + 1
         } else {
             internal.depth - 1
         };
-        if let Some(started_at) = internal.started_at {
-            if let Some(time_limit) = internal.time_limit {
-                if started_at.elapsed().as_millis() >= time_limit as u128 {
-                    return Err(Error::U1001Timeout);
-                }
+        if let (Some(started_at), Some(time_limit)) = (internal.started_at, internal.time_limit) {
+            if started_at.elapsed().as_millis() >= time_limit as u128 {
+                return Err(Error::U1001Timeout);
             }
-        } else {
-            internal.started_at = Some(Instant::now());
         }
         if let Some(max_depth) = internal.max_depth {
             if internal.depth > max_depth {
@@ -215,8 +231,12 @@ impl<'a> Evaluator<'a> {
     ) -> Result<&'a Value<'a>> {
         Ok(if name.is_empty() {
             input.unwrap_wrapped()
+        } else if name == "$" {
+            self.root_input
         } else if let Some(value) = frame.lookup(name) {
             value
+        } else if let Some((builtin_name, arity, func)) = lookup_builtin(name) {
+            Value::nativefn(self.arena, builtin_name, arity, func)
         } else {
             Value::undefined()
         })
@@ -600,11 +620,7 @@ impl<'a> Evaluator<'a> {
 
                     if lhs.is_function() {
                         // Apply function chaining
-                        let chain = self.evaluate(
-                            self.chain_ast.as_ref().unwrap(),
-                            Value::undefined(),
-                            frame,
-                        )?;
+                        let chain = self.evaluate(chain_ast()?, Value::undefined(), frame)?;
 
                         Ok(self.apply_function(
                             lhs_ast.char_index,
@@ -1228,7 +1244,7 @@ impl<'a> Evaluator<'a> {
         if evaluated_proc.is_undefined() {
             if let AstKind::Path(ref steps) = proc.kind {
                 if let Some(AstKind::Name(ref name)) = steps.first().map(|s| &s.kind) {
-                    if frame.lookup(name).is_some() {
+                    if frame.lookup(name).is_some() || lookup_builtin(name).is_some() {
                         return Err(Error::T1007PartialNonFunctionSuggest(
                             proc.char_index,
                             name.clone(),
@@ -1309,7 +1325,7 @@ impl<'a> Evaluator<'a> {
         if evaluated_proc.is_undefined() {
             if let AstKind::Path(ref steps) = proc.kind {
                 if let AstKind::Name(ref name) = steps[0].kind {
-                    if frame.lookup(name).is_some() {
+                    if frame.lookup(name).is_some() || lookup_builtin(name).is_some() {
                         return Err(Error::T1005InvokedNonFunctionSuggest(
                             proc.char_index,
                             name.clone(),
