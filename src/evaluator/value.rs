@@ -240,6 +240,7 @@ impl<'a> Value<'a> {
                 }
                 Ok(true)
             }
+            Value::Range(_) => Ok(true),
             _ => Ok(false),
         }
     }
@@ -307,7 +308,7 @@ impl<'a> Value<'a> {
         match *self {
             Value::Undefined => false,
             Value::Null => false,
-            Value::Number(n) => n != 0.0,
+            Value::Number(n) => !n.is_nan() && n != 0.0,
             Value::Bool(ref b) => *b,
             Value::String(ref s) => !s.is_empty(),
             Value::Array(ref a, _) => match a.len() {
@@ -325,7 +326,7 @@ impl<'a> Value<'a> {
             Value::Object(ref o) => !o.is_empty(),
             Value::Regex(_) => true, // Treat Regex as truthy if it exists
             Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => false,
-            Value::Range(ref r) => !r.is_empty(),
+            Value::Range(ref r) => !r.is_empty() && !(r.len() == 1 && r.start() == 0),
         }
     }
 
@@ -512,6 +513,7 @@ impl<'a> Value<'a> {
     pub fn get_flags(&self) -> ArrayFlags {
         match self {
             Value::Array(_, flags) => *flags,
+            Value::Range(_) => ArrayFlags::empty(),
             _ => panic!("Not an array"),
         }
     }
@@ -599,5 +601,134 @@ mod tests {
 
         let empty_wrapped = Value::array(&arena, ArrayFlags::WRAPPED);
         assert_eq!(empty_wrapped.unwrap_wrapped(), empty_wrapped);
+    }
+
+    #[test]
+    fn truthiness_of_nan_and_ranges() {
+        let arena = Bump::new();
+        assert!(!Value::number(&arena, f64::NAN).is_truthy());
+        assert!(!Value::number(&arena, 0.0).is_truthy());
+        assert!(!Value::number(&arena, -0.0).is_truthy());
+        assert!(Value::number(&arena, 1.0).is_truthy());
+        assert!(!Value::range(&arena, 0, 0).is_truthy());
+        assert!(Value::range(&arena, 1, 1).is_truthy());
+        assert!(Value::range(&arena, -1, -1).is_truthy());
+        assert!(Value::range(&arena, 0, 1).is_truthy());
+        assert!(Value::range(&arena, -1, 0).is_truthy());
+    }
+
+    #[test]
+    fn range_flags_and_valid_numbers() {
+        let arena = Bump::new();
+        let range = Value::range(&arena, 1, 3);
+        assert_eq!(range.get_flags(), ArrayFlags::empty());
+        assert!(range.is_array_of_valid_numbers().unwrap());
+    }
+
+    #[test]
+    fn value_predicates_null_nan_and_array_of_strings() {
+        let arena = Bump::new();
+
+        assert!(Value::null(&arena).is_null());
+        assert!(!Value::undefined().is_null());
+        assert!(!Value::number(&arena, 0).is_null());
+
+        let str_arr = Value::array(&arena, ArrayFlags::empty());
+        str_arr.push(Value::string(&arena, "a"));
+        str_arr.push(Value::string(&arena, "b"));
+        assert!(str_arr.is_array_of_strings());
+
+        let empty_arr = Value::array(&arena, ArrayFlags::empty());
+        assert!(empty_arr.is_array_of_strings());
+
+        let mixed_arr = Value::array(&arena, ArrayFlags::empty());
+        mixed_arr.push(Value::string(&arena, "a"));
+        mixed_arr.push(Value::number(&arena, 1));
+        assert!(!mixed_arr.is_array_of_strings());
+
+        assert!(!Value::string(&arena, "a").is_array_of_strings());
+
+        assert!(Value::number(&arena, f64::NAN).is_nan());
+        assert!(!Value::number(&arena, 1.0).is_nan());
+        assert!(!Value::string(&arena, "NaN").is_nan());
+    }
+
+    #[test]
+    fn truthiness_of_objects() {
+        let arena = Bump::new();
+
+        let empty_obj = Value::object(&arena);
+        assert!(!empty_obj.is_truthy());
+
+        let non_empty_obj = Value::object(&arena);
+        non_empty_obj.insert("a", Value::number(&arena, 1));
+        assert!(non_empty_obj.is_truthy());
+    }
+
+    #[test]
+    fn range_members_len_and_indexing() {
+        let arena = Bump::new();
+
+        let range = Value::range(&arena, 10, 12);
+        assert!(range.is_truthy());
+        assert!(!range.is_empty());
+        assert_eq!(range.len(), 3);
+        assert_eq!(*range.get_member(0), 10_isize);
+        assert_eq!(*range.get_member(2), 12_isize);
+        assert!(range.get_member(3).is_undefined());
+        assert_eq!(range[1], 11_isize);
+        assert!(range[5].is_undefined());
+    }
+
+    #[test]
+    fn transformer_arity_and_map() {
+        let arena = Bump::new();
+
+        let transformer = crate::JsonAta::new(r#"|$|{"b": 2}|"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(transformer.arity(), 1);
+
+        let mapped_single = crate::JsonAta::new(r#"$map([{"a": 1}], |$|{"b": 2}|)"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert!(mapped_single.is_object());
+        assert_eq!(mapped_single["a"], 1_isize);
+        assert_eq!(mapped_single["b"], 2_isize);
+
+        let mapped_multi =
+            crate::JsonAta::new(r#"$map([{"a": 1}, {"a": 2}], |$|{"b": 3}|)"#, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap();
+        assert_eq!(mapped_multi.len(), 2);
+        assert_eq!(mapped_multi[0]["a"], 1_isize);
+        assert_eq!(mapped_multi[0]["b"], 3_isize);
+        assert_eq!(mapped_multi[1]["a"], 2_isize);
+        assert_eq!(mapped_multi[1]["b"], 3_isize);
+    }
+
+    #[test]
+    fn object_remove_entry() {
+        let arena = Bump::new();
+
+        let obj = Value::object(&arena);
+        obj.insert("a", Value::number(&arena, 1));
+        obj.insert("b", Value::number(&arena, 2));
+        obj.remove_entry("a");
+        assert!(obj.get_entry("a").is_undefined());
+        assert_eq!(*obj.get_entry("b"), 2_isize);
+    }
+
+    #[test]
+    fn partial_eq_str() {
+        let arena = Bump::new();
+
+        assert_eq!(*Value::string(&arena, "hello"), "hello");
+        assert_ne!(*Value::string(&arena, "hello"), "world");
+        assert_ne!(*Value::number(&arena, 1), "1");
+        assert_ne!(*Value::undefined(), "");
     }
 }
