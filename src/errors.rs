@@ -35,6 +35,7 @@ pub enum Error {
     D1002NegatingNonNumeric(usize, String),
     D1004ZeroLengthMatch(usize),
     D1009MultipleKeys(usize, String),
+    D1014TransformOutsideCopy(usize),
     D2014RangeOutOfBounds(usize, isize),
     D2016PaddingTooLong(usize, f64),
     D3001StringNotFinite(usize),
@@ -130,6 +131,7 @@ impl Error {
             Error::D1002NegatingNonNumeric(..) => "D1002",
             Error::D1004ZeroLengthMatch(..) => "D1004",
             Error::D1009MultipleKeys(..) => "D1009",
+            Error::D1014TransformOutsideCopy(..) => "D1014",
             Error::D2014RangeOutOfBounds(..) => "D2014",
             Error::D2016PaddingTooLong(..) => "D2016",
             Error::D3001StringNotFinite(..) => "D3001",
@@ -243,6 +245,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: Regular expression matches zero length string", p),
             D1009MultipleKeys(ref p, ref k) =>
                 write!(f, "{}: Multiple key definitions evaluate to same key: {}", p, k),
+            D1014TransformOutsideCopy(ref p) =>
+                write!(f, "{}: The location in a transform expression can only match objects in the copy that is being transformed", p),
             D2014RangeOutOfBounds(ref p, ref s) =>
                 write!(f, "{}: The size of the sequence allocated by the range operator (..) must not exceed 1e7.  Attempted to allocate {}", p, s),
             D2016PaddingTooLong(ref p, ref s) =>

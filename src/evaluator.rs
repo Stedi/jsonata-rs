@@ -9,7 +9,7 @@ use value::{ArrayFlags, Value};
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 use std::cell::RefCell;
-use std::collections::{hash_map, HashMap};
+use std::collections::{hash_map, HashMap, HashSet};
 use std::time::Instant;
 
 use super::parser::ast::*;
@@ -771,6 +771,10 @@ impl<'a> Evaluator<'a> {
             return Ok(result);
         }
 
+        if !input.is_array() {
+            return Ok(Value::array(self.arena, ArrayFlags::SEQUENCE));
+        }
+
         let mut result: Vec<&'a Value<'a>> = Vec::new();
 
         // Evaluate the step on each member of the input
@@ -1124,6 +1128,7 @@ impl<'a> Evaluator<'a> {
 
     fn evaluate_wildcard(&self, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
         let mut values = BumpVec::new_in(self.arena);
+        let mut flags = ArrayFlags::SEQUENCE;
 
         let input = if input.is_array() && input.has_flags(ArrayFlags::WRAPPED) && !input.is_empty()
         {
@@ -1132,21 +1137,27 @@ impl<'a> Evaluator<'a> {
             input
         };
 
+        let mut push_value = |value: &'a Value<'a>| {
+            if value.is_array() {
+                let value = value.flatten(self.arena);
+                fn_append_internal(&mut values, value);
+                flags = ArrayFlags::empty();
+            } else {
+                values.push(value);
+            }
+        };
+
         if input.is_object() {
             for (_key, value) in input.entries() {
-                if value.is_array() {
-                    let value = value.flatten(self.arena);
-                    fn_append_internal(&mut values, value);
-                } else {
-                    values.push(value)
-                }
+                push_value(value);
             }
         } else if input.is_array() {
-            let value = input.flatten(self.arena);
-            fn_append_internal(&mut values, value);
+            for value in input.members() {
+                push_value(value);
+            }
         }
 
-        Ok(Value::array_from(self.arena, values, ArrayFlags::SEQUENCE))
+        Ok(Value::array_from(self.arena, values, flags))
     }
 
     fn evaluate_descendants(&self, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
@@ -1385,7 +1396,8 @@ impl<'a> Evaluator<'a> {
             ));
         }
 
-        let result = deep_clone_value(input, self.arena);
+        let mut owned = HashSet::new();
+        let result = deep_clone_value(input, self.arena, &mut owned);
 
         let matches = self.evaluate(
             pattern_ast,
@@ -1396,6 +1408,19 @@ impl<'a> Evaluator<'a> {
         if !matches.is_undefined() {
             let matches = Value::wrap_in_array_if_needed(self.arena, matches, ArrayFlags::empty());
             for m in matches.members() {
+                if !matches!(
+                    m,
+                    Value::Undefined
+                        | Value::Null
+                        | Value::Number(_)
+                        | Value::Bool(_)
+                        | Value::String(_)
+                ) && !owned.contains(&(m as *const Value<'a>))
+                {
+                    return Err(Error::D1014TransformOutsideCopy(pattern_ast.char_index));
+                }
+            }
+            for m in matches.members() {
                 let update = self.evaluate(update_ast, m, frame)?;
                 if !update.is_undefined() {
                     if !update.is_object() {
@@ -1403,7 +1428,7 @@ impl<'a> Evaluator<'a> {
                             update_ast.char_index,
                             update.to_string(),
                         ));
-                    } else {
+                    } else if !std::ptr::eq(update, m) {
                         for (key, value) in update.entries() {
                             if !m.is_object() {
                                 return Err(Error::T2011UpdateNotObject(
@@ -1444,20 +1469,31 @@ impl<'a> Evaluator<'a> {
     }
 }
 
-fn deep_clone_value<'a>(value: &'a Value<'a>, arena: &'a Bump) -> &'a mut Value<'a> {
+fn deep_clone_value<'a>(
+    value: &'a Value<'a>,
+    arena: &'a Bump,
+    owned: &mut HashSet<*const Value<'a>>,
+) -> &'a mut Value<'a> {
     match value {
         Value::Array(items, flags) => {
             let cloned = Value::array_with_capacity(arena, items.len(), *flags);
             for item in items.iter() {
-                cloned.push(deep_clone_value(item, arena));
+                cloned.push(deep_clone_value(item, arena, owned));
             }
+            owned.insert(cloned as *const Value<'a>);
             cloned
         }
         Value::Object(entries) => {
             let cloned = Value::object_with_capacity(arena, entries.len());
             for (key, val) in entries.iter() {
-                cloned.insert(key.as_str(), deep_clone_value(val, arena));
+                cloned.insert(key.as_str(), deep_clone_value(val, arena, owned));
             }
+            owned.insert(cloned as *const Value<'a>);
+            cloned
+        }
+        Value::Range(_) => {
+            let cloned = value.clone(arena);
+            owned.insert(cloned as *const Value<'a>);
             cloned
         }
         _ => value.clone(arena),
@@ -1652,5 +1688,77 @@ mod tests {
         .unwrap();
         let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
         assert_eq!(out.serialize(false), r#"{"a":{"x":9}}"#);
+    }
+
+    #[test]
+    fn path_step_after_filtered_array_constructor_does_not_panic() {
+        let arena = Bump::new();
+        for (expr_src, input) in [
+            ("[a][0].a", r#"[[{"a":1}]]"#),
+            ("[a][b=1].a", r#"[{"a":{"b":1}}]"#),
+            (r#"[a][b=1].{"k":b}"#, r#"{"a":{"b":1}}"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert!(
+                out.is_undefined(),
+                "expected undefined for {expr_src} on {input}, got {}",
+                out.serialize(false)
+            );
+        }
+    }
+
+    #[test]
+    fn wildcard_preserves_array_wrapping_for_array_values() {
+        let arena = Bump::new();
+        for (expr_src, input, expected) in [
+            ("*", r#"{"a":[{"b":1}]}"#, r#"[{"b":1}]"#),
+            ("*", r#"{"a":[[{"b":1}],[]]}"#, r#"[{"b":1}]"#),
+            ("*", r#"[[{"a":1}]]"#, r#"[{"a":1}]"#),
+            ("*", r#"{"a":[]}"#, r#"[]"#),
+            ("*", r#"[1]"#, r#"1"#),
+            ("a[0].*", r#"{"a":[{"b":[1]},{"b":[2,3]}]}"#, r#"[1]"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+        }
+    }
+
+    #[test]
+    fn transformer_rejects_external_var_match_with_d1014() {
+        let arena = Bump::new();
+        for (expr_src, input) in [
+            (r#"($ext := {"x": 1}; {} ~> |$ext|{"x": 9}|)"#, "{}"),
+            (r#"($ext := {"x": 1}; {} ~> |$ext|{}, ["x"]|)"#, "{}"),
+            (r#"{} ~> |$sum|{}|"#, "{}"),
+            (r#"{} ~> |function($x){$x}|{}|"#, "{}"),
+            (r#"($r := /foo/; {} ~> |$r|{}|)"#, "{}"),
+            (r#"$ ~> |$$.a|{"x":9}|"#, r#"{"a":{"x":1}}"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let err = expr.evaluate(Some(input), None).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "D1014",
+                "expected D1014 for {expr_src}, got {err}"
+            );
+        }
+
+        // Value::Range inside input belongs to the cloned copy and must not falsely trigger D1014
+        let root_with_range = Value::object(&arena);
+        root_with_range.insert("r", Value::range(&arena, 1, 3));
+        let expr = JsonAta::new(r#"$v ~> |r|{}|"#, &arena).unwrap();
+        expr.assign_var("v", root_with_range);
+        let out = expr.evaluate(None, None).unwrap();
+        assert_eq!(out.serialize(false), r#"{"r":[1,2,3]}"#);
+
+        // Self-aliasing update `|a|$|` must not panic or corrupt the object
+        let expr = JsonAta::new(r#"$ ~> |a|$|"#, &arena).unwrap();
+        let out = expr
+            .evaluate(Some(r#"{"a": {"x": 1, "y": 2}}"#), None)
+            .unwrap();
+        assert_eq!(*out.get_entry("a").get_entry("x"), 1_isize);
+        assert_eq!(*out.get_entry("a").get_entry("y"), 2_isize);
     }
 }
