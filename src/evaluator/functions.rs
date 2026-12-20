@@ -115,10 +115,15 @@ pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, Nat
         "base64encode" => ("base64encode", 1, fn_base64_encode),
         "boolean" => ("boolean", 1, fn_boolean),
         "ceil" => ("ceil", 1, fn_ceil),
+        "clone" => ("clone", 1, fn_clone),
         "contains" => ("contains", 2, fn_contains),
         "count" => ("count", 1, fn_count),
+        "decodeUrl" => ("decodeUrl", 1, fn_decode_url),
+        "decodeUrlComponent" => ("decodeUrlComponent", 1, fn_decode_url_component),
         "distinct" => ("distinct", 1, fn_distinct),
         "each" => ("each", 2, fn_each),
+        "encodeUrl" => ("encodeUrl", 1, fn_encode_url),
+        "encodeUrlComponent" => ("encodeUrlComponent", 1, fn_encode_url_component),
         "error" => ("error", 1, fn_error),
         "eval" => ("eval", 2, fn_eval),
         "exists" => ("exists", 1, fn_exists),
@@ -150,6 +155,7 @@ pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, Nat
         "reverse" => ("reverse", 1, fn_reverse),
         "round" => ("round", 2, fn_round),
         "shuffle" => ("shuffle", 1, fn_shuffle),
+        "sift" => ("sift", 2, fn_sift),
         "sort" => ("sort", 2, fn_sort),
         "split" => ("split", 3, fn_split),
         "spread" => ("spread", 1, fn_spread),
@@ -1838,6 +1844,296 @@ pub fn fn_format_base<'a>(
     }
 
     Ok(Value::string(context.arena, &out))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_sift<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 2);
+
+    let (obj, func) = match args {
+        [func] => {
+            let obj_arg = if context.input.has_flags(ArrayFlags::WRAPPED) {
+                context.input.get_member(0)
+            } else {
+                context.input
+            };
+            (obj_arg, *func)
+        }
+        [obj, func] => (*obj, *func),
+        _ => {
+            return Err(Error::T0410ArgumentNotValid(
+                context.char_index,
+                1,
+                context.name.to_string(),
+            ))
+        }
+    };
+
+    if obj.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    assert_arg!(obj.is_object(), context, 1);
+    assert_arg!(func.is_function(), context, 2);
+
+    let result = Value::object(context.arena);
+    let max_params = func.arity().min(3);
+    let mut has_entries = false;
+
+    for (key, value) in obj.entries() {
+        let key_val: &'a Value<'a> = Value::string(context.arena, key);
+        let all_args = [*value, key_val, obj];
+        let call_args = all_args.get(..max_params).unwrap_or(&all_args);
+        let keep = context.evaluate_function(func, call_args)?;
+        let keep = context.trampoline_evaluate_value(keep)?;
+        if keep.is_truthy() {
+            result.insert(key, value);
+            has_entries = true;
+        }
+    }
+
+    if !has_entries {
+        Ok(Value::undefined())
+    } else {
+        Ok(result)
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_clone<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    Ok(arg.clone(context.arena))
+}
+
+fn is_uri_unescaped(b: u8, encode_component: bool) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
+        || (!encode_component
+            && matches!(
+                b,
+                b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+            ))
+}
+
+fn is_uri_reserved(b: u8) -> bool {
+    matches!(
+        b,
+        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+    )
+}
+
+fn encode_uri_impl(
+    input: &str,
+    encode_component: bool,
+    char_index: usize,
+    func_name: &str,
+) -> Result<String> {
+    if input.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Error::D3140MalformedUrl(
+            char_index,
+            func_name.to_string(),
+            input.to_string(),
+        ));
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut buf = [0u8; 4];
+    for ch in input.chars() {
+        if ch.is_ascii() && is_uri_unescaped(ch as u8, encode_component) {
+            out.push(ch);
+        } else {
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                let hi = char::from_digit(u32::from(b >> 4), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase();
+                let lo = char::from_digit(u32::from(b & 0x0F), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase();
+                out.push('%');
+                out.push(hi);
+                out.push(lo);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_percent_byte(bytes: &[u8], pos: usize) -> Option<u8> {
+    let hi = hex_val(*bytes.get(pos + 1)?)?;
+    let lo = hex_val(*bytes.get(pos + 2)?)?;
+    Some((hi << 4) + lo)
+}
+
+fn decode_uri_impl(
+    input: &str,
+    decode_component: bool,
+    char_index: usize,
+    func_name: &str,
+) -> Result<String> {
+    let malformed =
+        || Error::D3140MalformedUrl(char_index, func_name.to_string(), input.to_string());
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
+        if b != b'%' {
+            let rest = input.get(i..).ok_or_else(malformed)?;
+            let ch = rest.chars().next().ok_or_else(malformed)?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        let first = parse_percent_byte(bytes, i).ok_or_else(malformed)?;
+        if first < 0x80 {
+            if !decode_component && is_uri_reserved(first) {
+                let raw = input.get(i..i + 3).ok_or_else(malformed)?;
+                out.push_str(raw);
+            } else {
+                out.push(char::from(first));
+            }
+            i += 3;
+            continue;
+        }
+
+        let seq_len = match first {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return Err(malformed()),
+        };
+
+        let mut utf8_buf = [0u8; 4];
+        utf8_buf[0] = first;
+        for k in 1..seq_len {
+            let offset = i + k * 3;
+            if bytes.get(offset) != Some(&b'%') {
+                return Err(malformed());
+            }
+            let cont = parse_percent_byte(bytes, offset).ok_or_else(malformed)?;
+            if let Some(slot) = utf8_buf.get_mut(k) {
+                *slot = cont;
+            }
+        }
+
+        let slice = utf8_buf.get(..seq_len).ok_or_else(malformed)?;
+        let decoded = std::str::from_utf8(slice).map_err(|_| malformed())?;
+        out.push_str(decoded);
+        i += seq_len * 3;
+    }
+
+    Ok(out)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_encode_url<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let encoded = encode_uri_impl(&arg.as_str(), false, context.char_index, "encodeUrl")?;
+    Ok(Value::string(context.arena, &encoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_encode_url_component<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let encoded = encode_uri_impl(
+        &arg.as_str(),
+        true,
+        context.char_index,
+        "encodeUrlComponent",
+    )?;
+    Ok(Value::string(context.arena, &encoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_decode_url<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let decoded = decode_uri_impl(&arg.as_str(), false, context.char_index, "decodeUrl")?;
+    Ok(Value::string(context.arena, &decoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_decode_url_component<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let decoded = decode_uri_impl(
+        &arg.as_str(),
+        true,
+        context.char_index,
+        "decodeUrlComponent",
+    )?;
+    Ok(Value::string(context.arena, &decoded))
 }
 
 #[cfg(test)]

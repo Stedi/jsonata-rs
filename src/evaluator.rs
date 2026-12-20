@@ -835,11 +835,11 @@ impl<'a> Evaluator<'a> {
                 } else {
                     let rhs = self.evaluate(rhs_ast, input, frame)?;
 
-                    if !rhs.is_function() {
+                    if !rhs.is_function() && !matches!(rhs, Value::Regex(_)) {
                         return Err(Error::T2006RightSideNotFunction(rhs_ast.char_index));
                     }
 
-                    if lhs.is_function() {
+                    if lhs.is_function() || matches!(lhs, Value::Regex(_)) {
                         // Apply function chaining
                         let chain = self.evaluate(chain_ast()?, Value::undefined(), frame)?;
 
@@ -1948,8 +1948,43 @@ impl<'a> Evaluator<'a> {
                 };
                 self.apply_transformer(input, pattern, update, delete, frame)
             }
+            Value::Regex(ref regex_literal) => Ok(self.apply_regex(regex_literal, evaluated_args)),
             _ => Err(Error::T1006InvokedNonFunction(char_index)),
         }
+    }
+
+    fn apply_regex(
+        &self,
+        regex_literal: &RegexLiteral,
+        evaluated_args: &[&'a Value<'a>],
+    ) -> &'a Value<'a> {
+        let Some(arg) = evaluated_args.first().copied() else {
+            return Value::undefined();
+        };
+        if !arg.is_string() {
+            return Value::undefined();
+        }
+        let text = arg.as_str();
+        let Some(m) = regex_literal.get_regex().find(&text) else {
+            return Value::undefined();
+        };
+        let match_str = text.get(m.range()).unwrap_or("");
+        let start = text
+            .get(..m.start())
+            .map_or(0, |prefix| prefix.encode_utf16().count());
+        let end = start + match_str.encode_utf16().count();
+        let obj = Value::object_with_capacity(self.arena, 4);
+        obj.insert("match", Value::string(self.arena, match_str));
+        obj.insert("start", Value::number(self.arena, start as f64));
+        obj.insert("end", Value::number(self.arena, end as f64));
+        let groups = Value::array_with_capacity(self.arena, m.captures.len(), ArrayFlags::empty());
+        for range in m.captures.iter().flatten() {
+            if let Some(sub) = text.get(range.clone()) {
+                groups.push(Value::string(self.arena, sub));
+            }
+        }
+        obj.insert("groups", groups);
+        obj
     }
 
     fn apply_transformer(
