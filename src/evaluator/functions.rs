@@ -1,15 +1,11 @@
 use base64::Engine;
-use hashbrown::{DefaultHashBuilder, HashMap};
 use rand::RngExt;
-use regress::{Range, Regex};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::datetime;
-use crate::evaluator::RegexLiteral;
 
-use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
@@ -21,7 +17,8 @@ use super::value::{ArrayFlags, Value};
 use super::Evaluator;
 
 mod arguments;
-use arguments::{MatchPattern, Pattern};
+mod matcher;
+use arguments::Pattern;
 
 macro_rules! min_args {
     ($context:ident, $args:ident, $min:literal) => {
@@ -586,8 +583,7 @@ pub fn fn_contains<'a>(
     Ok(Value::bool(match pattern {
         Pattern::Undefined => return Ok(Value::undefined()),
         Pattern::Text(token) => text.contains(token),
-        Pattern::Regex(regex) => regex.find(text).is_some(),
-        Pattern::Matcher(matcher) => !invoke_matcher(&context, matcher, text_input)?.is_undefined(),
+        Pattern::Matcher(matcher) => matcher.contains(&context, text_input, text)?,
     }))
 }
 
@@ -604,46 +600,17 @@ pub fn fn_replace<'a>(
     };
     let limit_value = limit.map(|n| n.ceil() as usize);
     let str_value = text.as_str();
-    let regex = match pattern {
-        Pattern::Undefined => return Ok(Value::undefined()),
-        Pattern::Text("") => return Err(Error::D3010EmptyPattern(context.char_index)),
-        _ if limit.is_some_and(|n| n < 0.0) => {
-            return Err(Error::D3011NegativeLimit(context.char_index))
-        }
-        Pattern::Regex(regex) => regex,
-        Pattern::Matcher(matcher) => {
-            if limit_value == Some(0) {
-                return Ok(text_input);
-            }
-            let matches = collect_matcher_matches(&context, matcher, text_input, limit_value)?;
-            let utf16_units: Vec<u16> = str_value.encode_utf16().collect();
-            let mut out = String::new();
-            let mut last_end = 0usize;
-            for m in matches {
-                let start = m.get_entry("start").as_f64() as usize;
-                let end = m.get_entry("end").as_f64() as usize;
-                let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
-                out.push_str(&String::from_utf16_lossy(slice));
-                match replacement_value {
-                    Value::String(replacement_str) => out.push_str(replacement_str.as_str()),
-                    func if func.is_function() => {
-                        let rep = context
-                            .trampoline_evaluate_value(context.evaluate_function(func, &[m])?)?;
-                        match rep {
-                            Value::String(ref s) => out.push_str(s.as_str()),
-                            _ => {
-                                return Err(Error::D3012InvalidReplacementType(context.char_index))
-                            }
-                        }
-                    }
-                    _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
-                }
-                last_end = end;
-            }
-            let tail = utf16_units.get(last_end..).unwrap_or(&[]);
-            out.push_str(&String::from_utf16_lossy(tail));
-            return Ok(Value::string(context.arena, &out));
-        }
+    match pattern {
+        Pattern::Undefined => Ok(Value::undefined()),
+        Pattern::Text("") => Err(Error::D3010EmptyPattern(context.char_index)),
+        _ if limit.is_some_and(|n| n < 0.0) => Err(Error::D3011NegativeLimit(context.char_index)),
+        Pattern::Matcher(matcher) => matcher.replace(
+            &context,
+            text_input,
+            str_value,
+            replacement_value,
+            limit_value,
+        ),
         Pattern::Text(pattern) => {
             let replacement = match replacement_value {
                 Value::String(s) => s.as_str(),
@@ -657,190 +624,9 @@ pub fn fn_replace<'a>(
                 Some(limit) => str_value.replacen(pattern, replacement, limit),
                 None => str_value.replace(pattern, replacement),
             };
-            return Ok(Value::string(context.arena, &result));
-        }
-    };
-
-    if limit_value == Some(0) {
-        return Ok(text_input);
-    }
-
-    let mut result = String::new();
-    let mut last_end = 0;
-    let mut utf16_pos = 0;
-    let mut utf16_byte = 0;
-
-    for (replacements, m) in regex.find_iter(str_value).enumerate() {
-        if let Some(limit) = limit_value {
-            if replacements >= limit {
-                break;
-            }
-        }
-
-        if m.range().is_empty() {
-            return Err(Error::D1004ZeroLengthMatch(context.char_index));
-        }
-
-        result.push_str(&str_value[last_end..m.start()]);
-
-        // Process replacement based on the replacement_value type
-        let replacement_text = match replacement_value {
-            func if func.is_function() => {
-                utf16_pos += str_value[utf16_byte..m.start()].encode_utf16().count();
-                let start = utf16_pos;
-                utf16_pos += str_value[m.range()].encode_utf16().count();
-                let end = utf16_pos;
-                utf16_byte = m.end();
-
-                let match_obj = replace_match_object(context.arena, str_value, &m, start, end);
-
-                let func_result = context
-                    .trampoline_evaluate_value(context.evaluate_function(func, &[match_obj])?)?;
-
-                match func_result {
-                    Value::String(ref s) => s.as_str().to_string(),
-                    _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
-                }
-            }
-
-            Value::String(replacement_str) => {
-                evaluate_replacement_string(replacement_str.as_str(), str_value, &m)
-            }
-
-            _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
-        };
-
-        result.push_str(&replacement_text);
-        last_end = m.end();
-    }
-
-    result.push_str(&str_value[last_end..]);
-
-    Ok(Value::string(context.arena, &result))
-}
-
-/// Parse and evaluate a replacement string.
-///
-/// Parsing the string is context-dependent because of an odd jsonata behavior:
-/// - if $NM is a valid match group number, it is replaced with the match.
-/// - if $NM is not valid, it is replaced with the match for $M followed by a literal 'N'.
-///
-/// This is why the `Match` object is needed.
-///
-/// # Parameters
-/// - `replacement_str`: The replacement string to parse and evaluate.
-/// - `str_value`: The complete original string, the first argument to `$replace`.
-/// - `m`: The `Match` object for the current match which is being replaced.
-fn evaluate_replacement_string(
-    replacement_str: &str,
-    str_value: &str,
-    m: &regress::Match,
-) -> String {
-    #[derive(Debug)]
-    enum S {
-        Literal,
-        Dollar,
-        Group(u32),
-        End,
-    }
-
-    let mut state = S::Literal;
-    let mut acc = String::new();
-
-    let groups: Vec<Option<Range>> = m.groups().collect();
-    let mut chars = replacement_str.chars();
-
-    loop {
-        let c = chars.next();
-        match (&state, c) {
-            (S::Literal, Some('$')) => {
-                state = S::Dollar;
-            }
-            (S::Literal, Some(c)) => {
-                acc.push(c);
-            }
-            (S::Dollar, Some('$')) => {
-                acc.push('$');
-                state = S::Literal;
-            }
-
-            // Start parsing a group number
-            (S::Dollar, Some(c)) if c.is_numeric() => {
-                let digit = c
-                    .to_digit(10)
-                    .expect("numeric char failed to parse as digit");
-                state = S::Group(digit);
-            }
-
-            // `$` followed by something other than a group number
-            // (including end of string) is treated as a literal `$`
-            (S::Dollar, c) => {
-                acc.push('$');
-                c.inspect(|c| acc.push(*c));
-                state = S::Literal;
-            }
-
-            // Still parsing a group number
-            (S::Group(so_far), Some(c)) if c.is_numeric() => {
-                let digit = c
-                    .to_digit(10)
-                    .expect("numeric char failed to parse as digit");
-
-                let next = so_far * 10 + digit;
-                let groups_len = groups.len() as u32;
-
-                // A bizarre behavior of the jsonata reference implementation is that in $NM if NM is not a
-                // valid group number, it will use $N and treat M as a literal. This is not documented behavior and
-                // feels like a bug, but our test cases cover it in several ways.
-                if next >= groups_len {
-                    if let Some(match_range) = groups.get(*so_far as usize).and_then(|x| x.as_ref())
-                    {
-                        str_value
-                            .get(match_range.start..match_range.end)
-                            .inspect(|s| acc.push_str(s));
-                    } else {
-                        // The capture group did not match.
-                    }
-
-                    acc.push(c);
-
-                    state = S::Literal
-                } else {
-                    state = S::Group(next);
-                }
-            }
-
-            // The group number is complete, so we can now process it
-            (S::Group(index), c) => {
-                if let Some(match_range) = groups.get(*index as usize).and_then(|x| x.as_ref()) {
-                    str_value
-                        .get(match_range.start..match_range.end)
-                        .inspect(|s| acc.push_str(s));
-                } else {
-                    // The capture group did not match.
-                }
-
-                if let Some(c) = c {
-                    if c == '$' {
-                        state = S::Dollar;
-                    } else {
-                        acc.push(c);
-                        state = S::Literal;
-                    }
-                } else {
-                    state = S::End;
-                }
-            }
-            (S::Literal, None) => {
-                state = S::End;
-            }
-
-            (S::End, _) => {
-                break;
-            }
+            Ok(Value::string(context.arena, &result))
         }
     }
-    acc
 }
 
 pub fn fn_split<'a>(
@@ -857,54 +643,12 @@ pub fn fn_split<'a>(
     let substrings: Vec<String> = match separator {
         Pattern::Undefined => return Ok(Value::undefined()),
         _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
-        Pattern::Matcher(matcher) => {
-            let effective_limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
-            let mut results = Vec::new();
-            if effective_limit != 0 {
-                let matches = collect_matcher_matches(&context, matcher, text_input, None)?;
-                let utf16_units: Vec<u16> = str_value.encode_utf16().collect();
-                let mut last_end = 0usize;
-                for m in matches {
-                    if results.len() >= effective_limit {
-                        break;
-                    }
-                    let start = m.get_entry("start").as_f64() as usize;
-                    let end = m.get_entry("end").as_f64() as usize;
-                    let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
-                    results.push(String::from_utf16_lossy(slice));
-                    last_end = end;
-                }
-                if results.len() < effective_limit {
-                    let tail = utf16_units.get(last_end..).unwrap_or(&[]);
-                    results.push(String::from_utf16_lossy(tail));
-                }
-            }
-            results
-        }
-        Pattern::Regex(regex) => {
-            let limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
-            let mut results = Vec::new();
-            if limit != 0 {
-                let mut last_end = 0;
-
-                for m in regex.find_iter(str_value) {
-                    if results.len() >= limit {
-                        break;
-                    }
-                    if m.range().is_empty() {
-                        return Err(Error::D1004ZeroLengthMatch(context.char_index));
-                    }
-
-                    results.push(str_value[last_end..m.start()].to_string());
-                    last_end = m.end();
-                }
-
-                if results.len() < limit {
-                    results.push(str_value[last_end..].to_string());
-                }
-            }
-            results
-        }
+        Pattern::Matcher(matcher) => matcher.split(
+            &context,
+            text_input,
+            str_value,
+            limit.map(|n| n.ceil() as usize),
+        )?,
         Pattern::Text("") => str_value
             .chars()
             .take(limit.map_or(usize::MAX, |n| n as usize))
@@ -1774,7 +1518,7 @@ pub fn fn_match<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let (text_input @ Value::String(text), (pattern, limit)) =
+    let (text_input @ Value::String(text), (matcher, limit)) =
         arguments::string(&context, args, |a| Ok((a.matcher()?, a.optional_number()?)))?
     else {
         return Ok(Value::undefined());
@@ -1782,175 +1526,7 @@ pub fn fn_match<'a>(
     if limit.is_some_and(|n| n < 0.0) {
         return Err(Error::D3040NegativeLimit(context.char_index));
     }
-    let limit = limit.map(|n| n.ceil() as usize);
-    match pattern {
-        MatchPattern::Regex(regex) => Ok(evaluate_match(
-            context.arena,
-            regex.get_regex(),
-            text,
-            limit,
-        )),
-        MatchPattern::Matcher(matcher) => {
-            let matches = collect_matcher_matches(&context, matcher, text_input, limit)?;
-            let result =
-                Value::array_with_capacity(context.arena, matches.len(), ArrayFlags::empty());
-            for m in matches {
-                let entry = Value::object_with_capacity(context.arena, 3);
-                entry.insert("match", m.get_entry("match"));
-                entry.insert("index", m.get_entry("start"));
-                entry.insert("groups", m.get_entry("groups"));
-                result.push(entry);
-            }
-            Ok(result)
-        }
-    }
-}
-
-fn invoke_matcher<'a>(
-    context: &FunctionContext<'a, '_>,
-    matcher: &'a Value<'a>,
-    str_val: &'a Value<'a>,
-) -> Result<&'a Value<'a>> {
-    let raw = context.evaluate_function(matcher, &[str_val])?;
-    let result = context.trampoline_evaluate_value(raw)?;
-    if !result.is_undefined() {
-        let valid = result.is_object()
-            && (result.get_entry("start").is_number()
-                || result.get_entry("end").is_number()
-                || result.get_entry("groups").is_array()
-                || result.get_entry("next").is_function());
-        if !valid {
-            return Err(Error::T1010InvalidMatcher(
-                context.char_index,
-                context.name.to_string(),
-            ));
-        }
-    }
-    Ok(result)
-}
-
-fn collect_matcher_matches<'a>(
-    context: &FunctionContext<'a, '_>,
-    matcher: &'a Value<'a>,
-    str_val: &'a Value<'a>,
-    limit: Option<usize>,
-) -> Result<Vec<&'a Value<'a>>> {
-    let max_count = limit.unwrap_or(usize::MAX);
-    let mut matches = Vec::new();
-    if max_count == 0 {
-        return Ok(matches);
-    }
-    let mut current = invoke_matcher(context, matcher, str_val)?;
-    while !current.is_undefined() {
-        matches.push(current);
-        if matches.len() >= max_count {
-            break;
-        }
-        let next_fn = current.get_entry("next");
-        if !next_fn.is_function() {
-            break;
-        }
-        let raw_next = context.evaluate_function(next_fn, &[])?;
-        current = context.trampoline_evaluate_value(raw_next)?;
-    }
-    Ok(matches)
-}
-
-fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a Value<'a> {
-    let capture_groups = m
-        .groups()
-        // Skip the first group which is the entire match
-        .skip(1)
-        .filter_map(|group| group.map(|range| &*Value::string(arena, &input_str[range])));
-
-    let group_vec = BumpVec::from_iter_in(capture_groups, arena);
-    arena.alloc(Value::Array(group_vec, ArrayFlags::empty()))
-}
-
-fn replace_match_object<'a>(
-    arena: &'a Bump,
-    input_str: &str,
-    m: &regress::Match,
-    start: usize,
-    end: usize,
-) -> &'a Value<'a> {
-    let mut match_obj: HashMap<BumpString, &Value<'a>, DefaultHashBuilder, &Bump> =
-        HashMap::with_capacity_and_hasher_in(4, DefaultHashBuilder::default(), arena);
-    match_obj.insert(
-        BumpString::from_str_in("match", arena),
-        Value::string(arena, &input_str[m.range()]),
-    );
-    match_obj.insert(
-        BumpString::from_str_in("start", arena),
-        Value::number(arena, start as f64),
-    );
-    match_obj.insert(
-        BumpString::from_str_in("end", arena),
-        Value::number(arena, end as f64),
-    );
-    match_obj.insert(
-        BumpString::from_str_in("groups", arena),
-        match_groups(arena, input_str, m),
-    );
-    arena.alloc(Value::Object(match_obj))
-}
-
-/// An inner helper which evaluates the `$match` function.
-///
-/// The return value is a Value::Array which looks like:
-///
-/// [
-///   {
-///     "match": "ab",
-///     "index": 0,
-///     "groups": ["b"]
-///   },
-///   {
-///     "match": "abb",
-///     "index": 2,
-///     "groups": ["bb"]
-///   },
-///   {
-///     "match": "abb",
-///     "index": 5,
-///     "groups": ["bb" ]
-///   }
-/// ]
-fn evaluate_match<'a>(
-    arena: &'a Bump,
-    regex: &Regex,
-    input_str: &str,
-    limit: Option<usize>,
-) -> &'a Value<'a> {
-    let limit = limit.unwrap_or(usize::MAX);
-
-    let key_match = BumpString::from_str_in("match", arena);
-    let key_index = BumpString::from_str_in("index", arena);
-    let key_groups = BumpString::from_str_in("groups", arena);
-
-    let mut matches: bumpalo::collections::Vec<&Value<'a>> =
-        bumpalo::collections::Vec::new_in(arena);
-
-    // Regex ranges are byte offsets, but JavaScript match indices count UTF-16 units.
-    let mut previous = 0;
-    let mut index = 0;
-    for m in regex.find_iter(input_str).take(limit) {
-        index += input_str[previous..m.start()].encode_utf16().count();
-        previous = m.start();
-        let match_str = Value::string(arena, &input_str[m.range()]);
-        let index_val = Value::number(arena, index as f64);
-        let groups_val = match_groups(arena, input_str, &m);
-
-        let mut match_obj: HashMap<BumpString, &Value<'a>, DefaultHashBuilder, &Bump> =
-            HashMap::with_capacity_and_hasher_in(3, DefaultHashBuilder::default(), arena);
-        match_obj.insert(key_match.clone(), match_str);
-        match_obj.insert(key_index.clone(), index_val);
-        match_obj.insert(key_groups.clone(), groups_val);
-
-        matches.push(arena.alloc(Value::Object(match_obj)));
-    }
-
-    arena.alloc(Value::Array(matches, ArrayFlags::empty()))
+    matcher.find_matches(&context, text_input, text, limit.map(|n| n.ceil() as usize))
 }
 
 #[expect(

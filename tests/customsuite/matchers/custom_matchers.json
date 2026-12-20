@@ -40,5 +40,71 @@
         "expr": "($m := λ($s){{'bad': true}}; $contains('abc', $m))",
         "data": null,
         "code": "T1010"
+    },
+    {
+        "description": "$replace with custom matcher expands $0, $1, and $$ in string replacement",
+        "expr": "($m := λ($s){{'match':'ab','start':0,'end':2,'groups':['b']}}; $replace('abc', $m, '$$[$0:$1]'))",
+        "data": null,
+        "result": "$[ab:b]c"
+    },
+    {
+        "description": "$replace with custom matcher and limit 0 returns input without invoking matcher",
+        "expr": "($m := λ($s){{'bad': true}}; $replace('abc', $m, 'x', 0))",
+        "data": null,
+        "result": "abc"
+    },
+    {
+        "description": "$split with custom matcher and limit 0 returns empty array without invoking matcher",
+        "expr": "($m := λ($s){{'bad': true}}; $split('abc', $m, 0))",
+        "data": null,
+        "result": []
+    },
+    {
+        "description": "$split with custom matcher stops lazily at limit without calling next past limit",
+        "expr": "($m := λ($s){{'match':',','start':1,'end':2,'groups':[],'next':λ(){{'bad': true}}}}; $split('a,b,c', $m, 1))",
+        "data": null,
+        "result": ["a"]
+    },
+    {
+        "description": "$replace with custom matcher handles UTF-16 surrogate-pair offsets",
+        "expr": "($m := λ($s){{'match':'a','start':2,'end':3,'groups':[]}}; $replace('😀a😀', $m, 'X'))",
+        "data": null,
+        "result": "😀X😀"
+    },
+    {
+        "description": "$replace with regex treats non-ASCII numeric char after $ literally",
+        "expr": "$replace('abc', /b/, '$²')",
+        "data": null,
+        "result": "a$²c"
+    },
+    {
+        "description": "$split with custom matcher without limit includes trailing segment",
+        "expr": "($m := λ($s){{'match':',','start':1,'end':2,'groups':[]}}; $split('a,b', $m))",
+        "data": null,
+        "result": ["a", "b"]
+    },
+    {
+        "description": "$replace with custom matcher raises D3012 on undefined replacement",
+        "expr": "($m := λ($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, undefined))",
+        "data": null,
+        "code": "D3012"
+    },
+    {
+        "description": "$replace with custom matcher resolves $01 against group_count",
+        "expr": "($m := λ($s){{'match':'ab','start':0,'end':2,'groups':['b']}}; $replace('abc', $m, '$01'))",
+        "data": null,
+        "result": "bc"
+    },
+    {
+        "description": "$match rejects non-matcher non-regex argument with T0410",
+        "expr": "$match('abc', 'a')",
+        "data": null,
+        "code": "T0410"
+    },
+    {
+        "description": "$contains accepts custom matcher returning only start, end, groups, or next",
+        "expr": "[$contains('a', λ($s){{'start': 0}}), $contains('a', λ($s){{'end': 1}}), $contains('a', λ($s){{'groups': []}}), $contains('a', λ($s){{'next': λ(){undefined}}})]",
+        "data": null,
+        "result": [true, true, true, true]
     }
 ]

@@ -1,4 +1,5 @@
-use super::{ArrayFlags, Error, FunctionContext, RegexLiteral, Result, Value};
+use super::matcher::Matcher;
+use super::{ArrayFlags, Error, FunctionContext, Result, Value};
 
 // Keep the one-based position on failure. Trying the context form of a call
 // shouldn't allocate an error for the explicit form.
@@ -12,13 +13,7 @@ pub(super) struct Arguments<'s, 'a> {
 pub(super) enum Pattern<'a> {
     Undefined,
     Text(&'a str),
-    Regex(&'a RegexLiteral),
-    Matcher(&'a Value<'a>),
-}
-
-pub(super) enum MatchPattern<'a> {
-    Regex(&'a RegexLiteral),
-    Matcher(&'a Value<'a>),
+    Matcher(Matcher<'a>),
 }
 
 impl<'a> Arguments<'_, 'a> {
@@ -66,17 +61,17 @@ impl<'a> Arguments<'_, 'a> {
     pub(super) fn pattern(&mut self) -> Parsed<Pattern<'a>> {
         match self.next()? {
             Value::String(text) => Ok(Pattern::Text(text.as_str())),
-            Value::Regex(regex) => Ok(Pattern::Regex(regex)),
+            Value::Regex(regex) => Ok(Pattern::Matcher(Matcher::Regex(regex))),
             Value::Undefined => Ok(Pattern::Undefined),
-            value if value.is_function() => Ok(Pattern::Matcher(value)),
+            value if value.is_function() => Ok(Pattern::Matcher(Matcher::Custom(value))),
             _ => Err(self.index),
         }
     }
 
-    pub(super) fn matcher(&mut self) -> Parsed<MatchPattern<'a>> {
+    pub(super) fn matcher(&mut self) -> Parsed<Matcher<'a>> {
         match self.next()? {
-            Value::Regex(regex) => Ok(MatchPattern::Regex(regex)),
-            value if value.is_function() => Ok(MatchPattern::Matcher(value)),
+            Value::Regex(regex) => Ok(Matcher::Regex(regex)),
+            value if value.is_function() => Ok(Matcher::Custom(value)),
             _ => Err(self.index),
         }
     }
