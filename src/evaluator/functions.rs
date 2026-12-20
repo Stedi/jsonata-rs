@@ -2010,6 +2010,199 @@ pub fn fn_eval<'a>(
         .map_err(|err| Error::D3121EvalDynamicError(context.char_index, err.to_string()))
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_average<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
+
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    let arr = Value::wrap_in_array_if_needed(context.arena, arg, ArrayFlags::empty());
+
+    if arr.is_empty() {
+        return Ok(Value::undefined());
+    }
+
+    let mut sum = 0.0;
+    let mut count = 0usize;
+
+    for member in arr.members() {
+        assert_array_of_type!(member.is_number(), context, 1, "number");
+        sum += member.as_f64();
+        count += 1;
+    }
+
+    Ok(Value::number(context.arena, sum / count as f64))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_shuffle<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    let arr = Value::wrap_in_array_if_needed(context.arena, arg, ArrayFlags::empty());
+    let mut items: Vec<&'a Value<'a>> = arr.members().collect();
+    let mut rng = rand::rng();
+    for i in (1..items.len()).rev() {
+        let j = rng.random_range(0..=i);
+        items.swap(i, j);
+    }
+
+    let result = Value::array_with_capacity(context.arena, items.len(), ArrayFlags::empty());
+    for item in items {
+        result.push(item);
+    }
+    Ok(result)
+}
+
+fn spread_inner<'a>(arena: &'a Bump, arg: &'a Value<'a>) -> &'a Value<'a> {
+    if arg.is_array() {
+        let result = Value::array(arena, ArrayFlags::empty());
+        let mut has_non_undefined = false;
+        for member in arg.members() {
+            let spread = spread_inner(arena, member);
+            if spread.is_undefined() {
+                continue;
+            }
+            has_non_undefined = true;
+            if spread.is_array() {
+                for sub in spread.members() {
+                    result.push(sub);
+                }
+            } else {
+                result.push(spread);
+            }
+        }
+        if has_non_undefined {
+            result
+        } else {
+            Value::undefined()
+        }
+    } else if arg.is_object() {
+        let result = Value::array(arena, ArrayFlags::SEQUENCE);
+        for (k, v) in arg.entries() {
+            let obj = Value::object_with_capacity(arena, 1);
+            obj.insert(k, v);
+            result.push(obj);
+        }
+        result
+    } else {
+        arg
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_spread<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+
+    let arg = if let Some(&arg) = args.first() {
+        arg
+    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
+        context.input.get_member(0)
+    } else {
+        context.input
+    };
+
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    Ok(spread_inner(context.arena, arg))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_format_base<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 2);
+
+    let value = args.first().copied().unwrap_or_else(Value::undefined);
+    if value.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(value.is_number(), context, 1);
+
+    let radix = match args.get(1).copied() {
+        None => 10.0,
+        Some(r) if r.is_undefined() => 10.0,
+        Some(r) => {
+            assert_arg!(r.is_number(), context, 2);
+            r.as_f64().round_ties_even()
+        }
+    };
+
+    if !(2.0..=36.0).contains(&radix) {
+        return Err(Error::D3100InvalidRadix(context.char_index, radix));
+    }
+
+    let radix_u = radix as u32;
+    let rounded = value.as_f64().round_ties_even();
+    if !rounded.is_finite() {
+        return Err(Error::D3001StringNotFinite(context.char_index));
+    }
+
+    if rounded == 0.0 {
+        return Ok(Value::string(context.arena, "0"));
+    }
+
+    let negative = rounded.is_sign_negative();
+    let mut mag = rounded.abs();
+    let base = f64::from(radix_u);
+    let mut digits = Vec::new();
+
+    // Every finite f64 integer fits in at most 1024 base-2 digits (f64::MAX < 2^1024).
+    for _ in 0..1024 {
+        if mag < 1.0 {
+            break;
+        }
+        if let Some(ch) = char::from_digit((mag % base) as u32, radix_u) {
+            digits.push(ch);
+        }
+        mag = (mag / base).floor();
+    }
+
+    let mut out = String::with_capacity(digits.len() + usize::from(negative));
+    if negative {
+        out.push('-');
+    }
+    for ch in digits.into_iter().rev() {
+        out.push(ch);
+    }
+
+    Ok(Value::string(context.arena, &out))
+}
+
 #[cfg(test)]
 mod eval_tests {
     use bumpalo::Bump;
@@ -2136,6 +2329,43 @@ mod datetime_tests {
             if let Ok(val) = result {
                 assert_eq!(val.as_f64(), 0.0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod simple_builtin_tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn spread_array_preserves_singleton_and_average_shuffle_require_arg() {
+        let arena = Bump::new();
+        for (expr_src, expected) in [
+            (r#"$spread([{}, {"a": 1}])"#, r#"[{"a":1}]"#),
+            (r#"$spread([{"a": 1}])"#, r#"[{"a":1}]"#),
+            (r#"$spread([{}])"#, r#"[]"#),
+            (r#"$spread({"a": 1})"#, r#"{"a":1}"#),
+            (r#"$spread([1])"#, r#"[1]"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some("{}"), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
+
+        for expr_src in ["$spread([])", "$spread({})", "$spread([missing])"] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            assert!(
+                expr.evaluate(Some("{}"), None).unwrap().is_undefined(),
+                "expected undefined for {expr_src}"
+            );
+        }
+
+        for expr_src in ["$average()", "$shuffle()"] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let err = expr.evaluate(Some("{}"), None).unwrap_err();
+            assert_eq!(err.code(), "T0410", "expected T0410 for {expr_src}");
         }
     }
 }

@@ -64,6 +64,7 @@ pub enum Error {
     D3091FractionOptionalFollowedByDigit(usize),
     D3092PercentWithExponent(usize),
     D3093InvalidExponentDigits(usize),
+    D3100InvalidRadix(usize, f64),
     D3120EvalSyntaxError(usize, String),
     D3121EvalDynamicError(usize, String),
     D3141Assert(String),
@@ -187,6 +188,7 @@ impl Error {
             Error::D3091FractionOptionalFollowedByDigit(..) => "D3091",
             Error::D3092PercentWithExponent(..) => "D3092",
             Error::D3093InvalidExponentDigits(..) => "D3093",
+            Error::D3100InvalidRadix(..) => "D3100",
             Error::D3110InvalidTimestamp(..) => "D3110",
             Error::D3120EvalSyntaxError(..) => "D3120",
             Error::D3121EvalDynamicError(..) => "D3121",
@@ -356,6 +358,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: A sub-picture that contains a 'percent' or 'per-mille' character must not contain a character treated as an 'exponent-separator'", p),
             D3093InvalidExponentDigits(ref p) =>
                 write!(f, "{}: The exponent part of the sub-picture must comprise only of one or more characters that are members of the 'decimal digit family'", p),
+            D3100InvalidRadix(ref p, ref v) =>
+                write!(f, "{}: The radix of the formatBase function must be between 2 and 36.  It was given {}", p, v),
             D3110InvalidTimestamp(ref m) => write!(f, "The argument of the toMillis function must be an ISO 8601 formatted timestamp. Given {}", m),
             D3120EvalSyntaxError(ref p, ref v) =>
                 write!(f, "{}: Syntax error in expression passed to function eval: {}", p, v),
