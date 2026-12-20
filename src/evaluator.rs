@@ -28,6 +28,96 @@ fn chain_ast() -> Result<&'static Ast> {
     Ok(CHAIN_AST.get_or_init(|| ast))
 }
 
+fn is_plain_ast(ast: &Ast) -> bool {
+    ast.predicates.is_none()
+        && ast.stages.is_none()
+        && ast.group_by.is_none()
+        && !ast.keep_array
+        && !ast.keep_singleton_array
+        && !ast.cons_array
+}
+
+fn eval_literal_cmp(
+    op: &BinaryOp,
+    lhs: &Value<'_>,
+    rhs_ast: &Ast,
+    char_index: usize,
+) -> Option<Result<bool>> {
+    if !is_plain_ast(rhs_ast) {
+        return None;
+    }
+    match rhs_ast.kind {
+        AstKind::Number(rhs) => match lhs {
+            Value::Number(l) => Some(Ok(match op {
+                BinaryOp::LessThan => *l < rhs,
+                BinaryOp::LessThanEqual => *l <= rhs,
+                BinaryOp::GreaterThan => *l > rhs,
+                BinaryOp::GreaterThanEqual => *l >= rhs,
+                _ => unreachable!(),
+            })),
+            Value::String(_) => Some(Err(Error::T2009BinaryOpMismatch(
+                char_index,
+                lhs.to_string(),
+                format!("{:#?}", rhs),
+                op.to_string(),
+            ))),
+            _ => Some(Err(Error::T2010BinaryOpTypes(char_index, op.to_string()))),
+        },
+        AstKind::String(ref rhs) => match lhs {
+            Value::String(l) => Some(Ok(match op {
+                BinaryOp::LessThan => l.as_str() < rhs.as_str(),
+                BinaryOp::LessThanEqual => l.as_str() <= rhs.as_str(),
+                BinaryOp::GreaterThan => l.as_str() > rhs.as_str(),
+                BinaryOp::GreaterThanEqual => l.as_str() >= rhs.as_str(),
+                _ => unreachable!(),
+            })),
+            Value::Number(_) => Some(Err(Error::T2009BinaryOpMismatch(
+                char_index,
+                lhs.to_string(),
+                format!("{:#?}", rhs),
+                op.to_string(),
+            ))),
+            _ => Some(Err(Error::T2010BinaryOpTypes(char_index, op.to_string()))),
+        },
+        _ => None,
+    }
+}
+
+fn eval_literal_eq(lhs: &Value<'_>, rhs_ast: &Ast) -> Option<bool> {
+    if !is_plain_ast(rhs_ast) {
+        return None;
+    }
+    match rhs_ast.kind {
+        AstKind::String(ref rhs) => {
+            Some(matches!(lhs, Value::String(l) if l.as_str() == rhs.as_str()))
+        }
+        AstKind::Number(rhs) => Some(matches!(lhs, Value::Number(l) if *l == rhs)),
+        AstKind::Bool(rhs) => Some(matches!(lhs, Value::Bool(l) if *l == rhs)),
+        AstKind::Null => Some(matches!(lhs, Value::Null)),
+        _ => None,
+    }
+}
+
+fn plain_string_literal(ast: &Ast) -> Option<&str> {
+    if is_plain_ast(ast) {
+        if let AstKind::String(ref s) = ast.kind {
+            return Some(s.as_str());
+        }
+    }
+    None
+}
+
+fn plain_filter_var(predicate: &Ast, is_tuple_stream: bool) -> Option<&str> {
+    if !is_tuple_stream && is_plain_ast(predicate) {
+        if let AstKind::Var(ref name) = predicate.kind {
+            if !name.is_empty() {
+                return Some(name.as_str());
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug)]
 struct EvaluatorInternal {
     depth: usize,
@@ -292,14 +382,68 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
-        struct Group<'a> {
-            pub data: &'a Value<'a>,
-            pub index: usize,
+        let reduce = input.has_flags(ArrayFlags::TUPLE_STREAM);
+
+        // Fast path: single non-array input with a small object constructor.
+        // Avoids wrapping `input`, building an intermediate groups HashMap, and
+        // allocating throwaway BumpStrings for static literal keys.
+        // Keys are evaluated and deduplicated before values, preserving slow-path
+        // binding visibility and error precedence.
+        if !input.is_array() && object.len() <= 8 {
+            let mut entries: [Option<(&str, &Ast)>; 8] = [None; 8];
+            let mut entries_len = 0usize;
+
+            for (key_ast, val_ast) in object {
+                let key_str: &str = if let Some(s) = plain_string_literal(key_ast) {
+                    s
+                } else {
+                    let key = self.evaluate(key_ast, input, frame)?;
+                    if key.is_undefined() {
+                        continue;
+                    }
+                    match key {
+                        Value::String(ref s) => s.as_str(),
+                        _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
+                    }
+                };
+
+                if entries
+                    .iter()
+                    .flatten()
+                    .any(|(existing, _)| *existing == key_str)
+                {
+                    return Err(Error::D1009MultipleKeys(char_index, key_str.to_string()));
+                }
+                if let Some(slot) = entries.get_mut(entries_len) {
+                    *slot = Some((key_str, val_ast));
+                    entries_len += 1;
+                }
+            }
+
+            let result = Value::object_with_capacity(self.arena, entries_len);
+            for (key_str, val_ast) in entries.into_iter().flatten() {
+                let value = self.evaluate(val_ast, input, frame)?;
+                if !value.is_undefined() {
+                    result.insert(key_str, value);
+                }
+            }
+
+            return Ok(result);
         }
 
-        let mut groups: ArenaHashMap<&'a str, Group<'a>, DefaultHashBuilder, &'a Bump> =
+        enum GroupData<'a> {
+            Single(&'a Value<'a>),
+            Many(BumpVec<'a, &'a Value<'a>>, ArrayFlags),
+        }
+
+        struct Group<'a, 'b> {
+            pub data: GroupData<'a>,
+            pub index: usize,
+            pub val_ast: &'b Ast,
+        }
+
+        let mut groups: ArenaHashMap<&'a str, Group<'a, '_>, DefaultHashBuilder, &'a Bump> =
             ArenaHashMap::with_capacity_in(object.len(), self.arena);
-        let reduce = input.has_flags(ArrayFlags::TUPLE_STREAM);
 
         let input = if input.is_array() && input.is_empty() && !reduce {
             let input = Value::array_with_capacity(self.arena, 1, input.get_flags());
@@ -321,17 +465,22 @@ impl<'a> Evaluator<'a> {
             };
 
             for (index, pair) in object.iter().enumerate() {
-                let key = if reduce {
-                    self.evaluate(&pair.0, &item["@"], tuple_frame.as_ref().unwrap())?
+                let key_str = if let Some(s) = plain_string_literal(&pair.0) {
+                    // Reuse arena-allocated key only when inserting into groups
+                    self.arena.alloc_str(s)
                 } else {
-                    self.evaluate(&pair.0, item, frame)?
-                };
-                if key.is_undefined() {
-                    continue;
-                }
-                let key_str = match key {
-                    Value::String(ref s) => s.as_str(),
-                    _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
+                    let key = if let Some(ref tuple_frame) = tuple_frame {
+                        self.evaluate(&pair.0, &item["@"], tuple_frame)?
+                    } else {
+                        self.evaluate(&pair.0, item, frame)?
+                    };
+                    if key.is_undefined() {
+                        continue;
+                    }
+                    match key {
+                        Value::String(ref s) => s.as_str(),
+                        _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
+                    }
                 };
 
                 match groups.entry(key_str) {
@@ -340,13 +489,33 @@ impl<'a> Evaluator<'a> {
                         if group.index != index {
                             return Err(Error::D1009MultipleKeys(char_index, key_str.to_string()));
                         }
-                        group.data = fn_append(
-                            self.fn_context("append", char_index, input, frame),
-                            &[group.data, item],
-                        )?;
+                        match &mut group.data {
+                            GroupData::Single(first) => {
+                                if first.is_undefined() {
+                                    *first = item;
+                                } else if !item.is_undefined() {
+                                    let flags = if first.is_array() {
+                                        first.get_flags()
+                                    } else {
+                                        ArrayFlags::SEQUENCE
+                                    };
+                                    let mut vec = BumpVec::with_capacity_in(4, self.arena);
+                                    fn_append_internal(&mut vec, first);
+                                    fn_append_internal(&mut vec, item);
+                                    group.data = GroupData::Many(vec, flags);
+                                }
+                            }
+                            GroupData::Many(vec, _) => {
+                                fn_append_internal(vec, item);
+                            }
+                        }
                     }
                     HashEntry::Vacant(entry) => {
-                        entry.insert(Group { data: item, index });
+                        entry.insert(Group {
+                            data: GroupData::Single(item),
+                            index,
+                            val_ast: &pair.1,
+                        });
                     }
                 };
             }
@@ -355,16 +524,20 @@ impl<'a> Evaluator<'a> {
         let result = Value::object_with_capacity(self.arena, groups.len());
 
         for (key, group) in groups {
+            let group_value = match group.data {
+                GroupData::Single(v) => v,
+                GroupData::Many(vec, flags) => Value::array_from(self.arena, vec, flags),
+            };
             let value = if reduce {
-                let tuple = self.reduce_tuple_stream(char_index, group.data, input, frame)?;
+                let tuple = self.reduce_tuple_stream(char_index, group_value, input, frame)?;
                 let context = &tuple["@"];
                 // TODO: Do we need this? JSONata does this, but it's difficult with the mutability
                 // of our values.
                 // tuple.remove_entry("@");
                 let tuple_frame = Frame::from_tuple(frame, tuple);
-                self.evaluate(&object[group.index].1, context, &tuple_frame)?
+                self.evaluate(group.val_ast, context, &tuple_frame)?
             } else {
-                self.evaluate(&object[group.index].1, group.data, frame)?
+                self.evaluate(group.val_ast, group_value, frame)?
             };
             if !value.is_undefined() {
                 result.insert(key, value);
@@ -469,6 +642,16 @@ impl<'a> Evaluator<'a> {
             | BinaryOp::LessThanEqual
             | BinaryOp::GreaterThan
             | BinaryOp::GreaterThanEqual => {
+                if lhs.is_undefined() {
+                    if is_plain_ast(rhs_ast)
+                        && matches!(rhs_ast.kind, AstKind::Number(_) | AstKind::String(_))
+                    {
+                        return Ok(Value::undefined());
+                    }
+                } else if let Some(res) = eval_literal_cmp(op, lhs, rhs_ast, node.char_index) {
+                    return Ok(Value::bool(res?));
+                }
+
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
 
                 for operand in [lhs, rhs] {
@@ -515,9 +698,33 @@ impl<'a> Evaluator<'a> {
             }
 
             BinaryOp::Equal | BinaryOp::NotEqual => {
+                if lhs.is_undefined() {
+                    if is_plain_ast(rhs_ast)
+                        && matches!(
+                            rhs_ast.kind,
+                            AstKind::String(_)
+                                | AstKind::Number(_)
+                                | AstKind::Bool(_)
+                                | AstKind::Null
+                        )
+                    {
+                        return Ok(Value::bool(false));
+                    }
+                    let _ = self.evaluate(rhs_ast, input, frame)?;
+                    return Ok(Value::bool(false));
+                }
+
+                if let Some(is_eq) = eval_literal_eq(lhs, rhs_ast) {
+                    return Ok(Value::bool(match op {
+                        BinaryOp::Equal => is_eq,
+                        BinaryOp::NotEqual => !is_eq,
+                        _ => unreachable!(),
+                    }));
+                }
+
                 let rhs = self.evaluate(rhs_ast, input, frame)?;
 
-                if lhs.is_undefined() || rhs.is_undefined() {
+                if rhs.is_undefined() {
                     return Ok(Value::bool(false));
                 }
 
@@ -727,6 +934,29 @@ impl<'a> Evaluator<'a> {
             // If any step is marked as a tuple, then we have to deal with a tuple stream
             if step.tuple {
                 is_tuple_stream = true;
+            }
+
+            // Fast path: plain field lookup on a single object with no limits, stages, or index binding.
+            if !is_tuple_stream
+                && !self.has_limits
+                && step.index.is_none()
+                && step.stages.is_none()
+                && step.predicates.is_none()
+            {
+                if let (AstKind::Name(ref name), Value::Object(obj)) = (&step.kind, input) {
+                    let found = obj
+                        .get(name.as_str())
+                        .copied()
+                        .unwrap_or_else(Value::undefined);
+                    if !found.is_array() {
+                        result = found;
+                        if result.is_undefined() {
+                            break;
+                        }
+                        input = result;
+                        continue;
+                    }
+                }
             }
 
             // If the first step is an explicit array constructor, then just evaluate that
@@ -1237,7 +1467,8 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
-        let flags = if input.has_flags(ArrayFlags::TUPLE_STREAM) {
+        let is_tuple_stream = input.has_flags(ArrayFlags::TUPLE_STREAM);
+        let flags = if is_tuple_stream {
             ArrayFlags::SEQUENCE | ArrayFlags::TUPLE_STREAM
         } else {
             ArrayFlags::SEQUENCE
@@ -1259,8 +1490,67 @@ impl<'a> Evaluator<'a> {
             index as usize
         };
 
+        if let Some(name) = plain_filter_var(predicate, is_tuple_stream) {
+            if input.is_empty() {
+                return Ok(result);
+            }
+            let val = self.evaluate_var(name, input, frame)?;
+            if val.is_valid_number()? {
+                let index = get_index(val.as_f64());
+                let item = input.get_member(index);
+                if !item.is_undefined() {
+                    result.push(item);
+                }
+            } else if val.is_array_of_valid_numbers()? {
+                for (item_index, item) in input.members().enumerate() {
+                    val.members().for_each(|v| {
+                        if get_index(v.as_f64()) == item_index {
+                            result.push(item);
+                        }
+                    });
+                }
+            } else if val.is_truthy() {
+                for item in input.members() {
+                    result.push(item);
+                }
+            }
+            return Ok(result);
+        }
+
+        let push_if_matched = |result: &mut Value<'a>,
+                               index: &'a Value<'a>,
+                               item_index: usize,
+                               item: &'a Value<'a>|
+         -> Result<()> {
+            match index {
+                Value::Number(n) => {
+                    index.is_valid_number()?;
+                    if get_index(*n) == item_index {
+                        result.push(item);
+                    }
+                }
+                Value::Array(..) | Value::Range(..) => {
+                    if index.is_array_of_valid_numbers()? {
+                        index.members().for_each(|v| {
+                            if get_index(v.as_f64()) == item_index {
+                                result.push(item);
+                            }
+                        });
+                    } else if index.is_truthy() {
+                        result.push(item);
+                    }
+                }
+                _ => {
+                    if index.is_truthy() {
+                        result.push(item);
+                    }
+                }
+            }
+            Ok(())
+        };
+
         match predicate.kind {
-            AstKind::Number(n) => {
+            AstKind::Number(n) if is_plain_ast(predicate) => {
                 let index = get_index(n);
                 let item = input.get_member(index);
                 if !item.is_undefined() {
@@ -1272,28 +1562,23 @@ impl<'a> Evaluator<'a> {
                 }
             }
             _ => {
+                if !is_tuple_stream {
+                    if let Value::Array(items, _) = input {
+                        for (item_index, &item) in items.iter().enumerate() {
+                            let index = self.evaluate(predicate, item, frame)?;
+                            push_if_matched(result, index, item_index, item)?;
+                        }
+                        return Ok(result);
+                    }
+                }
                 for (item_index, item) in input.members().enumerate() {
-                    let index = if input.has_flags(ArrayFlags::TUPLE_STREAM) {
+                    let index = if is_tuple_stream {
                         let tuple_frame = Frame::from_tuple(frame, item);
                         self.evaluate(predicate, &item["@"], &tuple_frame)?
                     } else {
                         self.evaluate(predicate, item, frame)?
                     };
-
-                    if index.is_valid_number()? {
-                        if get_index(index.as_f64()) == item_index {
-                            result.push(item);
-                        }
-                    } else if index.is_array_of_valid_numbers()? {
-                        index.members().for_each(|v| {
-                            let index = get_index(v.as_f64());
-                            if index == item_index {
-                                result.push(item);
-                            }
-                        });
-                    } else if index.is_truthy() {
-                        result.push(item);
-                    }
+                    push_if_matched(result, index, item_index, item)?;
                 }
             }
         }
@@ -1793,9 +2078,8 @@ fn deep_clone_value<'a>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta, Value};
+    use super::*;
+    use crate::JsonAta;
 
     fn eval_timeboxed<'a>(
         arena: &'a Bump,
@@ -1885,14 +2169,14 @@ mod tests {
         let falsy_tail =
             "($countdown := function($n) { $n <= 0 ? 0 : $countdown($n - 1) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, falsy_tail, None, Some(20), None).unwrap(),
+            *eval_timeboxed(&arena, falsy_tail, None, Some(20), Some(1_000)).unwrap(),
             0_isize
         );
 
         let truthy_tail =
             "($countdown := function($n) { $n > 0 ? $countdown($n - 1) : 0 }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, truthy_tail, None, Some(20), None).unwrap(),
+            *eval_timeboxed(&arena, truthy_tail, None, Some(20), Some(1_000)).unwrap(),
             0_isize
         );
     }
@@ -1904,14 +2188,14 @@ mod tests {
         // Tail call as last statement of a block inside a ternary branch
         let block_branch = "($countdown := function($n) { $n <= 0 ? 0 : ($next := $n - 1; $countdown($next)) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, block_branch, None, Some(25), None).unwrap(),
+            *eval_timeboxed(&arena, block_branch, None, Some(25), Some(1_000)).unwrap(),
             0_isize
         );
 
         // Tail call inside a block directly as the lambda body
         let block_body = "($countdown := function($n) { ($next := $n - 1; $next < 0 ? 0 : $countdown($next)) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, block_body, None, Some(25), None).unwrap(),
+            *eval_timeboxed(&arena, block_body, None, Some(25), Some(1_000)).unwrap(),
             0_isize
         );
     }
@@ -2176,5 +2460,70 @@ mod tests {
             matches!(over_limit, Error::D2014RangeOutOfBounds(_, 10_000_003)),
             "expected D2014 with size 10_000_003, got {over_limit}"
         );
+    }
+
+    #[test]
+    fn literal_cmp_and_eq_fast_paths_handle_all_literal_kinds() {
+        let arena = Bump::new();
+        let num_ast = Ast::new(AstKind::Number(5.0), 0);
+        let str_ast = Ast::new(AstKind::String("b".to_string()), 0);
+        let bool_ast = Ast::new(AstKind::Bool(true), 0);
+        let null_ast = Ast::new(AstKind::Null, 0);
+        let non_plain = Ast {
+            keep_array: true,
+            ..Ast::new(AstKind::Number(5.0), 0)
+        };
+        let var_ast = Ast::new(AstKind::Var("x".to_string()), 0);
+
+        let num_val = Value::number(&arena, 5.0);
+        let str_val = Value::string(&arena, "b");
+        let bool_val = Value::bool(true);
+        let null_val = Value::null(&arena);
+
+        assert!(matches!(
+            eval_literal_cmp(&BinaryOp::LessThanEqual, num_val, &num_ast, 0),
+            Some(Ok(true))
+        ));
+        assert!(matches!(
+            eval_literal_cmp(&BinaryOp::LessThan, num_val, &num_ast, 0),
+            Some(Ok(false))
+        ));
+        assert!(matches!(
+            eval_literal_cmp(&BinaryOp::GreaterThanEqual, str_val, &str_ast, 0),
+            Some(Ok(true))
+        ));
+        assert!(matches!(
+            eval_literal_cmp(&BinaryOp::LessThan, str_val, &num_ast, 0),
+            Some(Err(Error::T2009BinaryOpMismatch(..)))
+        ));
+        assert!(matches!(
+            eval_literal_cmp(&BinaryOp::LessThan, bool_val, &num_ast, 0),
+            Some(Err(Error::T2010BinaryOpTypes(..)))
+        ));
+        assert!(eval_literal_cmp(&BinaryOp::LessThan, num_val, &non_plain, 0).is_none());
+        assert!(eval_literal_cmp(&BinaryOp::LessThan, num_val, &bool_ast, 0).is_none());
+
+        assert_eq!(eval_literal_eq(num_val, &num_ast), Some(true));
+        assert_eq!(eval_literal_eq(str_val, &str_ast), Some(true));
+        assert_eq!(eval_literal_eq(bool_val, &bool_ast), Some(true));
+        assert_eq!(eval_literal_eq(null_val, &null_ast), Some(true));
+        assert_eq!(eval_literal_eq(num_val, &str_ast), Some(false));
+        assert_eq!(eval_literal_eq(num_val, &non_plain), None);
+        assert_eq!(eval_literal_eq(num_val, &var_ast), None);
+
+        assert_eq!(plain_string_literal(&str_ast), Some("b"));
+        assert_eq!(plain_string_literal(&num_ast), None);
+        let mut non_plain_str = Ast::new(AstKind::String("b".to_string()), 0);
+        non_plain_str.keep_array = true;
+        assert_eq!(plain_string_literal(&non_plain_str), None);
+
+        let empty_var = Ast::new(AstKind::Var(String::new()), 0);
+        let mut non_plain_var = Ast::new(AstKind::Var("x".to_string()), 0);
+        non_plain_var.keep_array = true;
+        assert_eq!(plain_filter_var(&var_ast, false), Some("x"));
+        assert_eq!(plain_filter_var(&var_ast, true), None);
+        assert_eq!(plain_filter_var(&empty_var, false), None);
+        assert_eq!(plain_filter_var(&non_plain_var, false), None);
+        assert_eq!(plain_filter_var(&num_ast, false), None);
     }
 }
