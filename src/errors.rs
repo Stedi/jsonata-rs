@@ -93,6 +93,7 @@ pub enum Error {
     T1006InvokedNonFunction(usize),
     T1007PartialNonFunctionSuggest(usize, String),
     T1008PartialNonFunction(usize),
+    T1010InvalidMatcher(usize, String),
     T2001LeftSideNotNumber(usize, String),
     T2002RightSideNotNumber(usize, String),
     T2003LeftSideNotInteger(usize),
@@ -220,6 +221,7 @@ impl Error {
             Error::T1006InvokedNonFunction(..) => "T1006",
             Error::T1007PartialNonFunctionSuggest(..) => "T1007",
             Error::T1008PartialNonFunction(..) => "T1008",
+            Error::T1010InvalidMatcher(..) => "T1010",
             Error::T2001LeftSideNotNumber(..) => "T2001",
             Error::T2002RightSideNotNumber(..) => "T2002",
             Error::T2003LeftSideNotInteger(..) => "T2003",
@@ -413,6 +415,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: Attempted to partially apply a non-function. Did you mean ${}?", p, t),
             T1008PartialNonFunction(ref p) =>
                 write!(f, "{}: Attempted to partially apply a non-function", p),
+            T1010InvalidMatcher(ref p, ref t) =>
+                write!(f, "{}: The matcher function argument passed to function {} does not return the correct object structure", p, t),
             T2001LeftSideNotNumber(ref p, ref o) =>
                 write!( f, "{}: The left side of the `{}` operator must evaluate to a number", p, o),
             T2002RightSideNotNumber(ref p, ref o) =>

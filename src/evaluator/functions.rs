@@ -21,7 +21,7 @@ use super::value::{ArrayFlags, Value};
 use super::Evaluator;
 
 mod arguments;
-use arguments::Pattern;
+use arguments::{MatchPattern, Pattern};
 
 macro_rules! min_args {
     ($context:ident, $args:ident, $min:literal) => {
@@ -578,13 +578,16 @@ pub fn fn_contains<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let (Value::String(text), pattern) = arguments::string(&context, args, |a| a.pattern())? else {
+    let (text_input @ Value::String(text), pattern) =
+        arguments::string(&context, args, |a| a.pattern())?
+    else {
         return Ok(Value::undefined());
     };
     Ok(Value::bool(match pattern {
         Pattern::Undefined => return Ok(Value::undefined()),
         Pattern::Text(token) => text.contains(token),
         Pattern::Regex(regex) => regex.find(text).is_some(),
+        Pattern::Matcher(matcher) => !invoke_matcher(&context, matcher, text_input)?.is_undefined(),
     }))
 }
 
@@ -608,6 +611,39 @@ pub fn fn_replace<'a>(
             return Err(Error::D3011NegativeLimit(context.char_index))
         }
         Pattern::Regex(regex) => regex,
+        Pattern::Matcher(matcher) => {
+            if limit_value == Some(0) {
+                return Ok(text_input);
+            }
+            let matches = collect_matcher_matches(&context, matcher, text_input, limit_value)?;
+            let utf16_units: Vec<u16> = str_value.encode_utf16().collect();
+            let mut out = String::new();
+            let mut last_end = 0usize;
+            for m in matches {
+                let start = m.get_entry("start").as_f64() as usize;
+                let end = m.get_entry("end").as_f64() as usize;
+                let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
+                out.push_str(&String::from_utf16_lossy(slice));
+                match replacement_value {
+                    Value::String(replacement_str) => out.push_str(replacement_str.as_str()),
+                    func if func.is_function() => {
+                        let rep = context
+                            .trampoline_evaluate_value(context.evaluate_function(func, &[m])?)?;
+                        match rep {
+                            Value::String(ref s) => out.push_str(s.as_str()),
+                            _ => {
+                                return Err(Error::D3012InvalidReplacementType(context.char_index))
+                            }
+                        }
+                    }
+                    _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
+                }
+                last_end = end;
+            }
+            let tail = utf16_units.get(last_end..).unwrap_or(&[]);
+            out.push_str(&String::from_utf16_lossy(tail));
+            return Ok(Value::string(context.arena, &out));
+        }
         Pattern::Text(pattern) => {
             let replacement = match replacement_value {
                 Value::String(s) => s.as_str(),
@@ -811,7 +847,7 @@ pub fn fn_split<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let (Value::String(text), (separator, limit)) =
+    let (text_input @ Value::String(text), (separator, limit)) =
         arguments::string(&context, args, |a| Ok((a.pattern()?, a.optional_number()?)))?
     else {
         return Ok(Value::undefined());
@@ -821,6 +857,30 @@ pub fn fn_split<'a>(
     let substrings: Vec<String> = match separator {
         Pattern::Undefined => return Ok(Value::undefined()),
         _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
+        Pattern::Matcher(matcher) => {
+            let effective_limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
+            let mut results = Vec::new();
+            if effective_limit != 0 {
+                let matches = collect_matcher_matches(&context, matcher, text_input, None)?;
+                let utf16_units: Vec<u16> = str_value.encode_utf16().collect();
+                let mut last_end = 0usize;
+                for m in matches {
+                    if results.len() >= effective_limit {
+                        break;
+                    }
+                    let start = m.get_entry("start").as_f64() as usize;
+                    let end = m.get_entry("end").as_f64() as usize;
+                    let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
+                    results.push(String::from_utf16_lossy(slice));
+                    last_end = end;
+                }
+                if results.len() < effective_limit {
+                    let tail = utf16_units.get(last_end..).unwrap_or(&[]);
+                    results.push(String::from_utf16_lossy(tail));
+                }
+            }
+            results
+        }
         Pattern::Regex(regex) => {
             let limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
             let mut results = Vec::new();
@@ -1714,20 +1774,86 @@ pub fn fn_match<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let (Value::String(text), (regex, limit)) =
-        arguments::string(&context, args, |a| Ok((a.regex()?, a.optional_number()?)))?
+    let (text_input @ Value::String(text), (pattern, limit)) =
+        arguments::string(&context, args, |a| Ok((a.matcher()?, a.optional_number()?)))?
     else {
         return Ok(Value::undefined());
     };
     if limit.is_some_and(|n| n < 0.0) {
         return Err(Error::D3040NegativeLimit(context.char_index));
     }
-    Ok(evaluate_match(
-        context.arena,
-        regex.get_regex(),
-        text,
-        limit.map(|n| n.ceil() as usize),
-    ))
+    let limit = limit.map(|n| n.ceil() as usize);
+    match pattern {
+        MatchPattern::Regex(regex) => Ok(evaluate_match(
+            context.arena,
+            regex.get_regex(),
+            text,
+            limit,
+        )),
+        MatchPattern::Matcher(matcher) => {
+            let matches = collect_matcher_matches(&context, matcher, text_input, limit)?;
+            let result =
+                Value::array_with_capacity(context.arena, matches.len(), ArrayFlags::empty());
+            for m in matches {
+                let entry = Value::object_with_capacity(context.arena, 3);
+                entry.insert("match", m.get_entry("match"));
+                entry.insert("index", m.get_entry("start"));
+                entry.insert("groups", m.get_entry("groups"));
+                result.push(entry);
+            }
+            Ok(result)
+        }
+    }
+}
+
+fn invoke_matcher<'a>(
+    context: &FunctionContext<'a, '_>,
+    matcher: &'a Value<'a>,
+    str_val: &'a Value<'a>,
+) -> Result<&'a Value<'a>> {
+    let raw = context.evaluate_function(matcher, &[str_val])?;
+    let result = context.trampoline_evaluate_value(raw)?;
+    if !result.is_undefined() {
+        let valid = result.is_object()
+            && (result.get_entry("start").is_number()
+                || result.get_entry("end").is_number()
+                || result.get_entry("groups").is_array()
+                || result.get_entry("next").is_function());
+        if !valid {
+            return Err(Error::T1010InvalidMatcher(
+                context.char_index,
+                context.name.to_string(),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+fn collect_matcher_matches<'a>(
+    context: &FunctionContext<'a, '_>,
+    matcher: &'a Value<'a>,
+    str_val: &'a Value<'a>,
+    limit: Option<usize>,
+) -> Result<Vec<&'a Value<'a>>> {
+    let max_count = limit.unwrap_or(usize::MAX);
+    let mut matches = Vec::new();
+    if max_count == 0 {
+        return Ok(matches);
+    }
+    let mut current = invoke_matcher(context, matcher, str_val)?;
+    while !current.is_undefined() {
+        matches.push(current);
+        if matches.len() >= max_count {
+            break;
+        }
+        let next_fn = current.get_entry("next");
+        if !next_fn.is_function() {
+            break;
+        }
+        let raw_next = context.evaluate_function(next_fn, &[])?;
+        current = context.trampoline_evaluate_value(raw_next)?;
+    }
+    Ok(matches)
 }
 
 fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a Value<'a> {
@@ -2412,6 +2538,67 @@ mod pattern_tests {
                 .evaluate(None, None)
                 .unwrap();
             assert_eq!(value.as_str(), "abc", "{expr}");
+        }
+    }
+
+    #[test]
+    fn custom_matcher_replace_handles_string_and_rejects_invalid_replacement() {
+        let arena = Bump::new();
+        let replaced = JsonAta::new(
+            "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, 'X'))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None)
+        .unwrap();
+        assert_eq!(replaced.as_str(), "aXc");
+
+        let invalid = JsonAta::new(
+            "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, /x/))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None);
+        assert!(
+            matches!(invalid, Err(Error::D3012InvalidReplacementType(_))),
+            "expected D3012, got {invalid:?}"
+        );
+    }
+
+    #[test]
+    fn custom_matcher_split_includes_tail_and_skips_matcher_at_zero_limit() {
+        let arena = Bump::new();
+        let full = JsonAta::new(
+            "($m := function($s){{'match':',','start':1,'end':2,'groups':[],'next':function(){{'match':',','start':3,'end':4,'groups':[]}}}}; $split('a,b,c', $m))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None)
+        .unwrap();
+        assert_eq!(full.serialize(false), r#"["a","b","c"]"#);
+
+        let zero = JsonAta::new("($m := function($s){42}; $split('a,b,c', $m, 0))", &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(zero.serialize(false), "[]");
+    }
+
+    #[test]
+    fn custom_matcher_accepts_any_recognized_match_field() {
+        let arena = Bump::new();
+        for matcher in [
+            "function($s){{'start': 0}}",
+            "function($s){{'end': 1}}",
+            "function($s){{'groups': []}}",
+            "function($s){{'next': function(){undefined}}}",
+        ] {
+            let expr = format!("$contains('abc', {matcher})");
+            let value = JsonAta::new(&expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap();
+            assert_eq!(value.serialize(false), "true", "{expr}");
         }
     }
 }

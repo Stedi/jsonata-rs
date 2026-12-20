@@ -13,6 +13,12 @@ pub(super) enum Pattern<'a> {
     Undefined,
     Text(&'a str),
     Regex(&'a RegexLiteral),
+    Matcher(&'a Value<'a>),
+}
+
+pub(super) enum MatchPattern<'a> {
+    Regex(&'a RegexLiteral),
+    Matcher(&'a Value<'a>),
 }
 
 impl<'a> Arguments<'_, 'a> {
@@ -62,13 +68,15 @@ impl<'a> Arguments<'_, 'a> {
             Value::String(text) => Ok(Pattern::Text(text.as_str())),
             Value::Regex(regex) => Ok(Pattern::Regex(regex)),
             Value::Undefined => Ok(Pattern::Undefined),
+            value if value.is_function() => Ok(Pattern::Matcher(value)),
             _ => Err(self.index),
         }
     }
 
-    pub(super) fn regex(&mut self) -> Parsed<&'a RegexLiteral> {
+    pub(super) fn matcher(&mut self) -> Parsed<MatchPattern<'a>> {
         match self.next()? {
-            Value::Regex(regex) => Ok(regex),
+            Value::Regex(regex) => Ok(MatchPattern::Regex(regex)),
+            value if value.is_function() => Ok(MatchPattern::Matcher(value)),
             _ => Err(self.index),
         }
     }
@@ -214,6 +222,7 @@ mod tests {
             ("$uppercase('a', 'b')", 2),
             ("$string('a', true, 'extra')", 3),
             ("$join('a', ',', 'extra')", 3),
+            ("$match('abc', 'b')", 2),
             ("$each({}, function($v) { $v }, 'extra')", 3),
         ] {
             let result = JsonAta::new(expr, &arena)
