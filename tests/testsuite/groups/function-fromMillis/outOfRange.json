@@ -15,7 +15,6 @@
         "description": "fractional seconds can't be formatted as a name",
         "expr": "$fromMillis(0, '[fN]')",
         "dataset": null,
-        "code": "D3133",
-        "strictExpectedError": true
+        "code": "D3133"
     }
 ]

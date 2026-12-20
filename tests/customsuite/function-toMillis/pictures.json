@@ -7,18 +7,41 @@
   {
     "comment": "An invalid field at the end of an already unmatchable picture still raises an error",
     "expr": "$toMillis('', '[Y][M][D][Q]')",
-    "code": "D3132",
-    "strictExpectedError": true
+    "code": "D3132"
   },
   {
     "comment": "Omitting minutes between hours and seconds leaves a gap",
     "expr": "$toMillis('2024-02-29 01:03', '[Y]-[M]-[D] [H]:[s]')",
-    "code": "D3136",
-    "strictExpectedError": true
+    "code": "D3136"
   },
   {
     "comment": "Literal matches can overlap when the preceding field has variable width",
     "expr": "$toMillis('201111102', '[Y]111[M01]')",
     "result": 1296518400000
+  },
+  {
+    "comment": "A period is matched as a name whatever its presentation, so a number cannot overflow the hour",
+    "expr": "$toMillis('2018-02-05 3 357913942', '[Y]-[M]-[D] [h] [P1]')",
+    "undefinedResult": true
+  },
+  {
+    "comment": "A period with a decimal presentation still reads am and pm",
+    "expr": "$toMillis('2018-02-05 3 pm', '[Y]-[M]-[D] [h] [P1]')",
+    "result": 1517842800000
+  },
+  {
+    "comment": "An unrecognized month name between a day and a year leaves a gap",
+    "expr": "$toMillis('5 Foo 2018', '[D] [MNn] [Y]')",
+    "code": "D3136"
+  },
+  {
+    "comment": "An unrecognized month name after the year is a trailing omission",
+    "expr": "$toMillis('2018 Foo', '[Y] [MNn]')",
+    "result": 1514764800000
+  },
+  {
+    "comment": "Calendars and eras cannot be parsed, even when the timestamp cannot match",
+    "expr": "$toMillis('2018-02-05', '[Y]-[M]-[D] [C]')",
+    "code": "D3133"
   }
 ]

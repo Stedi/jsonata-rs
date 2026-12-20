@@ -71,6 +71,12 @@ pub(super) fn letters(mut n: u32) -> String {
     result.chars().rev().collect()
 }
 
+pub(super) fn parse_letters(text: &str) -> Option<i32> {
+    text.bytes().try_fold(0i32, |n, b| {
+        n.checked_mul(26)?.checked_add(i32::from(b - b'a' + 1))
+    })
+}
+
 const SMALL: [&str; 20] = [
     "zero",
     "one",

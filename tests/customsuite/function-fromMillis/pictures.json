@@ -12,19 +12,31 @@
   {
     "comment": "Zero offset still validates the number of timezone digits",
     "expr": "$fromMillis(0, '[Z010101t]')",
-    "code": "D3134",
-    "strictExpectedError": true
+    "code": "D3134"
   },
   {
     "comment": "A decimal field cannot mix digit families",
     "expr": "$fromMillis(0, '[Y1١]')",
-    "code": "D3131",
-    "strictExpectedError": true
+    "code": "D3131"
   },
   {
     "comment": "Unsupported integer presentations must not silently render as decimal",
     "expr": "$fromMillis(0, '[Yabc]')",
-    "code": "D3130",
-    "strictExpectedError": true
+    "code": "D3130"
+  },
+  {
+    "comment": "Regular grouping separators repeat, irregular ones stay where the picture puts them",
+    "expr": "$fromMillis(3833727840000000, '[Y#,###,##0,*]|[Y9.99.999,*]|[m0:0:0]')",
+    "result": "123,456|1.23.456|0:0:0"
+  },
+  {
+    "comment": "A maximum width truncates a year in any presentation",
+    "expr": "$fromMillis(1521801216617, '[YWw,*-2]|[YI,2-2]|[Y,*-2]')",
+    "result": "Eighteen|XVIII|18"
+  },
+  {
+    "comment": "A period is formatted as a name whatever its presentation",
+    "expr": "$fromMillis(1521801216617, '[P1]|[PN]|[PI]', '+1400')",
+    "result": "am|AM|am"
   }
 ]

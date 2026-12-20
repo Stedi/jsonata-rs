@@ -51,34 +51,43 @@ impl Field {
         match self.component {
             'Z' | 'z' => return self.timezone(minutes),
             'C' | 'E' => return Ok("ISO".into()),
+            // A period is a name whatever its presentation, and an invalid date is "am".
+            'P' => {
+                let pm = date.is_some_and(|d| d.component('P') == 1);
+                let name = if pm { "pm" } else { "am" };
+                return Ok(if self.pattern == "N" {
+                    name.to_ascii_uppercase()
+                } else {
+                    name.to_owned()
+                });
+            }
             _ => {}
         }
         let Some(date) = date else {
-            return Ok(match self.component {
-                'P' if self.pattern == "N" => "AM".into(),
-                'P' => "am".into(),
-                _ if self.presentation == Presentation::Decimal => self.invalid_decimal(),
-                _ => String::new(),
+            return Ok(if self.presentation == Presentation::Decimal {
+                self.invalid_decimal()
+            } else {
+                String::new()
             });
         };
         let value = date.component(self.component);
         if self.component == 'f' && self.presentation == Presentation::Decimal {
             return Ok(self.fraction(value));
         }
-        let n = value.unsigned_abs();
+        let mut n = value.unsigned_abs();
+        if self.component == 'Y' {
+            if let Some(width @ 1..=9) = self.max {
+                n %= 10u32.pow(width as u32);
+            }
+        }
         let mut result = match self.presentation {
-            Presentation::Name => {
-                let name = match self.component {
-                    'M' | 'x' => super::MONTHS.get(n as usize - 1),
-                    'F' => super::DAYS.get(n as usize - 1),
-                    'P' => ["am", "pm"].get(n as usize),
-                    _ => None,
-                }
+            Presentation::Name => (n as usize)
+                .checked_sub(1)
+                .and_then(|index| self.names().nth(index))
                 .ok_or_else(|| {
                     Error::D3133PictureStringNameModifierError(self.component.to_string())
-                })?;
-                name[..name.len().min(self.max.unwrap_or(name.len()))].to_owned()
-            }
+                })?
+                .to_owned(),
             Presentation::Roman => numbers::roman(n),
             Presentation::Letters => numbers::letters(n),
             Presentation::Words => numbers::words(n, self.modifier == Some('o')),
@@ -126,11 +135,16 @@ impl Field {
 
     fn group_digits(&self, digits: &str) -> String {
         let mut output = String::new();
+        let interval = self.regular_interval();
         for (i, d) in digits.bytes().enumerate() {
-            if let Some((size, sep)) = self.separator {
-                if i > 0 && (digits.len() - i).is_multiple_of(size) {
-                    output.push(sep);
-                }
+            // Regular separators repeat; others appear only where the picture has them.
+            let position = digits.len() - i;
+            let here = |s: &&(usize, char)| match interval {
+                Some(n) => s.0 == n && position.is_multiple_of(n),
+                None => s.0 == position,
+            };
+            if i > 0 {
+                output.extend(self.separators.iter().rev().filter(here).map(|s| s.1));
             }
             output.push(if d.is_ascii_digit() {
                 self.digit(d)
@@ -141,12 +155,7 @@ impl Field {
         output
     }
 
-    fn decimal(&self, mut n: u32) -> String {
-        if self.component == 'Y' {
-            if let Some(width @ 1..=9) = self.max {
-                n %= 10u32.pow(width as u32);
-            }
-        }
+    fn decimal(&self, n: u32) -> String {
         let digits = format!("{n:0width$}", width = self.min);
         let mut output = self.group_digits(&digits);
         if self.modifier == Some('o') {
@@ -191,6 +200,11 @@ impl Field {
     }
 
     fn timezone(&self, minutes: Option<i32>) -> Result<String> {
+        if !(1..=4).contains(&self.min) {
+            return Err(Error::D3134TooManyTzDigits(
+                "Invalid datetime picture string".into(),
+            ));
+        }
         let mut result = if self.component == 'z' {
             "GMT".to_owned()
         } else {
@@ -201,12 +215,7 @@ impl Field {
         } else {
             '+'
         });
-        let hours_only = self.min <= 2 && self.separator.is_none();
-        if !(1..=4).contains(&self.min) {
-            return Err(Error::D3134TooManyTzDigits(
-                "Invalid datetime picture string".into(),
-            ));
-        }
+        let hours_only = self.min <= 2 && self.separators.is_empty();
         let Some(minutes) = minutes else {
             result.push_str(&self.invalid_decimal());
             if hours_only {
@@ -298,6 +307,20 @@ mod tests {
         assert_eq!(
             format_date(jan_1_2024 + 12.0 * day_ms, Some("[D1o]"), Some(Utc.fix())),
             Ok("13th".into())
+        );
+    }
+
+    #[test]
+    fn format_date_repeats_regular_grouping_separators_and_keeps_irregular_ones() {
+        // 2024-01-01T00:00:00Z
+        let jan_1_2024 = 1_704_067_200_000.0;
+        assert_eq!(
+            format_date(jan_1_2024, Some("[Y#,##,#0,7]"), Some(Utc.fix())),
+            Ok("0,00,20,24".into())
+        );
+        assert_eq!(
+            format_date(jan_1_2024, Some("[Y#,#,#0,7]"), Some(Utc.fix())),
+            Ok("0002,0,24".into())
         );
     }
 }
