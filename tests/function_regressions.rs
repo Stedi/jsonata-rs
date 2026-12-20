@@ -88,3 +88,63 @@ fn reverse_wraps_scalar_and_requires_argument() {
     let err = missing_arg.evaluate(Some("{}"), None).unwrap_err();
     assert_eq!(err.code(), "T0410");
 }
+
+#[test]
+fn builtin_argument_validation_context_and_range_support() {
+    let arena = Bump::new();
+
+    // $count and $append handle Value::Range directly without miscounting or panicking
+    let count_range = JsonAta::new("$count($r)", &arena).unwrap();
+    count_range.assign_var("r", Value::range(&arena, 1, 5));
+    assert_eq!(count_range.evaluate(None, None).unwrap().as_f64(), 5.0);
+
+    let append_range = JsonAta::new("$append($r, 9)", &arena).unwrap();
+    append_range.assign_var("r", Value::range(&arena, 1, 3));
+    assert_eq!(
+        append_range.evaluate(None, None).unwrap().serialize(false),
+        "[1,2,3,9]"
+    );
+
+    // $boolean() and $not() with 0 args inspect implicit context
+    for (expr_src, input, expected) in [
+        ("$boolean()", r#"{"k":1}"#, "true"),
+        ("$boolean()", "{}", "false"),
+        ("$not()", r#"{"k":1}"#, "false"),
+        ("$not()", "{}", "true"),
+        ("a.$boolean()", r#"{"a":{"k":1}}"#, "true"),
+        ("a.$not()", r#"{"a":{"k":1}}"#, "false"),
+    ] {
+        let expr = JsonAta::new(expr_src, &arena).unwrap();
+        let out = expr.evaluate(Some(input), None).unwrap();
+        assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+    }
+
+    // $lookup with undefined key returns undefined
+    let lookup_undef = JsonAta::new(r#"$lookup({"a": 1}, missing)"#, &arena).unwrap();
+    assert!(lookup_undef
+        .evaluate(Some("{}"), None)
+        .unwrap()
+        .is_undefined());
+
+    // Required argument checks (T0410) and $merge element type check (T0412)
+    for (expr_src, expected_code) in [
+        ("$count()", "T0410"),
+        ("$lookup()", "T0410"),
+        (r#"$lookup({"a": 1})"#, "T0410"),
+        ("$merge()", "T0410"),
+        ("$append()", "T0410"),
+        ("$append(1)", "T0410"),
+        ("$max()", "T0410"),
+        ("$min()", "T0410"),
+        (r#"$merge([{"a": 1}, 2])"#, "T0412"),
+        ("$merge(123)", "T0412"),
+    ] {
+        let expr = JsonAta::new(expr_src, &arena).unwrap();
+        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        assert_eq!(
+            err.code(),
+            expected_code,
+            "expected {expected_code} for {expr_src}, got {err}"
+        );
+    }
+}

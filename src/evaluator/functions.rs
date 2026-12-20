@@ -157,8 +157,24 @@ pub fn fn_append<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg1 = args.first().copied().unwrap_or_else(Value::undefined);
-    let arg2 = args.get(1).copied().unwrap_or_else(Value::undefined);
+    max_args!(context, args, 2);
+    if args.is_empty() {
+        return Err(Error::T0410ArgumentNotValid(
+            context.char_index,
+            1,
+            context.name.to_string(),
+        ));
+    }
+    if args.len() < 2 {
+        return Err(Error::T0410ArgumentNotValid(
+            context.char_index,
+            2,
+            context.name.to_string(),
+        ));
+    }
+
+    let arg1 = args[0];
+    let arg2 = args[1];
 
     if arg1.is_undefined() {
         return Ok(arg2);
@@ -171,15 +187,13 @@ pub fn fn_append<'a>(
     let arg1_len = if arg1.is_array() { arg1.len() } else { 1 };
     let arg2_len = if arg2.is_array() { arg2.len() } else { 1 };
 
-    let result = Value::array_with_capacity(
-        context.arena,
-        arg1_len + arg2_len,
-        if arg1.is_array() {
-            arg1.get_flags()
-        } else {
-            ArrayFlags::SEQUENCE
-        },
-    );
+    let flags = match arg1 {
+        Value::Array(_, flags) => *flags,
+        Value::Range(_) => ArrayFlags::empty(),
+        _ => ArrayFlags::SEQUENCE,
+    };
+
+    let result = Value::array_with_capacity(context.arena, arg1_len + arg2_len, flags);
 
     if arg1.is_array() {
         arg1.members().for_each(|m| result.push(m));
@@ -202,7 +216,13 @@ pub fn fn_boolean<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let arg = if let Some(&arg) = args.first() {
+        arg
+    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
+        context.input.get_member(0)
+    } else {
+        context.input
+    };
     Ok(match arg {
         Value::Undefined => Value::undefined(),
         Value::Null => Value::bool(false),
@@ -360,11 +380,10 @@ pub fn fn_merge<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let mut array_of_objects = if args.is_empty() {
-        context.input.unwrap_wrapped()
-    } else {
-        args[0]
-    };
+    min_args!(context, args, 1);
+    max_args!(context, args, 1);
+
+    let mut array_of_objects = args[0];
 
     if array_of_objects.is_undefined() {
         return Ok(Value::undefined());
@@ -375,10 +394,11 @@ pub fn fn_merge<'a>(
             Value::wrap_in_array(context.arena, array_of_objects, ArrayFlags::empty());
     }
 
-    assert_arg!(
+    assert_array_of_type!(
         array_of_objects.is_array() && array_of_objects.members().all(|member| member.is_object()),
         context,
-        1
+        1,
+        "objects"
     );
 
     let result = Value::object(context.arena);
@@ -446,15 +466,15 @@ pub fn fn_substring_after<'a>(
 }
 
 pub fn fn_not<'a>(
-    _context: FunctionContext<'a, '_>,
+    context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let booled = fn_boolean(context, args)?;
 
-    Ok(if arg.is_undefined() {
+    Ok(if booled.is_undefined() {
         Value::undefined()
     } else {
-        Value::bool(!arg.is_truthy())
+        Value::bool(!booled.as_bool())
     })
 }
 
@@ -1051,8 +1071,26 @@ pub fn fn_lookup<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let input = args.first().copied().unwrap_or_else(Value::undefined);
-    let key = args.get(1).copied().unwrap_or_else(Value::undefined);
+    max_args!(context, args, 2);
+    if args.is_empty() {
+        return Err(Error::T0410ArgumentNotValid(
+            context.char_index,
+            1,
+            context.name.to_string(),
+        ));
+    }
+    if args.len() < 2 {
+        return Err(Error::T0410ArgumentNotValid(
+            context.char_index,
+            2,
+            context.name.to_string(),
+        ));
+    }
+    let input = args[0];
+    let key = args[1];
+    if input.is_undefined() || key.is_undefined() {
+        return Ok(Value::undefined());
+    }
     assert_arg!(key.is_string(), context, 2);
     Ok(fn_lookup_internal(context.clone(), input, &key.as_str()))
 }
@@ -1061,13 +1099,14 @@ pub fn fn_count<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
+    min_args!(context, args, 1);
     max_args!(context, args, 1);
 
-    let count = match args.first() {
-        Some(Value::Array(a, _)) => a.len() as f64,
-        Some(Value::Undefined) => 0.0,
-        Some(_) => 1.0,
-        None => 0.0,
+    let count = match args[0] {
+        Value::Array(a, _) => a.len() as f64,
+        Value::Range(r) => r.len() as f64,
+        Value::Undefined => 0.0,
+        _ => 1.0,
     };
 
     Ok(Value::number(context.arena, count))
@@ -1077,9 +1116,10 @@ pub fn fn_max<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
+    min_args!(context, args, 1);
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let arg = args[0];
 
     // $max(undefined) and $max([]) return undefined
     if arg.is_undefined() || (arg.is_array() && arg.is_empty()) {
@@ -1101,9 +1141,10 @@ pub fn fn_min<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
+    min_args!(context, args, 1);
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let arg = args[0];
 
     // $min(undefined) and $min([]) return undefined
     if arg.is_undefined() || (arg.is_array() && arg.is_empty()) {
