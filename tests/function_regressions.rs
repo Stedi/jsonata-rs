@@ -63,3 +63,28 @@ fn range_values_work_with_reduce_zip_sort_and_single() {
     single.assign_var("r", Value::range(&arena, 1, 3));
     assert_eq!(single.evaluate(None, None).unwrap().as_f64(), 2.0);
 }
+
+#[test]
+fn reverse_wraps_scalar_and_requires_argument() {
+    let arena = Bump::new();
+    for (expr_src, expected) in [
+        ("$reverse(1)", "[1]"),
+        (r#"$reverse("abc")"#, r#"["abc"]"#),
+        (r#"$reverse({"a":1})"#, r#"[{"a":1}]"#),
+        ("$reverse(null)", "[null]"),
+        ("$reverse(true)", "[true]"),
+        ("$reverse([])", "[]"),
+        ("$reverse([1..3])", "[3,2,1]"),
+    ] {
+        let jsonata = JsonAta::new(expr_src, &arena).unwrap();
+        let out = jsonata.evaluate(Some("{}"), None).unwrap();
+        assert_eq!(out.serialize(false), expected, "for {expr_src}");
+    }
+
+    let undef = JsonAta::new("$reverse(missing)", &arena).unwrap();
+    assert!(undef.evaluate(Some("{}"), None).unwrap().is_undefined());
+
+    let missing_arg = JsonAta::new("$reverse()", &arena).unwrap();
+    let err = missing_arg.evaluate(Some("{}"), None).unwrap_err();
+    assert_eq!(err.code(), "T0410");
+}

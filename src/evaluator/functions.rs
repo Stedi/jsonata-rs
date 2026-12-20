@@ -1477,14 +1477,15 @@ pub fn fn_reverse<'a>(
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
+    min_args!(context, args, 1);
 
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
+    let arr = args[0];
 
     if arr.is_undefined() {
         return Ok(Value::undefined());
     }
 
-    assert_arg!(arr.is_array(), context, 1);
+    let arr = Value::wrap_in_array_if_needed(context.arena, arr, ArrayFlags::empty());
 
     let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::empty());
     arr.members().rev().for_each(|member| result.push(member));
