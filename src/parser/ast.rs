@@ -39,6 +39,8 @@ pub enum BinaryOp {
     Predicate,
     Apply,
     Bind,
+    Coalesce,
+    Default,
 }
 
 impl std::fmt::Display for BinaryOp {
@@ -66,6 +68,8 @@ impl std::fmt::Display for BinaryOp {
             BinaryOp::Predicate => "[]",
             BinaryOp::Apply => "~>",
             BinaryOp::Bind => ":=",
+            BinaryOp::Coalesce => "??",
+            BinaryOp::Default => "?:",
         })
     }
 }

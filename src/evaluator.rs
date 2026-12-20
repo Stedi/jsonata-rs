@@ -581,6 +581,22 @@ impl<'a> Evaluator<'a> {
                 lhs.is_truthy() || self.evaluate(rhs_ast, input, frame)?.is_truthy(),
             )),
 
+            BinaryOp::Coalesce => {
+                if lhs.is_undefined() {
+                    self.evaluate(rhs_ast, input, frame)
+                } else {
+                    Ok(lhs)
+                }
+            }
+
+            BinaryOp::Default => {
+                if lhs.is_truthy() {
+                    Ok(lhs)
+                } else {
+                    self.evaluate(rhs_ast, input, frame)
+                }
+            }
+
             BinaryOp::Apply => {
                 if let AstKind::Function {
                     ref proc,

@@ -1,0 +1,62 @@
+[
+    {
+        "description": "?? returns lhs when defined (including false, 0, null, empty string)",
+        "expr": "[false ?? 'fallback', 0 ?? 'fallback', null ?? 'fallback', '' ?? 'fallback', 'ok' ?? 'fallback']",
+        "data": null,
+        "result": [false, 0, null, "", "ok"]
+    },
+    {
+        "description": "?? returns rhs when lhs is undefined and short-circuits rhs when defined",
+        "expr": "[missing ?? 'fallback', 1 ?? $error('boom'), missing ?? also_missing ?? 'third']",
+        "data": {},
+        "result": ["fallback", 1, "third"]
+    },
+    {
+        "description": "?? precedence binds tighter than or/and and looser than +",
+        "expr": "[missing ?? 1 + 2, (false or missing) ?? 'x', missing ?? false or true]",
+        "data": {},
+        "result": [3, false, true]
+    },
+    {
+        "description": "?? allows regex literal on rhs",
+        "expr": "$contains('abc', missing ?? /b/)",
+        "data": {},
+        "result": true
+    },
+    {
+        "description": "?: returns lhs when truthy and rhs when falsy (false, 0, null, empty string, undefined)",
+        "expr": "[false ?: 'f', 0 ?: 'z', null ?: 'n', '' ?: 'e', missing ?: 'u', 'ok' ?: 'x', 42 ?: 'x']",
+        "data": {},
+        "result": ["f", "z", "n", "e", "u", "ok", 42]
+    },
+    {
+        "description": "?: short-circuits rhs when lhs is truthy and chains left-to-right",
+        "expr": "[1 ?: $error('boom'), false ?: 0 ?: 'third']",
+        "data": {},
+        "result": [1, "third"]
+    },
+    {
+        "description": "?: precedence binds tighter than or/and and looser than +",
+        "expr": "[0 ?: 1 + 2, 0 ?: false or true]",
+        "data": {},
+        "result": [3, true]
+    },
+    {
+        "description": "?: allows regex literal on rhs",
+        "expr": "$contains('abc', false ?: /b/)",
+        "data": {},
+        "result": true
+    },
+    {
+        "description": "prefix ?? raises S0211",
+        "expr": "?? 1",
+        "data": null,
+        "code": "S0211"
+    },
+    {
+        "description": "prefix ?: raises S0211",
+        "expr": "?: 1",
+        "data": null,
+        "code": "S0211"
+    }
+]

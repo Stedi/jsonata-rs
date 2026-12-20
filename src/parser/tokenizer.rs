@@ -54,6 +54,8 @@ pub enum TokenKind {
     LessEqual,
     Descendent,
     Apply,
+    Coalesce,
+    Default,
 
     // Named operators
     Or,
@@ -113,6 +115,8 @@ impl std::fmt::Display for TokenKind {
             LessEqual => write!(f, "<="),
             Descendent => write!(f, "**"),
             Apply => write!(f, "~>"),
+            Coalesce => write!(f, "??"),
+            Default => write!(f, "?:"),
             Or => write!(f, "or"),
             In => write!(f, "in"),
             And => write!(f, "and"),
@@ -135,6 +139,8 @@ impl TokenKind {
             self,
             Start
                 | Apply
+                | Coalesce
+                | Default
                 | LeftBrace
                 | LeftParen
                 | LeftBracket
@@ -504,7 +510,17 @@ impl<'a> Tokenizer<'a> {
                 '@' => At,
                 '#' => Hash,
                 ';' => SemiColon,
-                '?' => QuestionMark,
+                '?' => match self.peek() {
+                    '?' => {
+                        self.bump();
+                        Coalesce
+                    }
+                    ':' => {
+                        self.bump();
+                        Default
+                    }
+                    _ => QuestionMark,
+                },
                 '+' => Plus,
                 '-' => Minus,
                 '%' => PercentSign,
