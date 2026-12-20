@@ -201,11 +201,9 @@ impl<'a> Analyzer<'a> {
                         self.analyze_stages(preds, ctx);
                     }
                     if let Some((_, ref pairs)) = node.group_by {
-                        if matches!(ctx, Context::RootPath) {
-                            self.root.ensure_path(&self.path);
-                        }
                         self.analyze_group_by(pairs, ctx);
-                    } else if consume_as_full {
+                    }
+                    if consume_as_full {
                         self.mark_context_full(ctx);
                     } else if matches!(ctx, Context::RootPath) {
                         self.root.ensure_path(&self.path);
@@ -220,7 +218,8 @@ impl<'a> Analyzer<'a> {
                     }
                     if let Some((_, ref pairs)) = node.group_by {
                         self.analyze_group_by(pairs, Context::RootPath);
-                    } else if consume_as_full {
+                    }
+                    if consume_as_full {
                         self.bail_full();
                     }
                     self.path = saved;
@@ -255,6 +254,12 @@ impl<'a> Analyzer<'a> {
 
             AstKind::Binary(op, lhs, rhs) => match op {
                 BinaryOp::Bind => {
+                    if let AstKind::Var(name) = &lhs.kind {
+                        if lookup_builtin(name).is_some() {
+                            self.bail_full();
+                            return;
+                        }
+                    }
                     self.analyze(rhs, ctx, true);
                 }
                 BinaryOp::Apply => {
@@ -290,9 +295,12 @@ impl<'a> Analyzer<'a> {
 
             AstKind::Block(exprs) => {
                 let last = exprs.len().saturating_sub(1);
+                let has_modifiers =
+                    node.stages.is_some() || node.predicates.is_some() || node.group_by.is_some();
+                let tail_consume = consume_as_full || has_modifiers;
                 for (i, expr) in exprs.iter().enumerate() {
                     let is_last = i == last;
-                    self.analyze(expr, ctx, if is_last { consume_as_full } else { true });
+                    self.analyze(expr, ctx, if is_last { tail_consume } else { true });
                 }
             }
 
@@ -354,10 +362,13 @@ impl<'a> Analyzer<'a> {
                 truthy,
                 falsy,
             } => {
+                let has_modifiers =
+                    node.stages.is_some() || node.predicates.is_some() || node.group_by.is_some();
+                let branch_consume = consume_as_full || has_modifiers;
                 self.analyze(cond, ctx, true);
-                self.analyze(truthy, ctx, consume_as_full);
+                self.analyze(truthy, ctx, branch_consume);
                 if let Some(falsy) = falsy {
-                    self.analyze(falsy, ctx, consume_as_full);
+                    self.analyze(falsy, ctx, branch_consume);
                 }
             }
 
@@ -462,7 +473,6 @@ impl<'a> Analyzer<'a> {
                     }
                     if let Some((_, ref pairs)) = step.group_by {
                         self.analyze_group_by(pairs, cur);
-                        cur = Context::Derived;
                     }
                 }
 
@@ -478,7 +488,6 @@ impl<'a> Analyzer<'a> {
                     }
                     if let Some((_, ref pairs)) = step.group_by {
                         self.analyze_group_by(pairs, cur);
-                        cur = Context::Derived;
                     }
                 }
 
@@ -492,7 +501,6 @@ impl<'a> Analyzer<'a> {
                     }
                     if let Some((_, ref pairs)) = step.group_by {
                         self.analyze_group_by(pairs, cur);
-                        cur = Context::Derived;
                     }
                 }
 
@@ -503,8 +511,10 @@ impl<'a> Analyzer<'a> {
                     let has_step_modifiers = step.stages.is_some()
                         || step.predicates.is_some()
                         || step.group_by.is_some();
-                    let block_consume = if is_last && node.group_by.is_none() && !has_step_modifiers
-                    {
+                    let has_path_modifiers = node.stages.is_some()
+                        || node.predicates.is_some()
+                        || node.group_by.is_some();
+                    let block_consume = if is_last && !has_path_modifiers && !has_step_modifiers {
                         consume_as_full
                     } else {
                         true
@@ -744,5 +754,200 @@ mod tests {
         // Excessive nesting depth must return an error instead of overflowing the stack.
         let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
         assert!(Value::from_json_str(&arena, &deep).is_err());
+        assert!(Value::from_json_str_projected(&arena, &deep, mask.as_ref()).is_err());
+
+        // Non-finite floats in skipped fields must fail just like full parsing.
+        let skipped_overflow = format!(
+            r#"{{"a": {{"b": 1}}, "skipped": 1e400, "pad": "{}"}}"#,
+            "x".repeat(256)
+        );
+        assert!(Value::from_json_str_projected(&arena, &skipped_overflow, mask.as_ref()).is_err());
+
+        // Valid finite floats with >4300 integer digits in skipped fields must succeed.
+        let long_finite = format!(r#"{{"a": 1, "skipped": 1{}e-4300}}"#, "0".repeat(4300));
+        let expr_a = Expression::parse("a").unwrap();
+        let mask_a = FieldMask::from_ast(expr_a.ast());
+        assert_eq!(
+            expr_a.evaluate_json(&arena, &long_finite).unwrap().as_f64(),
+            1.0
+        );
+        assert!(Value::from_json_str_projected(&arena, &long_finite, mask_a.as_ref()).is_ok());
+
+        // Deeply nested skipped arrays and objects must obey MAX_JSON_DEPTH (128),
+        // carrying the parent depth into skipped subtrees.
+        let deep_skipped_arr = format!(
+            r#"{{"a": 1, "skipped": {}1{}}}"#,
+            "[".repeat(128),
+            "]".repeat(128)
+        );
+        assert!(Value::from_json_str(&arena, &deep_skipped_arr).is_err());
+        assert!(
+            Value::from_json_str_projected(&arena, &deep_skipped_arr, mask_a.as_ref()).is_err()
+        );
+
+        let deep_skipped_obj = format!(
+            r#"{{"a": 1, "skipped": {}1{}}}"#,
+            r#"{"x":"#.repeat(128),
+            "}".repeat(128)
+        );
+        assert!(Value::from_json_str(&arena, &deep_skipped_obj).is_err());
+        assert!(
+            Value::from_json_str_projected(&arena, &deep_skipped_obj, mask_a.as_ref()).is_err()
+        );
+
+        // Deeply nested kept objects must also obey MAX_JSON_DEPTH.
+        let mut deep_kept_mask = FieldMask::Full;
+        for _ in 0..130 {
+            deep_kept_mask = FieldMask::Fields(vec![("a".into(), deep_kept_mask)]);
+        }
+        let deep_kept_obj = format!("{}1{}", r#"{"a":"#.repeat(130), "}".repeat(130));
+        assert!(
+            Value::from_json_str_projected(&arena, &deep_kept_obj, Some(&deep_kept_mask)).is_err()
+        );
+
+        // Projected parser handles non-object scalar values (null, bool, string, number)
+        // under a Fields mask and skips all JSON scalar/container kinds.
+        let scalars = format!(
+            r#"{{"a": null, "s_null": null, "s_t": true, "s_f": false, "s_str": "hi", "s_arr": [1, true, null, "x"], "s_obj": {{"k": 2}}, "pad": "{}"}}"#,
+            "x".repeat(256)
+        );
+        assert_projected_matches_full("a.b", &scalars);
+        assert_projected_matches_full("a.b", &scalars.replace(r#""a": null"#, r#""a": true"#));
+        assert_projected_matches_full("a.b", &scalars.replace(r#""a": null"#, r#""a": false"#));
+        assert_projected_matches_full("a.b", &scalars.replace(r#""a": null"#, r#""a": "text""#));
+        assert_projected_matches_full("a.b", &scalars.replace(r#""a": null"#, r#""a": 123"#));
+    }
+
+    #[test]
+    fn projection_handles_shadowing_modifiers_var_groupby_and_callbacks() {
+        let pad = "x".repeat(256);
+        let doc = format!(
+            r#"{{"a": {{"secret": 42, "b": [{{"c": 1}}, {{"c": 2}}]}}, "items": [{{"id": 1, "price": 10}}, {{"id": 2, "price": 30}}], "other": [{{"price": 5}}], "pad": "{pad}"}}"#
+        );
+
+        for expr in [
+            // Built-in shadowing via := must bail to full parse.
+            "$sort(($abs := $keys; $abs()))",
+            "$sort(($count := $keys; $count(a)))",
+            "($exists := $boolean; $exists(a))",
+            "($count := function($x) { $x.secret }; $count(a))",
+            r#"$sort({"k": $count(a), ($count := $keys; "b"): 1}.k)"#,
+            // Block and Ternary predicates/modifiers under $count/$exists.
+            "$count((items)[price >= 20])",
+            "$exists((items)[price >= 20])",
+            "$count((true ? items : other)[price >= 20])",
+            "$count(a.((b)[c = 1]))",
+            "$count(a.(b).c)",
+            "$count(a.(b)[c = 1])",
+            "$count(a.(b){$string(c): 1})",
+            "$count(a.(b; c))",
+            // group_by on $ / $$ does not replace the variable value.
+            r#"${"k": 1}"#,
+            r#"$${"k": 1}"#,
+            r#"a.(${"k": 1})"#,
+            r#"${"k": 1}.a"#,
+            r#"$${"k": 1}.a"#,
+            // Tuple stream without focus (# index binding).
+            "items#$i[$i = 1].id",
+        ] {
+            assert_projected_matches_full(expr, &doc);
+            let compiled = Expression::parse(expr).unwrap();
+            let arena_a = Bump::new();
+            let arena_b = Bump::new();
+            let via_eval_json = compiled.evaluate_json(&arena_a, &doc).unwrap();
+            let full_val = Value::from_json_str(&arena_b, &doc).unwrap();
+            let via_full = compiled.evaluate(&arena_b, full_val).unwrap();
+            assert_eq!(
+                via_eval_json, via_full,
+                "evaluate_json mismatch for `{expr}`"
+            );
+        }
+
+        // Predicate error inside $count((items)[...]) must not be suppressed.
+        let err_expr = Expression::parse(r#"$count((items)[price < "bad"])"#).unwrap();
+        let arena = Bump::new();
+        assert!(err_expr.evaluate_json(&arena, &doc).is_err());
+
+        // Non-last block expression is consumed as Full; 2-arg $each does not use implicit ctx.
+        let block_expr = Expression::parse("$count((a; b))").unwrap();
+        assert_eq!(
+            FieldMask::from_ast(block_expr.ast()),
+            Some(FieldMask::Fields(vec![
+                ("a".into(), FieldMask::Full),
+                ("b".into(), FieldMask::Fields(Vec::new())),
+            ]))
+        );
+        let each_2arg = Expression::parse("$each(a, function($v) { $v })").unwrap();
+        assert_eq!(
+            FieldMask::from_ast(each_2arg.ast()),
+            Some(FieldMask::Fields(vec![("a".into(), FieldMask::Full)]))
+        );
+
+        // Tuple streams without focus (# index binding) must bail to full parse.
+        let idx_expr = Expression::parse("items#$i[$i = 1].id").unwrap();
+        assert!(FieldMask::from_ast(idx_expr.ast()).is_none());
+
+        // User-registered callbacks and assign_var shadowing/functions disable projection on JsonAta.
+        let cb_doc = format!(r#"{{"secret": "found", "pad": "{pad}"}}"#);
+        let inspect_fn = Value::nativefn(&arena, "inspect", 1, |ctx, _| {
+            Ok(ctx.input.get_entry("secret"))
+        });
+
+        let jsonata = crate::JsonAta::new("$map([1], $inspect)", &arena).unwrap();
+        jsonata.register_function("inspect", 1, |ctx, _| Ok(ctx.input.get_entry("secret")));
+        assert_eq!(
+            jsonata
+                .evaluate(Some(&cb_doc), None)
+                .unwrap()
+                .as_str()
+                .as_ref(),
+            "found"
+        );
+
+        let direct_var = crate::JsonAta::new("$map([1], $cb)", &arena).unwrap();
+        direct_var.assign_var("cb", inspect_fn);
+        assert_eq!(
+            direct_var
+                .evaluate(Some(&cb_doc), None)
+                .unwrap()
+                .as_str()
+                .as_ref(),
+            "found"
+        );
+
+        let arr_val = Value::array(&arena, crate::evaluator::value::ArrayFlags::empty());
+        arr_val.push(inspect_fn);
+        let arr_var = crate::JsonAta::new("$map([1], $cbs[0])", &arena).unwrap();
+        arr_var.assign_var("cbs", arr_val);
+        assert_eq!(
+            arr_var
+                .evaluate(Some(&cb_doc), None)
+                .unwrap()
+                .as_str()
+                .as_ref(),
+            "found"
+        );
+
+        let obj_val = Value::object(&arena);
+        obj_val.insert("f", inspect_fn);
+        let obj_var = crate::JsonAta::new("$map([1], $bag.f)", &arena).unwrap();
+        obj_var.assign_var("bag", obj_val);
+        assert_eq!(
+            obj_var
+                .evaluate(Some(&cb_doc), None)
+                .unwrap()
+                .as_str()
+                .as_ref(),
+            "found"
+        );
+
+        let shadow = crate::JsonAta::new("$count(a)", &arena).unwrap();
+        shadow.assign_var(
+            "count",
+            Value::nativefn(&arena, "count", 1, |_ctx, args| {
+                Ok(args[0].get_entry("secret"))
+            }),
+        );
+        assert_eq!(shadow.evaluate(Some(&doc), None).unwrap().as_f64(), 42.0);
     }
 }

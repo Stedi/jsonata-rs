@@ -84,6 +84,59 @@ fn parse_jiter_full<'a>(
     }
 }
 
+fn skip_jiter_known(jiter: &mut Jiter<'_>, peek: Peek, depth: usize) -> Result<()> {
+    match peek {
+        Peek::Null => jiter.known_null().map_err(jiter_err),
+        Peek::True | Peek::False => {
+            jiter.known_bool(peek).map_err(jiter_err)?;
+            Ok(())
+        }
+        Peek::String => {
+            jiter.known_bytes().map_err(jiter_err)?;
+            Ok(())
+        }
+        Peek::Array => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+            }
+            if let Some(mut elem_peek) = jiter.known_array().map_err(jiter_err)? {
+                loop {
+                    skip_jiter_known(jiter, elem_peek, depth + 1)?;
+                    match jiter.array_step().map_err(jiter_err)? {
+                        Some(next) => elem_peek = next,
+                        None => break,
+                    }
+                }
+            }
+            Ok(())
+        }
+        Peek::Object => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+            }
+            if jiter.next_object_bytes().map_err(jiter_err)?.is_some() {
+                loop {
+                    let val_peek = jiter.peek().map_err(jiter_err)?;
+                    skip_jiter_known(jiter, val_peek, depth + 1)?;
+                    if jiter.next_key_bytes().map_err(jiter_err)?.is_none() {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let v = jiter.known_float(peek).map_err(jiter_err)?;
+            if !v.is_finite() {
+                return Err(Error::InvalidJson(
+                    "non-finite floating point number".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 fn parse_jiter_projected<'a>(
     arena: &'a Bump,
     jiter: &mut Jiter<'_>,
@@ -143,7 +196,7 @@ fn parse_jiter_projected<'a>(
             if let Some(mut key) = jiter.known_object().map_err(jiter_err)? {
                 loop {
                     if let Some(idx) = fields.iter().position(|(k, _)| k.as_str() == key) {
-                        if object.is_empty() && !fields.is_empty() {
+                        if object.is_empty() {
                             object.reserve(fields.len());
                         }
                         let (ref key_str, ref child_mask) = fields[idx];
@@ -152,7 +205,8 @@ fn parse_jiter_projected<'a>(
                             parse_jiter_projected(arena, jiter, val_peek, child_mask, depth + 1)?;
                         object.insert(BumpString::from_str_in(key_str, arena), val);
                     } else {
-                        jiter.next_skip().map_err(jiter_err)?;
+                        let val_peek = jiter.peek().map_err(jiter_err)?;
+                        skip_jiter_known(jiter, val_peek, depth + 1)?;
                     }
                     match jiter.next_key().map_err(jiter_err)? {
                         Some(next) => key = next,

@@ -1,4 +1,5 @@
 #![cfg_attr(not(doctest), doc = include_str!("../README.md"))]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::OnceLock;
@@ -101,8 +102,18 @@ impl Expression {
             ast: AstRef::Borrowed(&self.ast),
             field_mask: MaskRef::Borrowed(&self.field_mask),
             frame: Frame::new_in(arena),
+            disable_projection: Cell::new(false),
             arena,
         }
+    }
+}
+
+fn value_contains_function(value: &Value<'_>) -> bool {
+    match value {
+        Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => true,
+        Value::Array(items, _) => items.iter().any(|v| value_contains_function(v)),
+        Value::Object(map) => map.values().any(|v| value_contains_function(v)),
+        _ => false,
     }
 }
 
@@ -144,6 +155,7 @@ pub struct JsonAta<'a> {
     ast: AstRef<'a>,
     field_mask: MaskRef<'a>,
     frame: Frame<'a>,
+    disable_projection: Cell<bool>,
     arena: &'a Bump,
 }
 
@@ -153,6 +165,7 @@ impl<'a> JsonAta<'a> {
             ast: AstRef::Owned(Box::new(parser::parse(expr)?)),
             field_mask: MaskRef::Owned(OnceLock::new()),
             frame: Frame::new_in(arena),
+            disable_projection: Cell::new(false),
             arena,
         })
     }
@@ -162,6 +175,9 @@ impl<'a> JsonAta<'a> {
     }
 
     pub fn assign_var(&self, name: &str, value: &'a Value<'a>) {
+        if lookup_builtin(name).is_some() || value_contains_function(value) {
+            self.disable_projection.set(true);
+        }
         self.frame.bind(name, value)
     }
 
@@ -174,6 +190,7 @@ impl<'a> JsonAta<'a> {
         if lookup_builtin(name).is_some() {
             return;
         }
+        self.disable_projection.set(true);
         self.frame.bind(
             name,
             Value::nativefn(self.arena, name, arity, implementation),
@@ -227,11 +244,15 @@ impl<'a> JsonAta<'a> {
         time_limit: Option<usize>,
     ) -> Result<&'a Value<'a>> {
         let input = match input {
-            Some(input) if input.len() >= PROJECTION_MIN_BYTES => Value::from_json_str_projected(
-                self.arena,
-                input,
-                self.field_mask.get_or_init(&self.ast),
-            )?,
+            Some(input)
+                if !self.disable_projection.get() && input.len() >= PROJECTION_MIN_BYTES =>
+            {
+                Value::from_json_str_projected(
+                    self.arena,
+                    input,
+                    self.field_mask.get_or_init(&self.ast),
+                )?
+            }
             Some(input) => Value::from_json_str(self.arena, input)?,
             None => Value::undefined(),
         };
