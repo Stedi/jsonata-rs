@@ -7,106 +7,70 @@ on:
       - main
 
 permissions:
-  security-events: read
   contents: read
 
 name: build
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   tests:
     name: Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: |
-          : set $CARGO_HOME
-          echo CARGO_HOME=${CARGO_HOME:-"${{'$HOME/.cargo'}}"} >> $GITHUB_ENV
-        shell: bash
-      - run: |
-          : install rustup if needed
-          if ! command -v rustup &>/dev/null; then
-            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --profile default -y
-            echo "$CARGO_HOME/bin" >> $GITHUB_PATH
-          fi
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo test --all-features -- --nocapture
 
   test_wasm:
     name: Test WebAssembly (WASI)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: |
-          : set $CARGO_HOME
-          echo CARGO_HOME=${CARGO_HOME:-"${{'$HOME/.cargo'}}"} >> $GITHUB_ENV
-        shell: bash
-      - run: |
-          : install rustup if needed
-          if ! command -v rustup &>/dev/null; then
-            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --profile default -y
-            echo "$CARGO_HOME/bin" >> $GITHUB_PATH
-          fi
-        shell: bash
-      - run: |
-          : install wasm32-wasip1 target
-          rustup target add wasm32-wasip1
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup target add wasm32-wasip1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
         with:
-          tool: wasmtime
-      - run: cargo test --target wasm32-wasip1
+          version: 2026.12.7
+          install_args: wasmtime
+          add_shims_to_path: false
+      - run: mise exec -- cargo test --target wasm32-wasip1
 
   fmt_lint:
-    permissions:
-      contents: read
     name: Format/Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: |
-          : set $CARGO_HOME
-          echo CARGO_HOME=${CARGO_HOME:-"${{'$HOME/.cargo'}}"} >> $GITHUB_ENV
-        shell: bash
-      - run: |
-          : install rustup if needed
-          if ! command -v rustup &>/dev/null; then
-            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --profile default -y
-            echo "$CARGO_HOME/bin" >> $GITHUB_PATH
-          fi
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: 2026.12.7
+          install_args: github:Boshen/cargo-shear
+          add_shims_to_path: false
       - name: Cargo fmt
         run: cargo fmt --all --check
       - name: Cargo clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: cargo-shear@1.14.1
       - name: Cargo shear
-        run: cargo shear
+        run: mise exec -- cargo shear
       - name: Check for diffs
         run: git diff --ignore-space-at-eol --exit-code
 
   minimal_versions:
     name: Minimal dependency versions
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: |
-          : set $CARGO_HOME
-          echo CARGO_HOME=${CARGO_HOME:-"${{'$HOME/.cargo'}}"} >> $GITHUB_ENV
-        shell: bash
-      - run: |
-          : install rustup if needed
-          if ! command -v rustup &>/dev/null; then
-            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --profile default -y
-            echo "$CARGO_HOME/bin" >> $GITHUB_PATH
-          fi
-        shell: bash
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +nightly update -Z direct-minimal-versions
       - run: cargo test --all-features
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: [tests, fmt_lint, test_wasm, minimal_versions]
     # Skipping this results job results in a misleading status on PRs and in the queue,
     # so instead lets always return an explicit success or failure.
@@ -117,4 +81,4 @@ jobs:
         run: echo "All checks passed"
       - name: Collect results on failure
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
-        run: echo "Some checks failed" && false
+        run: exit 1
