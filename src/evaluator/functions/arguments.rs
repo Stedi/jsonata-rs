@@ -150,3 +150,30 @@ pub(super) fn stringify<'a>(
         },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta};
+
+    #[test]
+    fn excess_and_invalid_arguments_report_one_based_position() {
+        let arena = Bump::new();
+        for (expr, expected) in [
+            ("$lowercase(1)", 1),
+            ("$uppercase('a', 'b')", 2),
+            ("$string('a', true, 'extra')", 3),
+            ("$join('a', ',', 'extra')", 3),
+            ("$each({}, function($v) { $v }, 'extra')", 3),
+        ] {
+            let result = JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(Some("\"abc\""), None);
+            assert!(
+                matches!(result, Err(Error::T0410ArgumentNotValid(_, actual, _)) if actual == expected),
+                "{expr} expected T0410 at argument {expected}, got {result:?}"
+            );
+        }
+    }
+}
