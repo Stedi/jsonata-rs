@@ -1,6 +1,8 @@
 #![cfg_attr(not(doctest), doc = include_str!("../README.md"))]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 use bumpalo::Bump;
 
@@ -13,7 +15,7 @@ pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ArrayFlags, Value};
 
-use evaluator::{frame::Frame, functions::lookup_builtin, Evaluator};
+use evaluator::{frame::Frame, functions::lookup_builtin, projection::FieldMask, Evaluator};
 use parser::ast::Ast;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -26,9 +28,12 @@ fn wrap_root_input<'a>(arena: &'a Bump, input: &'a Value<'a>) -> &'a Value<'a> {
     }
 }
 
+const PROJECTION_MIN_BYTES: usize = 256;
+
 #[derive(Debug)]
 pub struct Expression {
     ast: Ast,
+    field_mask: OnceLock<Option<FieldMask>>,
 }
 
 impl Expression {
@@ -40,6 +45,7 @@ impl Expression {
     pub fn parse(expr: &str) -> Result<Self> {
         Ok(Self {
             ast: parser::parse(expr)?,
+            field_mask: OnceLock::new(),
         })
     }
 
@@ -80,16 +86,50 @@ impl Expression {
     ///
     /// Returns an [`Error`] if `input` is invalid JSON or evaluation fails.
     pub fn evaluate_json<'a>(&self, arena: &'a Bump, input: &str) -> Result<&'a Value<'a>> {
-        let input = Value::from_json_str(arena, input)?;
+        let input = if input.len() >= PROJECTION_MIN_BYTES {
+            let mask = self
+                .field_mask
+                .get_or_init(|| FieldMask::from_ast(&self.ast));
+            Value::from_json_str_projected(arena, input, mask.as_ref())?
+        } else {
+            Value::from_json_str(arena, input)?
+        };
         self.evaluate(arena, input)
     }
 
     pub fn bind<'a>(&'a self, arena: &'a Bump) -> JsonAta<'a> {
         JsonAta {
             ast: AstRef::Borrowed(&self.ast),
+            field_mask: MaskRef::Borrowed(&self.field_mask),
             frame: Frame::new_in(arena),
+            disable_projection: Cell::new(false),
             arena,
         }
+    }
+}
+
+fn value_contains_function(value: &Value<'_>) -> bool {
+    match value {
+        Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => true,
+        Value::Array(items, _) => items.iter().any(|v| value_contains_function(v)),
+        Value::Object(map) => map.values().any(|v| value_contains_function(v)),
+        _ => false,
+    }
+}
+
+#[derive(Debug)]
+enum MaskRef<'a> {
+    Owned(OnceLock<Option<FieldMask>>),
+    Borrowed(&'a OnceLock<Option<FieldMask>>),
+}
+
+impl MaskRef<'_> {
+    fn get_or_init(&self, ast: &Ast) -> Option<&FieldMask> {
+        let lock = match self {
+            MaskRef::Owned(lock) => lock,
+            MaskRef::Borrowed(lock) => lock,
+        };
+        lock.get_or_init(|| FieldMask::from_ast(ast)).as_ref()
     }
 }
 
@@ -113,7 +153,9 @@ impl Deref for AstRef<'_> {
 #[derive(Debug)]
 pub struct JsonAta<'a> {
     ast: AstRef<'a>,
+    field_mask: MaskRef<'a>,
     frame: Frame<'a>,
+    disable_projection: Cell<bool>,
     arena: &'a Bump,
 }
 
@@ -121,7 +163,9 @@ impl<'a> JsonAta<'a> {
     pub fn new(expr: &str, arena: &'a Bump) -> Result<JsonAta<'a>> {
         Ok(Self {
             ast: AstRef::Owned(Box::new(parser::parse(expr)?)),
+            field_mask: MaskRef::Owned(OnceLock::new()),
             frame: Frame::new_in(arena),
+            disable_projection: Cell::new(false),
             arena,
         })
     }
@@ -131,6 +175,9 @@ impl<'a> JsonAta<'a> {
     }
 
     pub fn assign_var(&self, name: &str, value: &'a Value<'a>) {
+        if lookup_builtin(name).is_some() || value_contains_function(value) {
+            self.disable_projection.set(true);
+        }
         self.frame.bind(name, value)
     }
 
@@ -143,6 +190,7 @@ impl<'a> JsonAta<'a> {
         if lookup_builtin(name).is_some() {
             return;
         }
+        self.disable_projection.set(true);
         self.frame.bind(
             name,
             Value::nativefn(self.arena, name, arity, implementation),
@@ -196,6 +244,15 @@ impl<'a> JsonAta<'a> {
         time_limit: Option<usize>,
     ) -> Result<&'a Value<'a>> {
         let input = match input {
+            Some(input)
+                if !self.disable_projection.get() && input.len() >= PROJECTION_MIN_BYTES =>
+            {
+                Value::from_json_str_projected(
+                    self.arena,
+                    input,
+                    self.field_mask.get_or_init(&self.ast),
+                )?
+            }
             Some(input) => Value::from_json_str(self.arena, input)?,
             None => Value::undefined(),
         };
@@ -1394,5 +1451,42 @@ mod tests {
         ));
         assert!(eval("a^($)", r#"{"a":[]}"#).unwrap().is_undefined());
         assert_eq!(eval("a^($)", r#"{"a":[1]}"#).unwrap().as_f64(), 1.0);
+    }
+
+    #[test]
+    fn projection_skips_unreferenced_fields_above_threshold() -> Result<()> {
+        let big_doc = format!(r#"{{"a": 42, "junk": "{}"}}"#, "x".repeat(4096));
+
+        let arena_expr = Bump::new();
+        let expr = Expression::parse("a")?;
+        assert_eq!(expr.evaluate_json(&arena_expr, &big_doc)?.as_f64(), 42.0);
+        assert!(
+            arena_expr.allocated_bytes() < 2048,
+            "expected Expression::evaluate_json to skip unreferenced junk, allocated {}",
+            arena_expr.allocated_bytes()
+        );
+
+        let arena_jsonata = Bump::new();
+        let jsonata = JsonAta::new("a", &arena_jsonata)?;
+        jsonata.assign_var("plain", Value::number(&arena_jsonata, 1));
+        assert!(!jsonata.disable_projection.get());
+        assert_eq!(jsonata.evaluate(Some(&big_doc), None)?.as_f64(), 42.0);
+        assert!(
+            arena_jsonata.allocated_bytes() < 2048,
+            "expected JsonAta::evaluate to skip unreferenced junk, allocated {}",
+            arena_jsonata.allocated_bytes()
+        );
+
+        let arena_bound = Bump::new();
+        let bound = expr.bind(&arena_bound);
+        assert_eq!(bound.evaluate(Some(&big_doc), None)?.as_f64(), 42.0);
+        assert!(
+            arena_bound.allocated_bytes() < 2048,
+            "expected Expression::bind to skip unreferenced junk, allocated {}",
+            arena_bound.allocated_bytes()
+        );
+
+        assert!(!value_contains_function(Value::number(&arena_bound, 1)));
+        Ok(())
     }
 }
