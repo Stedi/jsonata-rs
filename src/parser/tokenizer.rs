@@ -139,6 +139,16 @@ impl TokenKind {
                 | LeftParen
                 | LeftBracket
                 | Comma
+                | Colon
+                | QuestionMark
+                | SemiColon
+                | Period
+                | Range
+                | Plus
+                | Minus
+                | Ampersand
+                | ForwardSlash
+                | Pipe
                 | Bind
                 | And
                 | Or
@@ -200,7 +210,7 @@ fn is_whitespace(c: char) -> bool {
 
 #[inline]
 fn is_name_start(c: char) -> bool {
-    c.is_alphabetic() || c == '$'
+    c.is_alphabetic() || c == '$' || c == '_'
 }
 
 #[inline]
@@ -331,16 +341,17 @@ impl<'a> Tokenizer<'a> {
                             // Eat until the next *
                             self.eat_while(|c| c != '*');
 
-                            // Skip the *
-                            self.bump();
-
                             // Check for unterminated comments
                             if self.eof() {
                                 return Err(Error::S0106UnterminatedComment(self.start_char_index));
                             }
 
+                            // Skip the *
+                            self.bump();
+
                             // Is this the end of the comment?
-                            if self.bump() == '/' {
+                            if self.peek() == '/' {
+                                self.bump();
                                 break;
                             }
                         }
@@ -351,18 +362,29 @@ impl<'a> Tokenizer<'a> {
                         // Attempt to parse as regex
                         let mut buffer = String::new();
                         let mut is_escape = false;
+                        let mut in_char_class = false;
 
                         // Parse the regex pattern between slashes
                         loop {
                             match self.peek() {
                                 '\\' => {
                                     self.bump();
-                                    is_escape = true;
+                                    is_escape = !is_escape;
                                     buffer.push('\\');
                                 }
-                                '/' if !is_escape => {
+                                '/' if !is_escape && !in_char_class => {
                                     self.bump();
                                     break;
+                                }
+                                '[' if !is_escape => {
+                                    self.bump();
+                                    in_char_class = true;
+                                    buffer.push('[');
+                                }
+                                ']' if !is_escape => {
+                                    self.bump();
+                                    in_char_class = false;
+                                    buffer.push(']');
                                 }
                                 c => {
                                     if self.eof() {
@@ -519,6 +541,7 @@ impl<'a> Tokenizer<'a> {
                             '\\' => match self.bump() {
                                 '\\' => self.buffer.push('\\'),
                                 '"' => self.buffer.push('"'),
+                                '/' => self.buffer.push('/'),
                                 'b' => self.buffer.push('\x08'),
                                 'f' => self.buffer.push('\x0c'),
                                 'n' => self.buffer.push('\n'),
@@ -691,12 +714,9 @@ impl<'a> Tokenizer<'a> {
             .map_err(|_e| Error::S0201SyntaxError(self.char_index, slice.to_string()))?;
 
         match n.classify() {
-            std::num::FpCategory::Infinite
-            | std::num::FpCategory::Nan
-            | std::num::FpCategory::Subnormal => Err(Error::S0102LexedNumberOutOfRange(
-                self.start_byte_index,
-                self.token_string(),
-            )),
+            std::num::FpCategory::Infinite | std::num::FpCategory::Nan => Err(
+                Error::S0102LexedNumberOutOfRange(self.start_byte_index, self.token_string()),
+            ),
             _ => Ok(TokenKind::Number(n)),
         }
     }
@@ -997,6 +1017,196 @@ mod tests {
         assert!(matches!(
             t.next_token().unwrap().kind,
             TokenKind::Number(n) if (n - 0.000000000001_f64).abs() < f64::EPSILON
+        ));
+    }
+
+    #[test]
+    fn underscore_identifiers() {
+        let mut t = Tokenizer::new("_ _id a._b _1 $_foo $1");
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Name(s) if s == "_"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Name(s) if s == "_id"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Name(s) if s == "a"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Period));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Name(s) if s == "_b"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Name(s) if s == "_1"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Var(s) if s == "_foo"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Var(s) if s == "1"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::End));
+    }
+
+    #[test]
+    fn block_comments_consecutive_asterisks() {
+        for expr in [
+            "/**/ 1",
+            "/***/ 1",
+            "/* doc **/ 1",
+            "/* * */ 1",
+            "/* ** */ 1",
+            "/** / **/ 1",
+            "/* a ***/ 1",
+            "/* a ****/ 1",
+        ] {
+            let mut t = Tokenizer::new(expr);
+            assert!(
+                matches!(t.next_token().unwrap().kind, TokenKind::Number(n) if (n - 1.0).abs() < f64::EPSILON),
+                "Failed for comment expression: {}",
+                expr
+            );
+            assert!(matches!(t.next_token().unwrap().kind, TokenKind::End));
+        }
+
+        for unterminated in ["/*", "/* unterminated *", "/* unterminated **"] {
+            let err = Tokenizer::new(unterminated).next_token().unwrap_err();
+            assert!(
+                matches!(err, Error::S0106UnterminatedComment(0)),
+                "Expected S0106 for {:?}, got {:?}",
+                unterminated,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn string_escape_forward_slash() {
+        let mut t = Tokenizer::new(r#""a\/b" 'a\/b'"#);
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Str(s) if s == "a/b"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::Str(s) if s == "a/b"));
+        assert!(matches!(t.next_token().unwrap().kind, TokenKind::End));
+
+        let err = Tokenizer::new(r"'it\'s'").next_token().unwrap_err();
+        assert!(matches!(err, Error::S0103UnsupportedEscape(0, '\'')));
+    }
+
+    #[test]
+    fn regex_escapes_and_char_classes() {
+        for (expr, expected_pattern, sample) in [
+            (r"/\\/", r"\\", r"\"),
+            (r"/a\\/", r"a\\", r"a\"),
+            (r"/\\\\/", r"\\\\", r"\\"),
+            (r"/a\/b/", r"a\/b", "a/b"),
+            (r"/[/]/", r"[/]", "/"),
+            (r"/[a/b]/", r"[a/b]", "/"),
+            (r"/[\]/]/", r"[\]/]", "]"),
+            (r"/[\\]/", r"[\\]", r"\"),
+            (r"/[a\/b]/", r"[a\/b]", "/"),
+            (r"/\[/", r"\[", "["),
+            (r"/[[/]/", r"[[/]", "/"),
+        ] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
+                panic!("Failed to tokenize regex {}: {:?}", expr, e);
+            });
+            assert_eq!(tokens.len(), 2, "Expected regex + End for {}", expr);
+            match &tokens[0].kind {
+                TokenKind::Regex(r) => {
+                    assert_eq!(r.as_pattern(), expected_pattern, "Pattern for {}", expr);
+                    assert!(
+                        r.is_match(sample),
+                        "Regex {} should match {:?}",
+                        expr,
+                        sample
+                    );
+                }
+                other => panic!("Expected Regex for {}, got {:?}", expr, other),
+            }
+        }
+
+        assert!(matches!(
+            Tokenizer::new("//").next_token().unwrap_err(),
+            Error::S0301EmptyRegex(0)
+        ));
+        assert!(matches!(
+            Tokenizer::new("/[/").next_token().unwrap_err(),
+            Error::S0302UnterminatedRegex(0)
+        ));
+        assert!(matches!(
+            Tokenizer::new(r"/a\/").next_token().unwrap_err(),
+            Error::S0302UnterminatedRegex(0)
+        ));
+    }
+
+    #[test]
+    fn regex_flag_errors() {
+        for expr in ["/a/ii", "/a/mm", "/a/g", "/a/ig", "/a/imi"] {
+            let err = Tokenizer::new(expr).next_token().unwrap_err();
+            assert!(
+                matches!(err, Error::S0303InvalidRegex(0, _)),
+                "Expected S0303 for {}, got {:?}",
+                expr,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn regex_preceding_tokens() {
+        for expr in [
+            r#"{"re": /a/}"#,
+            "true ? /a/ : /b/",
+            "(1; /a/)",
+            "a./a/",
+            "[1../a/]",
+            "1 + /a/",
+            "1 - /a/",
+            r#""x" & /a/"#,
+            "1 / /a/",
+            "{} ~> |/a/|{}|",
+            "|a|/a/|",
+        ] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
+                panic!("Failed to tokenize {}: {:?}", expr, e);
+            });
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(&t.kind, TokenKind::Regex(r) if r.as_pattern() == "a")),
+                "Should contain /a/ regex token in: {}",
+                expr
+            );
+        }
+
+        // Verify ternary has BOTH /a/ and /b/ as regex tokens
+        let ternary = collect_tokens(Tokenizer::new("true ? /a/ : /b/")).unwrap();
+        let regex_patterns: Vec<&str> = ternary
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TokenKind::Regex(r) => Some(r.as_pattern()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(regex_patterns, vec!["a", "b"]);
+
+        // Verify division stays division after wildcard, descendent, parent, `in`, and closing delimiters
+        for expr in ["* / 2", "** / 2", "% / 2", "in / 2", "(1) / 2", "a[0] / 2"] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap();
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::ForwardSlash)),
+                "Should tokenize / as ForwardSlash in: {}",
+                expr
+            );
+            assert!(
+                !tokens.iter().any(|t| matches!(t.kind, TokenKind::Regex(_))),
+                "Should not tokenize / as Regex in: {}",
+                expr
+            );
+        }
+    }
+
+    #[test]
+    fn subnormal_floats_are_accepted() {
+        for (expr, expected) in [("1e-308", 1e-308_f64), ("5e-324", 5e-324_f64)] {
+            let tok = Tokenizer::new(expr).next_token().unwrap();
+            assert!(
+                matches!(tok.kind, TokenKind::Number(n) if n == expected),
+                "Expected Number({expected}) for {expr}, got {:?}",
+                tok.kind
+            );
+        }
+
+        assert!(matches!(
+            Tokenizer::new("10e1000").next_token().unwrap_err(),
+            Error::S0102LexedNumberOutOfRange(..)
         ));
     }
 }

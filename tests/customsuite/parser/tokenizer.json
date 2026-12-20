@@ -1,0 +1,121 @@
+[
+  {
+    "comment": "Underscore-prefixed identifier at root",
+    "expr": "_id",
+    "data": { "_id": 42 },
+    "result": 42
+  },
+  {
+    "comment": "Single underscore identifier",
+    "expr": "_",
+    "data": { "_": 7 },
+    "result": 7
+  },
+  {
+    "comment": "Underscore-prefixed field after dot",
+    "expr": "a._b",
+    "data": { "a": { "_b": 99 } },
+    "result": 99
+  },
+  {
+    "comment": "Regex ending in escaped backslash",
+    "expr": "$contains(\"\\\\\", /\\\\/)",
+    "result": true
+  },
+  {
+    "comment": "Regex with escaped forward slash",
+    "expr": "$contains(\"a/b\", /a\\/b/)",
+    "result": true
+  },
+  {
+    "comment": "Regex with unescaped slash inside character class",
+    "expr": "$contains(\"a/b\", /[/]/)",
+    "result": true
+  },
+  {
+    "comment": "Regex with escaped closing bracket and slash inside character class",
+    "expr": "$contains(\"]/\", /[\\]/]/)",
+    "result": true
+  },
+  {
+    "comment": "Regex with escaped backslash before closing bracket of character class",
+    "expr": "$contains(\"\\\\\", /[\\\\]/)",
+    "result": true
+  },
+  {
+    "comment": "Regex with literal opening bracket inside character class containing slash",
+    "expr": "$contains(\"a/b\", /[[/]/)",
+    "result": true
+  },
+  {
+    "comment": "Duplicate i flag rejected",
+    "expr": "$contains(\"a\", /a/ii)",
+    "code": "S0303"
+  },
+  {
+    "comment": "Duplicate m flag rejected",
+    "expr": "$contains(\"a\", /a/mm)",
+    "code": "S0303"
+  },
+  {
+    "comment": "Unsupported g flag rejected",
+    "expr": "$contains(\"a\", /a/g)",
+    "code": "S0303"
+  },
+  {
+    "comment": "Regex literal as object constructor value after colon",
+    "expr": "$contains(\"a\", {\"re\": /a/}.re)",
+    "result": true
+  },
+  {
+    "comment": "Regex literals in ternary truthy branch after question mark",
+    "expr": "$contains(\"a\", true ? /a/ : /b/)",
+    "result": true
+  },
+  {
+    "comment": "Regex literal after semicolon in block expression",
+    "expr": "$contains(\"a\", (1; /a/))",
+    "result": true
+  },
+  {
+    "comment": "Wildcard followed by division is still division",
+    "expr": "* / 2",
+    "data": { "a": 10 },
+    "result": 5
+  },
+  {
+    "comment": "Block comment with three asterisks",
+    "expr": "/***/ 1",
+    "result": 1
+  },
+  {
+    "comment": "Block comment ending with double asterisk slash",
+    "expr": "/* doc **/ 1",
+    "result": 1
+  },
+  {
+    "comment": "Unterminated block comment ending in asterisk",
+    "expr": "/* unterminated *",
+    "code": "S0106"
+  },
+  {
+    "comment": "Escaped forward slash in double-quoted string",
+    "expr": "\"a\\/b\"",
+    "result": "a/b"
+  },
+  {
+    "comment": "Escaped single quote remains unsupported escape",
+    "expr": "'it\\'s'",
+    "code": "S0103"
+  },
+  {
+    "comment": "Regexes differing in i flag are not equal",
+    "expr": "/a/ = /a/i",
+    "result": false
+  },
+  {
+    "comment": "$distinct distinguishes all four flag combinations",
+    "expr": "$count($distinct([/a/, /a/i, /a/m, /a/im]))",
+    "result": 4
+  }
+]
