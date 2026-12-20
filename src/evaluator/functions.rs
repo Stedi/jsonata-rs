@@ -89,8 +89,10 @@ macro_rules! assert_array_of_type {
 }
 
 mod format_number;
+mod integer_picture;
 
 pub use format_number::fn_format_number;
+pub use integer_picture::{fn_format_integer, fn_parse_integer};
 
 #[derive(Clone)]
 pub struct FunctionContext<'a, 'e> {
@@ -128,6 +130,7 @@ pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, Nat
         "filter" => ("filter", 2, fn_filter),
         "floor" => ("floor", 1, fn_floor),
         "formatBase" => ("formatBase", 2, fn_format_base),
+        "formatInteger" => ("formatInteger", 2, fn_format_integer),
         "formatNumber" => ("formatNumber", 3, fn_format_number),
         "join" => ("join", 2, fn_join),
         "keys" => ("keys", 1, fn_keys),
@@ -143,6 +146,7 @@ pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, Nat
         "now" => ("now", 2, fn_now),
         "number" => ("number", 1, fn_number),
         "pad" => ("pad", 2, fn_pad),
+        "parseInteger" => ("parseInteger", 2, fn_parse_integer),
         "power" => ("power", 2, fn_power),
         "random" => ("random", 0, fn_random),
         "reduce" => ("reduce", 3, fn_reduce),
