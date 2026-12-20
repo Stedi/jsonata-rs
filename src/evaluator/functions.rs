@@ -2161,3 +2161,43 @@ fn evaluate_match<'a>(
 
     arena.alloc(Value::Array(matches, ArrayFlags::empty()))
 }
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_eval<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 2);
+
+    let expr = args.first().copied().unwrap_or_else(Value::undefined);
+    if expr.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(expr.is_string(), context, 1);
+
+    let input = if let Some(&focus) = args.get(1) {
+        if focus.is_array() && !focus.has_flags(ArrayFlags::SEQUENCE) {
+            Value::wrap_in_array(context.arena, focus, ArrayFlags::WRAPPED)
+        } else {
+            focus
+        }
+    } else if context.input.is_array()
+        && !context.input.has_flags(ArrayFlags::SEQUENCE)
+        && !context.input.has_flags(ArrayFlags::WRAPPED)
+    {
+        Value::wrap_in_array(context.arena, context.input, ArrayFlags::WRAPPED)
+    } else {
+        context.input
+    };
+
+    let ast = crate::parser::parse(&expr.as_str())
+        .map_err(|err| Error::D3120EvalSyntaxError(context.char_index, err.to_string()))?;
+
+    context
+        .evaluator
+        .evaluate(&ast, input, &context.frame)
+        .map_err(|err| Error::D3121EvalDynamicError(context.char_index, err.to_string()))
+}
