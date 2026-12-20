@@ -714,12 +714,9 @@ impl<'a> Tokenizer<'a> {
             .map_err(|_e| Error::S0201SyntaxError(self.char_index, slice.to_string()))?;
 
         match n.classify() {
-            std::num::FpCategory::Infinite
-            | std::num::FpCategory::Nan
-            | std::num::FpCategory::Subnormal => Err(Error::S0102LexedNumberOutOfRange(
-                self.start_byte_index,
-                self.token_string(),
-            )),
+            std::num::FpCategory::Infinite | std::num::FpCategory::Nan => Err(
+                Error::S0102LexedNumberOutOfRange(self.start_byte_index, self.token_string()),
+            ),
             _ => Ok(TokenKind::Number(n)),
         }
     }
@@ -1194,5 +1191,22 @@ mod tests {
                 expr
             );
         }
+    }
+
+    #[test]
+    fn subnormal_floats_are_accepted() {
+        for (expr, expected) in [("1e-308", 1e-308_f64), ("5e-324", 5e-324_f64)] {
+            let tok = Tokenizer::new(expr).next_token().unwrap();
+            assert!(
+                matches!(tok.kind, TokenKind::Number(n) if n == expected),
+                "Expected Number({expected}) for {expr}, got {:?}",
+                tok.kind
+            );
+        }
+
+        assert!(matches!(
+            Tokenizer::new("10e1000").next_token().unwrap_err(),
+            Error::S0102LexedNumberOutOfRange(..)
+        ));
     }
 }
