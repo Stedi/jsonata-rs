@@ -327,7 +327,7 @@ impl<'a> Analyzer<'a> {
                     if lookup_builtin(name).is_some() {
                         let uses_implicit_ctx = match name.as_str() {
                             "each" => args.len() < 2,
-                            "keys" | "merge" | "string" => args.is_empty(),
+                            "boolean" | "keys" | "merge" | "not" | "string" => args.is_empty(),
                             _ => false,
                         };
                         if uses_implicit_ctx {
@@ -657,6 +657,8 @@ mod tests {
             "$$",
             "*",
             "**.price",
+            "$boolean()",
+            "$not()",
             "$keys()",
             "$keys($)",
             "$string()",
