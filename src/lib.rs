@@ -10,10 +10,12 @@ mod datetime;
 mod errors;
 mod evaluator;
 mod parser;
+mod wtf8;
 
 pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ArrayFlags, Value};
+pub use wtf8::{CodePoint, Wtf8Buf, Wtf8Slice, Wtf8String};
 
 use evaluator::{frame::Frame, functions::lookup_builtin, projection::FieldMask, Evaluator};
 use parser::ast::Ast;
@@ -1487,6 +1489,113 @@ mod tests {
         );
 
         assert!(!value_contains_function(Value::number(&arena_bound, 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn lone_surrogates_preserve_identity_serialization_and_url_encoding() -> Result<()> {
+        let arena = Bump::new();
+        let eval =
+            |expr: &str| -> Result<&Value<'_>> { JsonAta::new(expr, &arena)?.evaluate(None, None) };
+
+        // Lone surrogates remain distinct from each other and from U+FFFD.
+        assert_eq!(eval(r#"'\uD800' = '\uDC00'"#)?, &Value::Bool(false));
+        assert_eq!(eval(r#"'\uD800' = '\uFFFD'"#)?, &Value::Bool(false));
+        assert_eq!(eval(r#"'\uD800' = '\uD800'"#)?, &Value::Bool(true));
+        assert_eq!(eval(r#"'\uD800' < '\uDC00'"#)?, &Value::Bool(true));
+
+        // Concatenation merges adjacent lead + trail surrogates into a supplementary scalar.
+        assert_eq!(
+            eval(r#"('\uD800' & '\uDC00') = '\uD800\uDC00'"#)?,
+            &Value::Bool(true)
+        );
+        assert_eq!(eval(r#"$length('\uD800' & '\uDC00')"#)?.as_f64(), 1.0);
+        assert_eq!(eval(r#"$length('\uDC00' & '\uD800')"#)?.as_f64(), 2.0);
+
+        // JSON serialization escapes lone surrogates as \uXXXX.
+        assert_eq!(
+            eval(r#"$pad('x', 5, '\uD800')"#)?.serialize(false),
+            r#""x\ud800\ud800\ud800\ud800""#
+        );
+        assert_eq!(
+            eval(r#"$substring('a😀b\uD800c', -3)"#)?.serialize(false),
+            r#""b\ud800c""#
+        );
+        assert_eq!(
+            eval(r#"$substring('\uDC00\uD800a', 0, 2)"#)?.serialize(false),
+            r#""\udc00\ud800""#
+        );
+        assert_eq!(
+            eval(r#"$pad('\uD800', 2, '\uDC00')"#)?.serialize(false),
+            "\"\u{10000}\""
+        );
+
+        // String builtins preserve lone surrogates losslessly.
+        assert_eq!(
+            eval(r#"$uppercase('a\uD800b')"#)?.serialize(false),
+            r#""A\ud800B""#
+        );
+        assert_eq!(
+            eval(r#"$lowercase('A\uDC00B')"#)?.serialize(false),
+            r#""a\udc00b""#
+        );
+        assert_eq!(
+            eval(r#"$trim('  \uD800  \uDC00  ')"#)?.serialize(false),
+            r#""\ud800 \udc00""#
+        );
+        assert_eq!(
+            eval(r#"$join(['\uD800', '\uDC00'])"#)?.serialize(false),
+            "\"\u{10000}\""
+        );
+        assert_eq!(
+            eval(r#"$substringBefore('a\uD800b', '\uD800')"#)?.as_str(),
+            "a"
+        );
+        assert_eq!(
+            eval(r#"$substringAfter('a\uD800b', '\uD800')"#)?.as_str(),
+            "b"
+        );
+        assert_eq!(
+            eval(r#"$contains('a\uD800b', '\uD800')"#)?,
+            &Value::Bool(true)
+        );
+        assert_eq!(
+            eval(r#"$contains('a\uD800b', '\uDC00')"#)?,
+            &Value::Bool(false)
+        );
+        assert_eq!(
+            eval(r#"$replace('a\uD800b', '\uD800', '\uDC00')"#)?.serialize(false),
+            r#""a\udc00b""#
+        );
+        assert_eq!(
+            eval(r#"$split('a\uD800b', '\uD800')"#)?.serialize(false),
+            r#"["a","b"]"#
+        );
+        assert_eq!(
+            eval(r#"$split('\uD800\uDC00\uD800', '')"#)?.serialize(false),
+            "[\"\u{10000}\",\"\\ud800\"]"
+        );
+        assert_eq!(
+            eval(r#"$decodeUrl('\uD800%20\uDC00')"#)?.serialize(false),
+            r#""\ud800 \udc00""#
+        );
+
+        // $encodeUrl / $encodeUrlComponent reject lone surrogates with D3140,
+        // while validly encoding U+FFFD (replacement character) to %EF%BF%BD.
+        assert_eq!(eval(r#"$encodeUrl('\uFFFD')"#)?.as_str(), "%EF%BF%BD");
+        assert_eq!(
+            eval(r#"$encodeUrlComponent('\uFFFD')"#)?.as_str(),
+            "%EF%BF%BD"
+        );
+        assert_eq!(eval(r#"$encodeUrl('\uD800')"#).unwrap_err().code(), "D3140");
+        assert_eq!(
+            eval(r#"$encodeUrlComponent('\uDC00')"#).unwrap_err().code(),
+            "D3140"
+        );
+        assert_eq!(
+            eval(r#"$eval("$encodeUrl('\uD800')")"#).unwrap_err().code(),
+            "D3121"
+        );
         Ok(())
     }
 }

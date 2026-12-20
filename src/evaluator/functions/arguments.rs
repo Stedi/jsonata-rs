@@ -1,5 +1,6 @@
 use super::matcher::Matcher;
 use super::{ArrayFlags, Error, FunctionContext, Result, Value};
+use crate::Wtf8Slice;
 
 // Keep the one-based position on failure. Trying the context form of a call
 // shouldn't allocate an error for the explicit form.
@@ -12,7 +13,7 @@ pub(super) struct Arguments<'s, 'a> {
 
 pub(super) enum Pattern<'a> {
     Undefined,
-    Text(&'a str),
+    Text(Wtf8Slice<'a>),
     Matcher(Matcher<'a>),
 }
 
@@ -34,9 +35,9 @@ impl<'a> Arguments<'_, 'a> {
         }
     }
 
-    pub(super) fn text(&mut self) -> Parsed<Option<&'a str>> {
+    pub(super) fn text(&mut self) -> Parsed<Option<Wtf8Slice<'a>>> {
         match self.next()? {
-            Value::String(s) => Ok(Some(s.as_str())),
+            Value::String(s) => Ok(Some(s.as_wtf8())),
             Value::Undefined => Ok(None),
             _ => Err(self.index),
         }
@@ -50,7 +51,7 @@ impl<'a> Arguments<'_, 'a> {
         }
     }
 
-    pub(super) fn optional_text(&mut self) -> Parsed<Option<&'a str>> {
+    pub(super) fn optional_text(&mut self) -> Parsed<Option<Wtf8Slice<'a>>> {
         if self.rest.is_empty() {
             Ok(None)
         } else {
@@ -60,7 +61,7 @@ impl<'a> Arguments<'_, 'a> {
 
     pub(super) fn pattern(&mut self) -> Parsed<Pattern<'a>> {
         match self.next()? {
-            Value::String(text) => Ok(Pattern::Text(text.as_str())),
+            Value::String(text) => Ok(Pattern::Text(text.as_wtf8())),
             Value::Regex(regex) => Ok(Pattern::Matcher(Matcher::Regex(regex))),
             Value::Undefined => Ok(Pattern::Undefined),
             value if value.is_function() => Ok(Pattern::Matcher(Matcher::Custom(value))),
@@ -164,10 +165,10 @@ pub(super) fn each<'a>(
 pub(super) fn unary<'a>(
     context: &FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
-) -> Result<Option<&'a str>> {
+) -> Result<Option<Wtf8Slice<'a>>> {
     let (input, ()) = string(context, args, |_| Ok(()))?;
     Ok(match input {
-        Value::String(text) => Some(text.as_str()),
+        Value::String(text) => Some(text.as_wtf8()),
         _ => None,
     })
 }
@@ -175,9 +176,12 @@ pub(super) fn unary<'a>(
 pub(super) fn join<'a>(
     context: &FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
-) -> Result<(&'a Value<'a>, &'a str)> {
+) -> Result<(&'a Value<'a>, Wtf8Slice<'a>)> {
     parse(args, 0, |args| {
-        Ok((args.next()?, args.optional_text()?.unwrap_or("")))
+        Ok((
+            args.next()?,
+            args.optional_text()?.unwrap_or(Wtf8Slice::from_str("")),
+        ))
     })
     .map_err(|index| invalid(context, index))
 }

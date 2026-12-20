@@ -1,8 +1,7 @@
-use std::char::decode_utf16;
 use std::str::Chars;
 use std::{char, str};
 
-use crate::{Error, Result};
+use crate::{CodePoint, Error, Result, Wtf8Buf};
 
 use super::RegexLiteral;
 
@@ -63,7 +62,7 @@ pub enum TokenKind {
     // Literal values
     Null,
     Bool(bool),
-    Str(String),
+    Str(Wtf8Buf),
     Number(f64),
     Regex(Box<RegexLiteral>),
 
@@ -178,7 +177,7 @@ pub struct Tokenizer<'a> {
     previous_token_kind: TokenKind,
 
     /// Internal buffer used for building strings
-    buffer: Vec<char>,
+    buffer: Wtf8Buf,
 
     /// The current bytes index into the input
     byte_index: usize,
@@ -251,7 +250,7 @@ impl<'a> Tokenizer<'a> {
             input,
             chars: input.chars(),
             previous_token_kind: TokenKind::Start,
-            buffer: Vec::with_capacity(32),
+            buffer: Wtf8Buf::with_capacity(32),
             byte_index: 0,
             char_index: 0,
             start_byte_index: 0,
@@ -539,53 +538,22 @@ impl<'a> Tokenizer<'a> {
                         match self.bump() {
                             // Supported escape sequences
                             '\\' => match self.bump() {
-                                '\\' => self.buffer.push('\\'),
-                                '"' => self.buffer.push('"'),
-                                '/' => self.buffer.push('/'),
-                                'b' => self.buffer.push('\x08'),
-                                'f' => self.buffer.push('\x0c'),
-                                'n' => self.buffer.push('\n'),
-                                'r' => self.buffer.push('\r'),
-                                't' => self.buffer.push('\t'),
+                                '\\' => self.buffer.push_char('\\'),
+                                '"' => self.buffer.push_char('"'),
+                                '/' => self.buffer.push_char('/'),
+                                'b' => self.buffer.push_char('\x08'),
+                                'f' => self.buffer.push_char('\x0c'),
+                                'n' => self.buffer.push_char('\n'),
+                                'r' => self.buffer.push_char('\r'),
+                                't' => self.buffer.push_char('\t'),
 
                                 // 2-byte hex UTF-16 escape like \u0010.
-                                // Note that UTF-16 surrogate pairs (for characters outside of the Basic Multilingual Plane)
-                                // are represented as two escape sequences which can't be directly converted to a UTF-8 char.
-                                // Example: \\uD83D\\uDE02 => 😂
+                                // Adjacent lead+trail surrogate escapes merge into a
+                                // supplementary scalar value via Wtf8Buf; lone surrogates
+                                // are preserved losslessly as WTF-8 code points.
                                 'u' => {
                                     let codepoint = self.get_codepoint()?;
-
-                                    let unicode = match char::try_from(u32::from(codepoint)) {
-                                        Ok(code) => code,
-                                        Err(_) => {
-                                            if (0xD800..=0xDBFF).contains(&codepoint)
-                                                && self.peek() == '\\'
-                                                && self.peek_second() == 'u'
-                                            {
-                                                let saved_chars = self.chars.clone();
-                                                let saved_byte_index = self.byte_index;
-                                                let saved_char_index = self.char_index;
-                                                self.bump();
-                                                self.bump();
-                                                let low = self.get_codepoint()?;
-                                                if let Some(Ok(code)) =
-                                                    decode_utf16([codepoint, low].iter().copied())
-                                                        .next()
-                                                {
-                                                    code
-                                                } else {
-                                                    self.chars = saved_chars;
-                                                    self.byte_index = saved_byte_index;
-                                                    self.char_index = saved_char_index;
-                                                    char::REPLACEMENT_CHARACTER
-                                                }
-                                            } else {
-                                                char::REPLACEMENT_CHARACTER
-                                            }
-                                        }
-                                    };
-
-                                    self.buffer.push(unicode);
+                                    self.buffer.push_code_point(CodePoint::from_u16(codepoint));
                                 }
                                 c => {
                                     return Err(Error::S0103UnsupportedEscape(
@@ -608,13 +576,12 @@ impl<'a> Tokenizer<'a> {
                                     ));
                                 }
 
-                                self.buffer.push(c);
+                                self.buffer.push_char(c);
                             }
                         }
                     }
 
-                    let s = String::from_iter(self.buffer.clone());
-                    let token = Str(s);
+                    let token = Str(self.buffer.clone());
 
                     // The buffer gets cleared for the next string
                     self.buffer.clear();
@@ -1210,19 +1177,21 @@ mod tests {
     }
 
     #[test]
-    fn lone_surrogate_escapes_emit_replacement_character() {
+    fn lone_surrogate_escapes_preserve_code_points() {
         for (input, expected) in [
-            (r#""\uD800\n""#, "\u{FFFD}\n"),
-            (r#""\uD800xu""#, "\u{FFFD}xu"),
-            (r#""\uDC00\u0041""#, "\u{FFFD}A"),
-            (r#""\uD800\u0041""#, "\u{FFFD}A"),
+            (r#""\uD800\n""#, vec![0xD800, '\n' as u32]),
+            (r#""\uD800xu""#, vec![0xD800, 'x' as u32, 'u' as u32]),
+            (r#""\uDC00\u0041""#, vec![0xDC00, 'A' as u32]),
+            (r#""\uD800\u0041""#, vec![0xD800, 'A' as u32]),
+            (r#""\uD83D\uDE02""#, vec!['😂' as u32]),
+            (r#""\uDC00\uD800""#, vec![0xDC00, 0xD800]),
         ] {
             let tok = Tokenizer::new(input).next_token().unwrap();
-            assert!(
-                matches!(tok.kind, TokenKind::Str(ref s) if s == expected),
-                "expected {expected:?} for {input}, got {:?}",
-                tok.kind
-            );
+            let TokenKind::Str(ref s) = tok.kind else {
+                panic!("expected Str token for {input}, got {:?}", tok.kind);
+            };
+            let actual: Vec<u32> = s.as_wtf8().code_points().map(CodePoint::to_u32).collect();
+            assert_eq!(actual, expected, "mismatch for {input}");
         }
     }
 }

@@ -1,6 +1,7 @@
 // Re-export for use in evaluator.
 pub use super::expressions::RegexLiteral;
 pub use super::signature::Signature;
+use crate::Wtf8Buf;
 
 // Object constructor, represented by tuples of (key, value)
 pub type Object = Vec<(Ast, Ast)>;
@@ -75,7 +76,7 @@ pub enum AstKind {
     Empty,
     Null,
     Bool(bool),
-    String(String),
+    String(Wtf8Buf),
     Number(f64),
     Regex(Box<RegexLiteral>),
     Name(String),
