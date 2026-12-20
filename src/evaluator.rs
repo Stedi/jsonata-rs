@@ -1416,13 +1416,14 @@ impl<'a> Evaluator<'a> {
         }
 
         let mut owned = HashSet::new();
-        let result = deep_clone_value(input, self.arena, &mut owned);
+        let result: &'a Value<'a> = deep_clone_value(input, self.arena, &mut owned);
 
-        let matches = self.evaluate(
-            pattern_ast,
-            Value::wrap_in_array(self.arena, result, ArrayFlags::empty()),
-            frame,
-        )?;
+        let pattern_input = if result.is_array() {
+            Value::wrap_in_array(self.arena, result, ArrayFlags::WRAPPED)
+        } else {
+            result
+        };
+        let matches = self.evaluate(pattern_ast, pattern_input, frame)?;
 
         if !matches.is_undefined() {
             let matches = Value::wrap_in_array_if_needed(self.arena, matches, ArrayFlags::empty());
@@ -1779,6 +1780,20 @@ mod tests {
             .unwrap();
         assert_eq!(*out.get_entry("a").get_entry("x"), 1_isize);
         assert_eq!(*out.get_entry("a").get_entry("y"), 2_isize);
+
+        // Transforming root array elements with `|$|...|` and `|a|...|`
+        let expr = JsonAta::new(r#"$ ~> |$|{"root": true}|"#, &arena).unwrap();
+        let out = expr.evaluate(Some(r#"[{"x":1},{"x":2}]"#), None).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(*out.get_member(0).get_entry("root"), true);
+        assert_eq!(*out.get_member(1).get_entry("root"), true);
+
+        let expr = JsonAta::new(r#"$ ~> |a|{"x": 9}|"#, &arena).unwrap();
+        let out = expr
+            .evaluate(Some(r#"[{"a":{"x":1}},{"a":{"x":2}}]"#), None)
+            .unwrap();
+        assert_eq!(*out.get_member(0).get_entry("a").get_entry("x"), 9_isize);
+        assert_eq!(*out.get_member(1).get_entry("a").get_entry("x"), 9_isize);
     }
 
     #[test]
