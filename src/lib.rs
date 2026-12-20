@@ -1149,7 +1149,12 @@ mod tests {
             &arena,
         )
         .unwrap();
-        assert_eq!(tail.evaluate(None, None).unwrap().as_f64(), 3.0);
+        assert_eq!(
+            tail.evaluate_timeboxed(None, None, Some(500))
+                .unwrap()
+                .as_f64(),
+            3.0
+        );
     }
 
     #[test]

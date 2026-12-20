@@ -8,8 +8,7 @@ enum MemberIterKind<'a> {
     Slice(slice::Iter<'a, &'a Value<'a>>),
     Range {
         range: &'a Range<'a>,
-        front: usize,
-        back: usize,
+        indices: std::ops::Range<usize>,
     },
 }
 
@@ -25,8 +24,7 @@ impl<'a> MemberIterator<'a> {
             Value::Array(array, _) => MemberIterKind::Slice(array.iter()),
             Value::Range(range) => MemberIterKind::Range {
                 range,
-                front: 0,
-                back: range.len(),
+                indices: 0..range.len(),
             },
             _ => unreachable!(),
         };
@@ -41,15 +39,7 @@ impl<'a> Iterator for MemberIterator<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.kind {
             MemberIterKind::Slice(iter) => iter.next().copied(),
-            MemberIterKind::Range { range, front, back } => {
-                if *front < *back {
-                    let result = range.nth(*front);
-                    *front += 1;
-                    result
-                } else {
-                    None
-                }
-            }
+            MemberIterKind::Range { range, indices } => indices.next().and_then(|i| range.nth(i)),
         }
     }
 
@@ -57,10 +47,7 @@ impl<'a> Iterator for MemberIterator<'a> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.kind {
             MemberIterKind::Slice(iter) => iter.size_hint(),
-            MemberIterKind::Range { front, back, .. } => {
-                let len = back - front;
-                (len, Some(len))
-            }
+            MemberIterKind::Range { indices, .. } => indices.size_hint(),
         }
     }
 }
@@ -71,13 +58,8 @@ impl<'a> DoubleEndedIterator for MemberIterator<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match &mut self.kind {
             MemberIterKind::Slice(iter) => iter.next_back().copied(),
-            MemberIterKind::Range { range, front, back } => {
-                if *front < *back {
-                    *back -= 1;
-                    range.nth(*back)
-                } else {
-                    None
-                }
+            MemberIterKind::Range { range, indices } => {
+                indices.next_back().and_then(|i| range.nth(i))
             }
         }
     }
