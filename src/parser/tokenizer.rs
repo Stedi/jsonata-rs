@@ -1208,4 +1208,21 @@ mod tests {
             Error::S0102LexedNumberOutOfRange(..)
         ));
     }
+
+    #[test]
+    fn lone_surrogate_escapes_emit_replacement_character() {
+        for (input, expected) in [
+            (r#""\uD800\n""#, "\u{FFFD}\n"),
+            (r#""\uD800xu""#, "\u{FFFD}xu"),
+            (r#""\uDC00\u0041""#, "\u{FFFD}A"),
+            (r#""\uD800\u0041""#, "\u{FFFD}A"),
+        ] {
+            let tok = Tokenizer::new(input).next_token().unwrap();
+            assert!(
+                matches!(tok.kind, TokenKind::Str(ref s) if s == expected),
+                "expected {expected:?} for {input}, got {:?}",
+                tok.kind
+            );
+        }
+    }
 }

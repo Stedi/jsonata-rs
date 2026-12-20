@@ -554,7 +554,8 @@ pub fn fn_type<'a>(
         Value::Lambda { .. }
         | Value::NativeFn { .. }
         | Value::Transformer { .. }
-        | Value::Regex(_) => "function",
+        | Value::Regex(_)
+        | Value::RegexNext { .. } => "function",
     };
     Ok(Value::string(context.arena, name))
 }
@@ -2005,19 +2006,12 @@ fn encode_uri_impl(
     Ok(out)
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn parse_percent_byte(bytes: &[u8], pos: usize) -> Option<u8> {
-    let hi = hex_val(*bytes.get(pos + 1)?)?;
-    let lo = hex_val(*bytes.get(pos + 2)?)?;
-    Some((hi << 4) + lo)
+fn next_hex_byte(chars: &mut std::str::Chars<'_>) -> Option<(u8, char, char)> {
+    let c1 = chars.next()?;
+    let c2 = chars.next()?;
+    let hi = u8::try_from(c1.to_digit(16)?).ok()?;
+    let lo = u8::try_from(c2.to_digit(16)?).ok()?;
+    Some(((hi << 4) + lo, c1, c2))
 }
 
 fn decode_uri_impl(
@@ -2028,31 +2022,24 @@ fn decode_uri_impl(
 ) -> Result<String> {
     let malformed =
         || Error::D3140MalformedUrl(char_index, func_name.to_string(), input.to_string());
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut i = 0;
+    let mut chars = input.chars();
 
-    while i < bytes.len() {
-        let Some(&b) = bytes.get(i) else {
-            break;
-        };
-        if b != b'%' {
-            let rest = input.get(i..).ok_or_else(malformed)?;
-            let ch = rest.chars().next().ok_or_else(malformed)?;
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
             out.push(ch);
-            i += ch.len_utf8();
             continue;
         }
 
-        let first = parse_percent_byte(bytes, i).ok_or_else(malformed)?;
+        let (first, c1, c2) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
         if first < 0x80 {
             if !decode_component && is_uri_reserved(first) {
-                let raw = input.get(i..i + 3).ok_or_else(malformed)?;
-                out.push_str(raw);
+                out.push('%');
+                out.push(c1);
+                out.push(c2);
             } else {
                 out.push(char::from(first));
             }
-            i += 3;
             continue;
         }
 
@@ -2065,21 +2052,17 @@ fn decode_uri_impl(
 
         let mut utf8_buf = [0u8; 4];
         utf8_buf[0] = first;
-        for k in 1..seq_len {
-            let offset = i + k * 3;
-            if bytes.get(offset) != Some(&b'%') {
+        for slot in utf8_buf.get_mut(1..seq_len).ok_or_else(malformed)? {
+            if chars.next() != Some('%') {
                 return Err(malformed());
             }
-            let cont = parse_percent_byte(bytes, offset).ok_or_else(malformed)?;
-            if let Some(slot) = utf8_buf.get_mut(k) {
-                *slot = cont;
-            }
+            let (cont, _, _) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+            *slot = cont;
         }
 
         let slice = utf8_buf.get(..seq_len).ok_or_else(malformed)?;
         let decoded = std::str::from_utf8(slice).map_err(|_| malformed())?;
         out.push_str(decoded);
-        i += seq_len * 3;
     }
 
     Ok(out)
@@ -2581,5 +2564,91 @@ mod pattern_tests {
                 .unwrap();
             assert_eq!(value.serialize(false), "true", "{expr}");
         }
+    }
+}
+
+#[cfg(test)]
+mod url_sift_clone_tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta};
+
+    #[test]
+    fn clone_deep_copies_nested_objects_and_arrays() {
+        let arena = Bump::new();
+        let obj_expr = r#"($orig := {"nested": {"a": 1}}; {"orig": $orig, "copy": $clone($orig)})"#;
+        let obj_pair = JsonAta::new(obj_expr, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        let orig_obj = obj_pair.get_entry("orig");
+        let copy_obj = obj_pair.get_entry("copy");
+        assert!(!std::ptr::eq(orig_obj, copy_obj));
+        assert!(!std::ptr::eq(
+            orig_obj.get_entry("nested"),
+            copy_obj.get_entry("nested")
+        ));
+        assert_eq!(copy_obj.serialize(false), r#"{"nested":{"a":1}}"#);
+
+        let arr_expr = r#"($orig := [[{"a": 1}]]; {"orig": $orig, "copy": $clone($orig)})"#;
+        let arr_pair = JsonAta::new(arr_expr, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        let orig_arr = arr_pair.get_entry("orig");
+        let copy_arr = arr_pair.get_entry("copy");
+        assert!(!std::ptr::eq(orig_arr, copy_arr));
+        assert!(!std::ptr::eq(
+            orig_arr.get_member(0),
+            copy_arr.get_member(0)
+        ));
+        assert_eq!(copy_arr.serialize(false), r#"[[{"a":1}]]"#);
+    }
+
+    #[test]
+    fn decode_url_handles_utf8_boundaries_and_reserved_case() {
+        let arena = Bump::new();
+        let eval_str = |expr: &str| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap()
+                .as_str()
+                .into_owned()
+        };
+
+        assert_eq!(eval_str(r#"$decodeUrl("%C3%A9")"#), "é");
+        assert_eq!(eval_str(r#"$decodeUrl("%E2%82%AC")"#), "€");
+        assert_eq!(eval_str(r#"$decodeUrl("%F0%9F%98%80")"#), "😀");
+        assert_eq!(eval_str(r#"$decodeUrl("%2f")"#), "%2f");
+        assert_eq!(eval_str(r#"$decodeUrlComponent("%2f")"#), "/");
+
+        let err = JsonAta::new(r#"$decodeUrl("%80")"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(err, Error::D3140MalformedUrl(..)));
+    }
+
+    #[test]
+    fn regex_next_reports_function_type_and_zero_arity() {
+        let arena = Bump::new();
+        let typ = JsonAta::new(r#"$type((/a/("abac")).next)"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(typ.as_str(), "function");
+
+        let mapped = JsonAta::new(r#"$map(["x"], (/a/("abac")).next).match"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(mapped.as_str(), "a");
+
+        let err = JsonAta::new(r#"$reduce([1, 2], (/a/("abac")).next)"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(err, Error::D3050SecondArguement(_)));
     }
 }
