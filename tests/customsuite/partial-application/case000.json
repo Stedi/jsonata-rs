@@ -1,6 +1,6 @@
 {
-  "comment": "partial application returns an error instead of panicking",
-  "expr": "$sum(?)",
+  "comment": "partial application of native function",
+  "expr": "$sum(?)([1, 2, 3])",
   "bindings": {},
-  "code": "U2000"
+  "result": 6
 }

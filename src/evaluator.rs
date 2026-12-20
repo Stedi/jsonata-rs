@@ -581,12 +581,12 @@ impl<'a> Evaluator<'a> {
                 if let AstKind::Function {
                     ref proc,
                     ref args,
-                    is_partial,
+                    is_partial: false,
                     ..
                 } = rhs_ast.kind
                 {
                     // Function invocation with lhs as the first argument
-                    Ok(self.evaluate_function(input, proc, args, is_partial, frame, Some(lhs))?)
+                    Ok(self.evaluate_function(input, proc, args, false, frame, Some(lhs))?)
                 } else {
                     let rhs = self.evaluate(rhs_ast, input, frame)?;
 
@@ -1209,15 +1209,93 @@ impl<'a> Evaluator<'a> {
         result_sequence
     }
 
+    fn evaluate_partial_application(
+        &self,
+        input: &'a Value<'a>,
+        proc: &Ast,
+        args: &[Ast],
+        frame: &Frame<'a>,
+    ) -> Result<&'a Value<'a>> {
+        let evaluated_proc = self.evaluate(proc, input, frame)?;
+
+        if evaluated_proc.is_undefined() {
+            if let AstKind::Path(ref steps) = proc.kind {
+                if let Some(AstKind::Name(ref name)) = steps.first().map(|s| &s.kind) {
+                    if frame.lookup(name).is_some() {
+                        return Err(Error::T1007PartialNonFunctionSuggest(
+                            proc.char_index,
+                            name.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !evaluated_proc.is_function() && !matches!(evaluated_proc, Value::Regex(_)) {
+            return Err(Error::T1008PartialNonFunction(proc.char_index));
+        }
+
+        let partial_frame = Frame::new_with_parent(frame);
+        let proc_var = "\0proc";
+        partial_frame.bind(proc_var, evaluated_proc);
+
+        let mut lambda_params = Vec::new();
+        let mut call_args = Vec::with_capacity(args.len());
+        let mut placeholder_idx = 0usize;
+
+        for (i, arg) in args.iter().enumerate() {
+            if matches!(arg.kind, AstKind::PartialArg) {
+                let param_name = format!("\0p{placeholder_idx}");
+                placeholder_idx += 1;
+                lambda_params.push(Ast::new(AstKind::Var(param_name.clone()), arg.char_index));
+                call_args.push(Ast::new(AstKind::Var(param_name), arg.char_index));
+            } else {
+                let val = self.evaluate(arg, input, frame)?;
+                let arg_name = format!("\0a{i}");
+                partial_frame.bind(&arg_name, val);
+                call_args.push(Ast::new(AstKind::Var(arg_name), arg.char_index));
+            }
+        }
+
+        let body = Ast::new(
+            AstKind::Function {
+                name: String::new(),
+                proc: Box::new(Ast::new(
+                    AstKind::Var(proc_var.to_string()),
+                    proc.char_index,
+                )),
+                args: call_args,
+                is_partial: false,
+            },
+            proc.char_index,
+        );
+        let lambda_ast = Ast::new(
+            AstKind::Lambda {
+                name: String::new(),
+                args: lambda_params,
+                body: Box::new(body),
+                signature: None,
+                thunk: false,
+            },
+            proc.char_index,
+        );
+
+        Ok(Value::lambda(self.arena, &lambda_ast, input, partial_frame))
+    }
+
     fn evaluate_function(
         &self,
         input: &'a Value<'a>,
         proc: &Ast,
         args: &[Ast],
-        _is_partial: bool,
+        is_partial: bool,
         frame: &Frame<'a>,
         context: Option<&'a Value<'a>>,
     ) -> Result<&'a Value<'a>> {
+        if is_partial {
+            return self.evaluate_partial_application(input, proc, args, frame);
+        }
+
         let evaluated_proc = self.evaluate(proc, input, frame)?;
 
         // Help the user out if they forgot a '$'
