@@ -323,7 +323,7 @@ impl Signature {
                     if param.context_accepts(ctx_sym) {
                         validated.push(unwrapped_context);
                     } else {
-                        return Err(Error::T0411ContextNotCompatible(
+                        return Err(Error::T0411IncompatibleContext(
                             char_index,
                             arg_index + 1,
                             fn_name.to_string(),
@@ -629,7 +629,7 @@ mod tests {
 
         let parsed = JsonAta::new("λ($a,$b)<ns->{$b}(1)", &arena).expect("valid");
         let err = parsed.evaluate(Some("1"), None).expect_err("T0411");
-        assert!(matches!(err, Error::T0411ContextNotCompatible(_, 2, _)));
+        assert!(matches!(err, Error::T0411IncompatibleContext(_, 2, _)));
 
         let parsed = JsonAta::new("λ($a)<n+?>{$a}()", &arena).expect("valid");
         assert!(matches!(
