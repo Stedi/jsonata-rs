@@ -251,15 +251,19 @@ fn split_parts(sub: &[char], props: &DecimalFormat, family: &[char; 10]) -> SubP
     let active_end = sub.len().saturating_sub(suffix.len());
     let active_part = sub.get(prefix.len()..active_end).unwrap_or(&[]).to_vec();
 
-    let exp_pos_in_active = active_part
-        .iter()
-        .position(|&ch| ch == props.exponent_separator);
-    let (mantissa_part, exponent_part) = match exp_pos_in_active {
-        None => (active_part.clone(), None),
-        Some(pos) => (
-            active_part.get(..pos).unwrap_or(&[]).to_vec(),
-            Some(active_part.get(pos + 1..).unwrap_or(&[]).to_vec()),
-        ),
+    let exp_pos_in_sub = sub
+        .get(prefix.len()..)
+        .and_then(|rest| rest.iter().position(|&ch| ch == props.exponent_separator))
+        .map(|rel| prefix.len() + rel);
+    let (mantissa_part, exponent_part) = match exp_pos_in_sub {
+        Some(pos) if pos <= active_end => {
+            let rel = pos - prefix.len();
+            (
+                active_part.get(..rel).unwrap_or(&[]).to_vec(),
+                Some(active_part.get(rel + 1..).unwrap_or(&[]).to_vec()),
+            )
+        }
+        _ => (active_part.clone(), None),
     };
 
     let dec_pos = mantissa_part
@@ -774,4 +778,31 @@ pub fn fn_format_number<'a>(
     let body: String = chars.into_iter().collect();
     let out = format!("{}{}{}", pic.prefix, body, pic.suffix);
     Ok(Value::string(context.arena, &out))
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn empty_exponent_separator_raises_d3093_while_passive_e_stays_literal() {
+        let arena = Bump::new();
+        for pic in ["0e", "0e euro", "$0e"] {
+            let expr = JsonAta::new(&format!(r#"$formatNumber(123, "{pic}")"#), &arena).unwrap();
+            let err = expr.evaluate(Some("{}"), None).unwrap_err();
+            assert_eq!(err.code(), "D3093", "expected D3093 for picture {pic:?}");
+        }
+
+        for (pic, expected) in [
+            ("0.00 euro", r#""123.00 euro""#),
+            ("e0", r#""e123""#),
+            ("$0e0", r#""$1e2""#),
+        ] {
+            let expr = JsonAta::new(&format!(r#"$formatNumber(123, "{pic}")"#), &arena).unwrap();
+            let out = expr.evaluate(Some("{}"), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for picture {pic:?}");
+        }
+    }
 }
