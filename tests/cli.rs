@@ -41,3 +41,34 @@ fn cli_ast_flag_prints_parsed_ast() {
         "unexpected empty AST: {stdout}"
     );
 }
+
+#[test]
+fn cli_help_and_version_succeed() {
+    for flag in ["--help", "-h", "--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_jsonata"))
+            .arg(flag)
+            .output()
+            .expect("failed to execute jsonata binary");
+        assert!(
+            output.status.success(),
+            "{flag} stderr: {:?}",
+            output.stderr
+        );
+        assert!(!output.stdout.is_empty(), "{flag} printed empty stdout");
+    }
+}
+
+#[test]
+fn cli_unknown_flag_fails() {
+    let output = Command::new(env!("CARGO_BIN_EXE_jsonata"))
+        .arg("--bogus")
+        .output()
+        .expect("failed to execute jsonata binary");
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--bogus"),
+        "unexpected stderr: {:?}",
+        output.stderr
+    );
+}

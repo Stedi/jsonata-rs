@@ -21,7 +21,6 @@ bumpalo = { version = "3.16.0", features = [
     "boxed",
     "allocator-api2",
 ] }
-clap = { version = "4.5.4", features = ["derive"] }
 hashbrown = "0.17.1"
 jiter = { version = "0.21.0", default-features = false }
 rand = "0.10.0"
