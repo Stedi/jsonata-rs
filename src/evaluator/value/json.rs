@@ -1,8 +1,8 @@
 use bumpalo::collections::String as BumpString;
 use bumpalo::Bump;
-use hashbrown::HashMap;
 use jiter::{Jiter, Peek};
 
+use super::object::ObjectMap;
 use super::{ArrayFlags, Value};
 use crate::evaluator::projection::FieldMask;
 use crate::{Error, Result};
@@ -57,7 +57,7 @@ fn parse_jiter_full<'a>(
             if depth >= MAX_JSON_DEPTH {
                 return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
             }
-            let mut object = HashMap::with_capacity_in(4, arena);
+            let mut object = ObjectMap::with_capacity_in(4, arena);
             if let Some(mut key) = jiter.known_object().map_err(|e| jiter_err(&e))? {
                 loop {
                     let key_str = BumpString::from_str_in(key, arena);
@@ -192,7 +192,7 @@ fn parse_jiter_projected<'a>(
             if depth >= MAX_JSON_DEPTH {
                 return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
             }
-            let mut object = HashMap::new_in(arena);
+            let mut object = ObjectMap::new_in(arena);
             if let Some(mut key) = jiter.known_object().map_err(|e| jiter_err(&e))? {
                 loop {
                     if let Some((key_str, child_mask)) =

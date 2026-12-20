@@ -13,7 +13,7 @@ mod parser;
 
 pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
-pub use evaluator::value::{ArrayFlags, Value};
+pub use evaluator::value::{ArrayFlags, ObjectIter, ObjectKeys, ObjectMap, ObjectValues, Value};
 
 use evaluator::{frame::Frame, functions::lookup_builtin, projection::FieldMask, Evaluator};
 use parser::ast::Ast;
@@ -264,8 +264,6 @@ impl<'a> JsonAta<'a> {
 #[cfg(test)]
 mod tests {
     use regress::Regex;
-
-    use bumpalo::collections::String as BumpString;
 
     use super::*;
 
@@ -946,12 +944,12 @@ mod tests {
             ArrayFlags::empty(),
         ));
 
-        let mut match_obj = hashbrown::HashMap::with_capacity_in(3, &arena);
-        match_obj.insert(BumpString::from_str_in("match", &arena), match_value);
-        match_obj.insert(BumpString::from_str_in("index", &arena), index_value);
-        match_obj.insert(BumpString::from_str_in("groups", &arena), groups_array);
+        let match_obj = Value::object_with_capacity(&arena, 3);
+        match_obj.insert("match", match_value);
+        match_obj.insert("index", index_value);
+        match_obj.insert("groups", groups_array);
 
-        let expected_match: &Value = &*arena.alloc(Value::Object(match_obj));
+        let expected_match: &Value = match_obj;
 
         assert_eq!(
             result,
