@@ -61,6 +61,8 @@ pub enum Error {
     D3091FractionOptionalFollowedByDigit(usize),
     D3092PercentWithExponent(usize),
     D3093InvalidExponentDigits(usize),
+    D3120EvalSyntaxError(usize, String),
+    D3121EvalDynamicError(usize, String),
     D3141Assert(String),
     D3137Error(String),
     D3138Error(String),
@@ -171,6 +173,8 @@ impl Error {
             Error::D3091FractionOptionalFollowedByDigit(..) => "D3091",
             Error::D3092PercentWithExponent(..) => "D3092",
             Error::D3093InvalidExponentDigits(..) => "D3093",
+            Error::D3120EvalSyntaxError(..) => "D3120",
+            Error::D3121EvalDynamicError(..) => "D3121",
             Error::D3133PictureStringNameModifierError(..) => "D3133",
             Error::D3134TooManyTzDigits(..) => "D3134",
             Error::D3135PictureStringNoClosingBracketError(..) => "D3135",
@@ -324,6 +328,10 @@ impl fmt::Display for Error {
                 write!(f, "{}: A sub-picture that contains a 'percent' or 'per-mille' character must not contain a character treated as an 'exponent-separator'", p),
             D3093InvalidExponentDigits(ref p) =>
                 write!(f, "{}: The exponent part of the sub-picture must comprise only of one or more characters that are members of the 'decimal digit family'", p),
+            D3120EvalSyntaxError(ref p, ref v) =>
+                write!(f, "{}: Syntax error in expression passed to function eval: {}", p, v),
+            D3121EvalDynamicError(ref p, ref v) =>
+                write!(f, "{}: Dynamic error evaluating the expression passed to function eval: {}", p, v),
             D3133PictureStringNameModifierError(ref m) =>
                 write!(f, "{}: The 'name' modifier can only be applied to months and days in the date/time picture string, not Y", m),
             D3134TooManyTzDigits(ref m) =>

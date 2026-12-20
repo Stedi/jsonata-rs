@@ -2161,3 +2161,142 @@ fn evaluate_match<'a>(
 
     arena.alloc(Value::Array(matches, ArrayFlags::empty()))
 }
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_eval<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 2);
+
+    let expr = args.first().copied().unwrap_or_else(Value::undefined);
+    if expr.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(expr.is_string(), context, 1);
+
+    let focus = args
+        .get(1)
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .unwrap_or(context.input);
+
+    let input = if focus.is_array()
+        && !focus.has_flags(ArrayFlags::SEQUENCE)
+        && !focus.has_flags(ArrayFlags::WRAPPED)
+    {
+        Value::wrap_in_array(context.arena, focus, ArrayFlags::WRAPPED)
+    } else {
+        focus
+    };
+
+    let ast = crate::parser::parse(&expr.as_str())
+        .map_err(|err| Error::D3120EvalSyntaxError(context.char_index, err.to_string()))?;
+
+    context
+        .evaluator
+        .evaluate(&ast, input, &context.frame)
+        .map_err(|err| Error::D3121EvalDynamicError(context.char_index, err.to_string()))
+}
+
+#[cfg(test)]
+mod eval_tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn eval_with_explicit_undefined_focus_uses_context_input() {
+        let arena = Bump::new();
+        let expr = JsonAta::new(r#"$eval("a", missing)"#, &arena).unwrap();
+        let out = expr.evaluate(Some(r#"{"a": 10}"#), None).unwrap();
+        assert_eq!(out.serialize(false), "10");
+    }
+
+    #[test]
+    fn eval_with_non_array_focus_preserves_scalar_context() {
+        let arena = Bump::new();
+        let expr = JsonAta::new(r#"$eval("$length()", "hello")"#, &arena).unwrap();
+        let out = expr.evaluate(Some("{}"), None).unwrap();
+        assert_eq!(out.serialize(false), "5");
+
+        let expr = JsonAta::new(r#"$eval("$string()", {"a": 1})"#, &arena).unwrap();
+        let out = expr.evaluate(Some("{}"), None).unwrap();
+        assert_eq!(out.serialize(false), r#""{\"a\":1}""#);
+    }
+
+    #[test]
+    fn eval_with_json_array_focus_wraps_as_single_document() {
+        let arena = Bump::new();
+        let expr = JsonAta::new(r#"$eval("a[0]", [{"a": 1}, {"a": 2}])"#, &arena).unwrap();
+        let out = expr.evaluate(Some("{}"), None).unwrap();
+        assert_eq!(out.serialize(false), "1");
+
+        let expr = JsonAta::new(r#"groups.$eval("a[0]")"#, &arena).unwrap();
+        let out = expr
+            .evaluate(
+                Some(r#"{"groups": [[{"a": 1}, {"a": 2}], [{"a": 3}, {"a": 4}]]}"#),
+                None,
+            )
+            .unwrap();
+        assert_eq!(out.serialize(false), "[1,3]");
+    }
+
+    #[test]
+    fn eval_with_sequence_focus_iterates_sequence_items() {
+        let arena = Bump::new();
+        let expr = JsonAta::new(r#"$eval("a[0]", items[a > 0])"#, &arena).unwrap();
+        let out = expr
+            .evaluate(Some(r#"{"items": [{"a": 1}, {"a": 2}]}"#), None)
+            .unwrap();
+        assert_eq!(out.serialize(false), "[1,2]");
+    }
+
+    #[test]
+    fn eval_with_already_wrapped_input_does_not_double_wrap() {
+        let arena = Bump::new();
+        let input = r#"[{"a": 1}, {"a": 2}]"#;
+
+        let expr = JsonAta::new(r#"$eval("$")"#, &arena).unwrap();
+        let out = expr.evaluate(Some(input), None).unwrap();
+        assert_eq!(out.serialize(false), r#"[{"a":1},{"a":2}]"#);
+
+        let expr = JsonAta::new(r#"$eval("a[0]")"#, &arena).unwrap();
+        let out = expr.evaluate(Some(input), None).unwrap();
+        assert_eq!(out.serialize(false), "1");
+
+        let expr = JsonAta::new(r#"$eval("$", $$)"#, &arena).unwrap();
+        let out = expr.evaluate(Some(input), None).unwrap();
+        assert_eq!(out.serialize(false), r#"[{"a":1},{"a":2}]"#);
+    }
+
+    #[test]
+    fn eval_validates_arguments_and_formats_errors() {
+        let arena = Bump::new();
+
+        let expr = JsonAta::new(r#"$eval(123)"#, &arena).unwrap();
+        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        assert_eq!(err.code(), "T0410");
+
+        let expr = JsonAta::new(r#"$eval("1", {}, 3)"#, &arena).unwrap();
+        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        assert_eq!(err.code(), "T0410");
+
+        let expr = JsonAta::new(r#"$eval("[1,#2]")"#, &arena).unwrap();
+        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        assert_eq!(err.code(), "D3120");
+        assert!(err
+            .to_string()
+            .contains("Syntax error in expression passed to function eval"));
+
+        let expr = JsonAta::new(r#"$eval("$assert(false, 'boom')")"#, &arena).unwrap();
+        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        assert_eq!(err.code(), "D3121");
+        assert!(err
+            .to_string()
+            .contains("Dynamic error evaluating the expression passed to function eval"));
+    }
+}
