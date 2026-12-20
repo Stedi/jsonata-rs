@@ -584,6 +584,61 @@ mod tests {
     }
 
     #[test]
+    fn test_now_non_string_and_undefined_args() {
+        let arena = Bump::new();
+
+        for (expr, arg_index) in [
+            ("$now(123)", 1),
+            ("$now(true)", 1),
+            ("$now(null)", 1),
+            ("$now('[H]', 123)", 2),
+            ("$now(missing, 123)", 2),
+        ] {
+            let err = JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(Some("{}"), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::T0410ArgumentNotValid(_, idx, ref name) if idx == arg_index && name == "now"),
+                "Expected T0410 for arg {arg_index} on {expr}, got: {err:?}"
+            );
+        }
+
+        let utc_missing = JsonAta::new("$now(missing)", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        let parsed_utc = DateTime::parse_from_rfc3339(&utc_missing.as_str()).unwrap();
+        assert_eq!(parsed_utc.offset().fix().local_minus_utc(), 0);
+
+        let tz_only = JsonAta::new("$now(missing, '+0100')", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        let parsed_tz = DateTime::parse_from_rfc3339(&tz_only.as_str()).unwrap();
+        assert_eq!(parsed_tz.offset().fix().local_minus_utc(), 3600);
+
+        let hour_only = JsonAta::new("$now('[H]', missing)", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        let hour: u32 = hour_only.as_str().parse().unwrap();
+        assert!(hour < 24);
+
+        let empty_pic = JsonAta::new("$now('')", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        assert_eq!(empty_pic.as_str(), "");
+
+        let empty_pic_tz = JsonAta::new("$now('', '+0100')", &arena)
+            .unwrap()
+            .evaluate(Some("{}"), None)
+            .unwrap();
+        assert_eq!(empty_pic_tz.as_str(), "");
+    }
+
+    #[test]
     fn test_from_millis_with_custom_format() {
         let arena = Bump::new();
 

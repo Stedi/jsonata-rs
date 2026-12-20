@@ -99,7 +99,7 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
             }
             Part::Field(field) => {
                 let adjacent = matches!(parts.get(index+1), Some(Part::Field(f))
-                    if f.component == 'f' || (f.presentation == Presentation::Decimal && !"Zz".contains(f.component)));
+                    if f.component == 'f' || (f.presentation == Presentation::Decimal && !"ZzP".contains(f.component)));
                 field.match_field(text, adjacent, &mut row, next);
             }
         }
@@ -164,7 +164,10 @@ fn advance(literal: &[u8], prefix: &[usize], mut matched: usize, ch: u8) -> usiz
 fn match_words(text: &[u8], row: &mut [usize], next: &[usize]) {
     static BY_INITIAL: LazyLock<[Vec<&[u8]>; 128]> = LazyLock::new(|| {
         let mut by_initial: [Vec<&[u8]>; 128] = std::array::from_fn(|_| Vec::new());
-        for word in numbers::tokens().map(|(s, _)| s).chain([" ", ",", "-"]) {
+        for word in numbers::tokens()
+            .map(|(s, _)| s)
+            .chain(["and", " ", ",", "-"])
+        {
             if let Some(words) = word
                 .bytes()
                 .next()
