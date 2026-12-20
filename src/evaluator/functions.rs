@@ -824,7 +824,7 @@ pub fn fn_split<'a>(
         Pattern::Regex(regex) => {
             let limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
             let mut results = Vec::new();
-            if limit > 0 {
+            if limit != 0 {
                 let mut last_end = 0;
 
                 for m in regex.find_iter(str_value) {
@@ -2380,5 +2380,38 @@ mod tests {
             eval_err(r#"$merge([{"a": 1}, 2])"#, Some("{}")).code(),
             "T0412"
         );
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta};
+
+    #[test]
+    fn literal_replace_rejects_non_string_replacement_when_applied() {
+        let arena = Bump::new();
+        for expr in [
+            "$replace('abc', 'b', /x/, 1)",
+            "$replace('abc', 'b', function($m) { 'x' })",
+        ] {
+            let result = JsonAta::new(expr, &arena).unwrap().evaluate(None, None);
+            assert!(
+                matches!(result, Err(Error::D3012InvalidReplacementType(_))),
+                "{expr} expected D3012, got {result:?}"
+            );
+        }
+
+        for expr in [
+            "$replace('abc', 'z', /x/, 1)",
+            "$replace('abc', 'b', /x/, 0)",
+        ] {
+            let value = JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap();
+            assert_eq!(value.as_str(), "abc", "{expr}");
+        }
     }
 }
