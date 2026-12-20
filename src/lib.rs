@@ -55,31 +55,6 @@ impl<'a> JsonAta<'a> {
         );
     }
 
-    fn json_value_to_value(&self, json_value: &serde_json::Value) -> &'a mut Value<'a> {
-        match json_value {
-            serde_json::Value::Null => Value::null(self.arena),
-            serde_json::Value::Bool(b) => self.arena.alloc(Value::Bool(*b)),
-            serde_json::Value::Number(n) => Value::number(self.arena, n.as_f64().unwrap()),
-            serde_json::Value::String(s) => Value::string(self.arena, s),
-
-            serde_json::Value::Array(a) => {
-                let array = Value::array_with_capacity(self.arena, a.len(), ArrayFlags::empty());
-                for v in a.iter() {
-                    array.push(self.json_value_to_value(v))
-                }
-
-                array
-            }
-            serde_json::Value::Object(o) => {
-                let object = Value::object_with_capacity(self.arena, o.len());
-                for (k, v) in o.iter() {
-                    object.insert(k, self.json_value_to_value(v));
-                }
-                object
-            }
-        }
-    }
-
     pub fn evaluate(
         &self,
         input: Option<&str>,
@@ -87,7 +62,7 @@ impl<'a> JsonAta<'a> {
     ) -> Result<&'a Value<'a>> {
         if let Some(bindings) = bindings {
             for (key, json_value) in bindings.iter() {
-                let value = self.json_value_to_value(json_value);
+                let value = Value::from_serde_json(self.arena, json_value);
                 self.assign_var(key, value);
             }
         };
@@ -102,11 +77,7 @@ impl<'a> JsonAta<'a> {
         time_limit: Option<usize>,
     ) -> Result<&'a Value<'a>> {
         let input = match input {
-            Some(input) => {
-                let input_ast = parser::parse(input)?;
-                let evaluator = Evaluator::new(self.arena, Value::undefined(), None, None);
-                evaluator.evaluate(&input_ast, Value::undefined(), &Frame::new())?
-            }
+            Some(input) => Value::from_json_str(self.arena, input)?,
             None => Value::undefined(),
         };
 
@@ -136,7 +107,7 @@ mod tests {
         let jsonata = JsonAta::new("$test()", &arena).unwrap();
         jsonata.register_function("test", 0, |ctx, _| Ok(Value::number(ctx.arena, 1)));
 
-        let result = jsonata.evaluate(Some(r#"anything"#), None);
+        let result = jsonata.evaluate(Some(r#""anything""#), None);
 
         assert_eq!(result.unwrap(), Value::number(&arena, 1));
     }
@@ -163,7 +134,7 @@ mod tests {
             Ok(Value::number(ctx.arena, (num.as_f64()).sqrt()))
         });
 
-        let result = jsonata.evaluate(Some(r#"anything"#), None);
+        let result = jsonata.evaluate(Some(r#""anything""#), None);
 
         assert_eq!(
             result
@@ -184,7 +155,7 @@ mod tests {
             Ok(Value::bool((num.as_f64()) % 2.0 == 0.0))
         });
 
-        let result = jsonata.evaluate(Some(r#"anything"#), None);
+        let result = jsonata.evaluate(Some(r#""anything""#), None);
 
         assert_eq!(
             result
@@ -963,5 +934,18 @@ mod tests {
             Err(Error::T1005InvokedNonFunctionSuggest(_, ref name)) if name == "myfn"
         ));
         Ok(())
+    }
+
+    #[test]
+    fn value_from_json_str_rejects_invalid_and_trailing_json() {
+        let arena = Bump::new();
+        assert!(matches!(
+            Value::from_json_str(&arena, "not json"),
+            Err(Error::InvalidJson(_))
+        ));
+        assert!(matches!(
+            Value::from_json_str(&arena, r#"{"a": 1} trailing"#),
+            Err(Error::InvalidJson(_))
+        ));
     }
 }

@@ -15,6 +15,7 @@ use crate::{Error, Result};
 
 pub mod impls;
 pub mod iterator;
+mod json;
 mod range;
 pub mod serialize;
 

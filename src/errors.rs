@@ -113,6 +113,9 @@ pub enum Error {
 
     // Features of JSONata this implementation does not support
     U2000PartialApplicationUnsupported(usize),
+
+    // Input parsing errors
+    InvalidJson(String),
 }
 
 impl error::Error for Error {}
@@ -240,6 +243,9 @@ impl Error {
             Error::U1001Timeout => "U1001",
 
             Error::U2000PartialApplicationUnsupported(..) => "U2000",
+
+            // Input parsing errors
+            Error::InvalidJson(..) => "InvalidJson",
         }
     }
 }
@@ -248,6 +254,10 @@ impl fmt::Display for Error {
     #[allow(clippy::many_single_char_names)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use Error::*;
+
+        if let InvalidJson(ref msg) = *self {
+            return write!(f, "Invalid JSON input: {}", msg);
+        }
 
         write!(f, "{} @ ", self.code())?;
 
@@ -449,6 +459,7 @@ impl fmt::Display for Error {
 
             U2000PartialApplicationUnsupported(ref p) =>
                 write!(f, "{p}: Partial function application is not supported"),
+            InvalidJson(..) => unreachable!(),
         }
     }
 }
