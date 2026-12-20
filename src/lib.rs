@@ -170,6 +170,7 @@ impl<'a> JsonAta<'a> {
         bind_native!("substringAfter", 2, fn_substring_after);
         bind_native!("sum", 1, fn_sum);
         bind_native!("trim", 1, fn_trim);
+        bind_native!("type", 1, fn_type);
         bind_native!("uppercase", 1, fn_uppercase);
         bind_native!("zip", 1, fn_zip);
         bind_native!("millis", 0, fn_millis);
