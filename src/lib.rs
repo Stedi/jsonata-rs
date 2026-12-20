@@ -432,7 +432,7 @@ mod tests {
             // We expect a T0410ArgumentNotValid error
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 2: Argument 1 of function now does not match function signature"
+                "T0410 @ 0: Argument 2 of function now does not match function signature"
             );
         }
     }
@@ -543,7 +543,7 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "T0410 @ 2: Argument 1 of function now does not match function signature"
+            "T0410 @ 0: Argument 2 of function now does not match function signature"
         );
     }
 
@@ -560,7 +560,7 @@ mod tests {
         if let Err(err) = result {
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 2: Argument 1 of function now does not match function signature"
+                "T0410 @ 0: Argument 2 of function now does not match function signature"
             );
         }
     }
@@ -578,7 +578,7 @@ mod tests {
         if let Err(err) = result {
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 2: Argument 1 of function now does not match function signature"
+                "T0410 @ 0: Argument 2 of function now does not match function signature"
             );
         }
     }
@@ -904,6 +904,22 @@ mod tests {
 
             assert_eq!(err.code(), "T0410", "Expected type error from {expr}");
         }
+
+        let arena = Bump::new();
+        let bad_tz = JsonAta::new("$now('[Y0001]', 'badtz')", &arena).unwrap();
+        let err = bad_tz.evaluate(None, None).unwrap_err();
+        assert!(
+            matches!(err, Error::T0410ArgumentNotValid(0, 2, ref name) if name == "now"),
+            "Expected T0410 arg 2 at pos 0 for $now bad timezone, got {err:?}"
+        );
+
+        let zero_hour = JsonAta::new(
+            "$toMillis('2024-06-15 00:00am', '[Y0001]-[M01]-[D01] [h01]:[m01][P]')",
+            &arena,
+        )
+        .unwrap();
+        let err = zero_hour.evaluate(None, None).unwrap_err();
+        assert_eq!(err.code(), "D3136");
     }
 
     #[test]

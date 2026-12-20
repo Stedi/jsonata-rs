@@ -1192,8 +1192,9 @@ pub fn fn_now<'a>(
     let picture = optional_string_arg!(context, args, 1);
     let timezone = optional_string_arg!(context, args, 2);
     let offset = match timezone.as_deref() {
-        Some(zone) => datetime::parse_timezone_offset(zone)
-            .ok_or_else(|| Error::T0410ArgumentNotValid(2, 1, context.name.to_string()))?,
+        Some(zone) => datetime::parse_timezone_offset(zone).ok_or_else(|| {
+            Error::T0410ArgumentNotValid(context.char_index, 2, context.name.to_string())
+        })?,
         None => Utc.fix(),
     };
     let now = Utc::now();

@@ -420,7 +420,11 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
         NaiveDate::from_ymd_opt(year, field('M')? as u32, field('D')? as u32)
     };
     let hour = if twelve_hour {
-        field('h')? % 12 + field('P')? * 12
+        let h = field('h')?;
+        if h == 0 {
+            return Err(Error::D3136MissingDateComponents);
+        }
+        h % 12 + field('P')? * 12
     } else {
         field('H')?
     };
@@ -543,10 +547,9 @@ mod tests {
 
     #[test]
     fn period_without_hour_and_hour_without_period_use_twelve_hour_clock() {
-        // 2020-01-01T12:00:00Z
         assert_eq!(
             to_millis("2020-01-01 pm", Some("[Y0001]-[M01]-[D01] [P]")),
-            Ok(Some(1_577_880_000_000))
+            Err(Error::D3136MissingDateComponents)
         );
         assert_eq!(
             to_millis("2020-01-01 05", Some("[Y0001]-[M01]-[D01] [h01]")),
