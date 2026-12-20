@@ -150,6 +150,12 @@ impl<'a> Evaluator<'a> {
             }
         }
 
+        if !matches!(node.kind, AstKind::Path(..)) {
+            if let Some((char_index, ref object)) = node.group_by {
+                result = self.evaluate_group_expression(char_index, object, result, frame)?;
+            }
+        }
+
         self.check_limits(false)?;
 
         Ok(
@@ -276,7 +282,7 @@ impl<'a> Evaluator<'a> {
         let mut groups: HashMap<String, Group> = HashMap::new();
         let reduce = input.has_flags(ArrayFlags::TUPLE_STREAM);
 
-        let input = if input.is_array() && input.is_empty() {
+        let input = if input.is_array() && input.is_empty() && !reduce {
             let input = Value::array_with_capacity(self.arena, 1, input.get_flags());
             input.push(Value::undefined());
             input
@@ -631,7 +637,7 @@ impl<'a> Evaluator<'a> {
                 let rhs = Value::wrap_in_array_if_needed(self.arena, rhs, ArrayFlags::empty());
 
                 for item in rhs.members() {
-                    if item == lhs {
+                    if Self::strict_eq(item, lhs) {
                         return Ok(Value::bool(true));
                     }
                 }
@@ -640,6 +646,17 @@ impl<'a> Evaluator<'a> {
             }
 
             _ => unimplemented!("TODO: binary op not supported yet: {:#?}", *op),
+        }
+    }
+
+    fn strict_eq(lhs: &'a Value<'a>, rhs: &'a Value<'a>) -> bool {
+        match (lhs, rhs) {
+            (Value::Null, Value::Null) => true,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Number(a), Value::Number(b)) => a == b,
+            (Value::String(a), Value::String(b)) => a == b,
+            (Value::NativeFn { name: a, .. }, Value::NativeFn { name: b, .. }) => a == b,
+            _ => std::ptr::eq(lhs, rhs),
         }
     }
 
@@ -857,6 +874,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let tuple_bindings = if tuple_bindings.is_undefined() {
+            let input = Value::wrap_in_array_if_needed(self.arena, input, ArrayFlags::empty());
             let tuple_bindings =
                 Value::array_with_capacity(self.arena, input.len(), ArrayFlags::empty());
             for member in input.members() {
@@ -1760,5 +1778,66 @@ mod tests {
             .unwrap();
         assert_eq!(*out.get_entry("a").get_entry("x"), 1_isize);
         assert_eq!(*out.get_entry("a").get_entry("y"), 2_isize);
+    }
+
+    #[test]
+    fn group_by_applies_to_non_path_expressions_and_skips_empty_tuple_streams() {
+        let arena = Bump::new();
+        for (expr_src, input, expected) in [
+            (r#"[1, 2]{"a": $}"#, "{}", r#"{"a":[1,2]}"#),
+            (r#"[{"k":"x","v":1}]{k: v}"#, "{}", r#"{"x":1}"#),
+            (r#"(a){k: v}"#, r#"{"a":[{"k":"x","v":1}]}"#, r#"{"x":1}"#),
+            (
+                r#"$append([{"k":"x","v":1}], []){k: v}"#,
+                "{}",
+                r#"{"x":1}"#,
+            ),
+            (r#"[a][0]{k: v}"#, r#"{"a":[]}"#, r#"{}"#),
+            (r#"[a][0]{"k": "v"}"#, r#"{"a":[]}"#, r#"{"k":"v"}"#),
+            (r#"a@$x.missing{"k": "v"}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
+            (r#"a@$x.missing{"k": $x}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+        }
+    }
+
+    #[test]
+    fn tuple_step_after_filtered_array_constructor_does_not_panic() {
+        let arena = Bump::new();
+        for (expr_src, expected) in [
+            ("[a][0].b@$y", r#"{"b":1}"#),
+            ("[a][0].b#$j", "1"),
+            ("[a][0].b@$y.$y", "1"),
+            ("[a][0].b#$j.$j", "0"),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(r#"{"a":{"b":1}}"#), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
+    }
+
+    #[test]
+    fn inclusion_operator_uses_strict_equality_for_non_primitives() {
+        let arena = Bump::new();
+        for (expr_src, input, expected) in [
+            (r#"{} in {}"#, "{}", "false"),
+            (r#"{"a":1} in [{"a":1}]"#, "{}", "false"),
+            (r#"[1] in [[1]]"#, "{}", "false"),
+            (r#"a in b"#, r#"{"a":{"k":1},"b":[{"k":1}]}"#, "false"),
+            (r#"($x := {"a":1}; $x in [$x])"#, "{}", "true"),
+            (r#"a in [a]"#, r#"{"a":{"k":1}}"#, "true"),
+            (r#"a in a"#, r#"{"a":{"k":1}}"#, "true"),
+            (r#"$abs in [$abs]"#, "{}", "true"),
+            (r#"($f := function(){1}; $f in [$f])"#, "{}", "true"),
+            (r#"-0 in [0]"#, "{}", "true"),
+            (r#"null in [null]"#, "{}", "true"),
+            (r#"1 in [1..3]"#, "{}", "true"),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some(input), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+        }
     }
 }
