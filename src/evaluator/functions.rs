@@ -1,19 +1,11 @@
 use base64::Engine;
-use chrono::{TimeZone, Utc};
-use hashbrown::{DefaultHashBuilder, HashMap};
 use rand::RngExt;
-use regress::{Range, Regex};
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-use crate::datetime::{format_custom_date, parse_custom_format, parse_timezone_offset};
-use crate::evaluator::RegexLiteral;
-use crate::parser::expressions::check_balanced_brackets;
+use crate::datetime;
 
-use bumpalo::collections::CollectIn;
-use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
@@ -25,6 +17,8 @@ use super::value::{ArrayFlags, Value};
 use super::Evaluator;
 
 mod arguments;
+mod matcher;
+use arguments::Pattern;
 
 macro_rules! min_args {
     ($context:ident, $args:ident, $min:literal) => {
@@ -68,6 +62,19 @@ macro_rules! assert_arg {
     };
 }
 
+/// The string argument at a 1-based index, or `None` when it's omitted or undefined.
+macro_rules! optional_string_arg {
+    ($context:ident, $args:ident, $index:literal) => {
+        match $args.get($index - 1) {
+            Some(arg) if !arg.is_undefined() => {
+                assert_arg!(arg.is_string(), $context, $index);
+                Some(arg.as_str())
+            }
+            _ => None,
+        }
+    };
+}
+
 macro_rules! assert_array_of_type {
     ($condition:expr, $context:ident, $index:literal, $t:literal) => {
         if !($condition) {
@@ -93,6 +100,73 @@ pub struct FunctionContext<'a, 'e> {
     pub frame: Frame<'a>,
     pub evaluator: &'e Evaluator<'a>,
     pub arena: &'a Bump,
+}
+
+pub(crate) type NativeFn<'a> =
+    fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>;
+
+pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, NativeFn<'a>)> {
+    Some(match name {
+        "abs" => ("abs", 1, fn_abs),
+        "append" => ("append", 2, fn_append),
+        "assert" => ("assert", 2, fn_assert),
+        "average" => ("average", 1, fn_average),
+        "base64decode" => ("base64decode", 1, fn_base64_decode),
+        "base64encode" => ("base64encode", 1, fn_base64_encode),
+        "boolean" => ("boolean", 1, fn_boolean),
+        "ceil" => ("ceil", 1, fn_ceil),
+        "contains" => ("contains", 2, fn_contains),
+        "count" => ("count", 1, fn_count),
+        "distinct" => ("distinct", 1, fn_distinct),
+        "each" => ("each", 2, fn_each),
+        "error" => ("error", 1, fn_error),
+        "eval" => ("eval", 2, fn_eval),
+        "exists" => ("exists", 1, fn_exists),
+        "fromMillis" => ("fromMillis", 3, from_millis),
+        "toMillis" => ("toMillis", 2, to_millis),
+        "single" => ("single", 2, single),
+        "filter" => ("filter", 2, fn_filter),
+        "floor" => ("floor", 1, fn_floor),
+        "formatBase" => ("formatBase", 2, fn_format_base),
+        "formatNumber" => ("formatNumber", 3, fn_format_number),
+        "join" => ("join", 2, fn_join),
+        "keys" => ("keys", 1, fn_keys),
+        "length" => ("length", 1, fn_length),
+        "lookup" => ("lookup", 2, fn_lookup),
+        "lowercase" => ("lowercase", 1, fn_lowercase),
+        "map" => ("map", 2, fn_map),
+        "match" => ("match", 2, fn_match),
+        "max" => ("max", 1, fn_max),
+        "merge" => ("merge", 1, fn_merge),
+        "min" => ("min", 1, fn_min),
+        "not" => ("not", 1, fn_not),
+        "now" => ("now", 2, fn_now),
+        "number" => ("number", 1, fn_number),
+        "pad" => ("pad", 2, fn_pad),
+        "power" => ("power", 2, fn_power),
+        "random" => ("random", 0, fn_random),
+        "reduce" => ("reduce", 3, fn_reduce),
+        "replace" => ("replace", 4, fn_replace),
+        "reverse" => ("reverse", 1, fn_reverse),
+        "round" => ("round", 2, fn_round),
+        "shuffle" => ("shuffle", 1, fn_shuffle),
+        "sort" => ("sort", 2, fn_sort),
+        "split" => ("split", 3, fn_split),
+        "spread" => ("spread", 1, fn_spread),
+        "sqrt" => ("sqrt", 1, fn_sqrt),
+        "string" => ("string", 1, fn_string),
+        "substring" => ("substring", 3, fn_substring),
+        "substringBefore" => ("substringBefore", 2, fn_substring_before),
+        "substringAfter" => ("substringAfter", 2, fn_substring_after),
+        "sum" => ("sum", 1, fn_sum),
+        "trim" => ("trim", 1, fn_trim),
+        "type" => ("type", 1, fn_type),
+        "uppercase" => ("uppercase", 1, fn_uppercase),
+        "zip" => ("zip", 1, fn_zip),
+        "millis" => ("millis", 0, fn_millis),
+        "uuid" => ("uuid", 0, fn_uuid),
+        _ => return None,
+    })
 }
 
 #[allow(clippy::needless_lifetimes)]
@@ -147,8 +221,11 @@ pub fn fn_append<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg1 = args.first().copied().unwrap_or_else(Value::undefined);
-    let arg2 = args.get(1).copied().unwrap_or_else(Value::undefined);
+    let (arg1, arg2) = match args {
+        [arg1, arg2] => (*arg1, *arg2),
+        [] => bad_arg!(context, 1),
+        _ => bad_arg!(context, 2),
+    };
 
     if arg1.is_undefined() {
         return Ok(arg2);
@@ -158,32 +235,17 @@ pub fn fn_append<'a>(
         return Ok(arg1);
     }
 
-    let arg1_len = if arg1.is_array() { arg1.len() } else { 1 };
-    let arg2_len = if arg2.is_array() { arg2.len() } else { 1 };
+    let flags = match arg1 {
+        Value::Array(_, flags) => *flags,
+        Value::Range(_) => ArrayFlags::empty(),
+        _ => ArrayFlags::SEQUENCE,
+    };
 
-    let result = Value::array_with_capacity(
-        context.arena,
-        arg1_len + arg2_len,
-        if arg1.is_array() {
-            arg1.get_flags()
-        } else {
-            ArrayFlags::SEQUENCE
-        },
-    );
+    let mut values = BumpVec::new_in(context.arena);
+    fn_append_internal(&mut values, arg1);
+    fn_append_internal(&mut values, arg2);
 
-    if arg1.is_array() {
-        arg1.members().for_each(|m| result.push(m));
-    } else {
-        result.push(arg1);
-    }
-
-    if arg2.is_array() {
-        arg2.members().for_each(|m| result.push(m));
-    } else {
-        result.push(arg2)
-    }
-
-    Ok(result)
+    Ok(Value::array_from(context.arena, values, flags))
 }
 
 pub fn fn_boolean<'a>(
@@ -192,15 +254,15 @@ pub fn fn_boolean<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let arg = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| context.input.unwrap_wrapped());
     Ok(match arg {
         Value::Undefined => Value::undefined(),
         Value::Null => Value::bool(false),
         Value::Bool(b) => Value::bool(*b),
-        Value::Number(n) => {
-            arg.is_valid_number()?;
-            Value::bool(*n != 0.0)
-        }
+        Value::Number(n) => Value::bool(arg.is_valid_number()? && *n != 0.0),
         Value::String(ref str) => Value::bool(!str.is_empty()),
         Value::Object(ref obj) => Value::bool(!obj.is_empty()),
         Value::Array { .. } => match arg.len() {
@@ -208,7 +270,7 @@ pub fn fn_boolean<'a>(
             1 => fn_boolean(context.clone(), &[arg.get_member(0)])?,
             _ => {
                 for item in arg.members() {
-                    if fn_boolean(context.clone(), &[item])?.as_bool() {
+                    if fn_boolean(context.clone(), &[item])?.is_truthy() {
                         return Ok(Value::bool(true));
                     }
                 }
@@ -219,7 +281,7 @@ pub fn fn_boolean<'a>(
         Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => {
             Value::bool(false)
         }
-        Value::Range(ref range) => Value::bool(!range.is_empty()),
+        Value::Range(ref range) => Value::bool(range.len() != 1 || range.start() != 0),
     })
 }
 
@@ -238,7 +300,7 @@ pub fn fn_map<'a>(
 
     assert_arg!(func.is_function(), context, 2);
 
-    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+    let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::SEQUENCE);
 
     for (index, item) in arr.members().enumerate() {
         let mapped = context.apply_callback(
@@ -322,40 +384,43 @@ pub fn fn_keys<'a>(
         return Ok(Value::undefined());
     }
 
-    let mut keys = Vec::new();
-
     if obj.is_array() && obj.members().all(|member| member.is_object()) {
+        let mut keys: BumpVec<'a, &'a str> = BumpVec::new_in(context.arena);
         for sub_object in obj.members() {
             for (key, _) in sub_object.entries() {
-                // deduplicating keys from multiple objects
-                if !keys.iter().any(|item| item == key) {
-                    keys.push(key.to_string());
+                let key_str = key.as_str();
+                if !keys.contains(&key_str) {
+                    keys.push(key_str);
                 }
             }
         }
-    } else if obj.is_object() {
-        for (key, _) in obj.entries() {
-            keys.push(key.to_string());
+        let result = Value::array_with_capacity(context.arena, keys.len(), ArrayFlags::SEQUENCE);
+        for key in keys {
+            result.push(Value::string(context.arena, key));
         }
+        Ok(result)
+    } else if obj.is_object() {
+        let entries = obj.entries();
+        let result = Value::array_with_capacity(context.arena, entries.len(), ArrayFlags::SEQUENCE);
+        for (key, _) in entries {
+            result.push(Value::string(context.arena, key.as_str()));
+        }
+        Ok(result)
+    } else {
+        Ok(Value::array(context.arena, ArrayFlags::SEQUENCE))
     }
-
-    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
-    for key in keys {
-        result.push(Value::string(context.arena, &key));
-    }
-
-    Ok(result)
 }
 
 pub fn fn_merge<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let mut array_of_objects = if args.is_empty() {
-        context.input.unwrap_wrapped()
-    } else {
-        args[0]
+    max_args!(context, args, 1);
+
+    let Some(&first) = args.first() else {
+        bad_arg!(context, 1);
     };
+    let mut array_of_objects = first;
 
     if array_of_objects.is_undefined() {
         return Ok(Value::undefined());
@@ -366,10 +431,11 @@ pub fn fn_merge<'a>(
             Value::wrap_in_array(context.arena, array_of_objects, ArrayFlags::empty());
     }
 
-    assert_arg!(
+    assert_array_of_type!(
         array_of_objects.is_array() && array_of_objects.members().all(|member| member.is_object()),
         context,
-        1
+        1,
+        "objects"
     );
 
     let result = Value::object(context.arena);
@@ -437,15 +503,15 @@ pub fn fn_substring_after<'a>(
 }
 
 pub fn fn_not<'a>(
-    _context: FunctionContext<'a, '_>,
+    context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let booled = fn_boolean(context, args)?;
 
-    Ok(if arg.is_undefined() {
+    Ok(if booled.is_undefined() {
         Value::undefined()
     } else {
-        Value::bool(!arg.is_truthy())
+        Value::bool(!booled.as_bool())
     })
 }
 
@@ -578,385 +644,90 @@ pub fn fn_contains<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 2);
-
-    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
-    let token_value = args.get(1).copied().unwrap_or_else(Value::undefined);
-
-    if str_value.is_undefined() {
+    let (text_input @ Value::String(text), pattern) =
+        arguments::string(&context, args, |a| a.pattern())?
+    else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(str_value.is_string(), context, 1);
-
-    if token_value.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
-    let str_value = str_value.as_str();
-
-    // Check if token_value is a regex or string
-    let contains_result = match token_value {
-        Value::Regex(ref regex_literal) => {
-            let regex = regex_literal.get_regex();
-            regex.find_iter(&str_value).next().is_some()
-        }
-        Value::String(_) => {
-            let token_value = token_value.as_str();
-            str_value.contains(&token_value.to_string())
-        }
-        _ => {
-            return Err(Error::T0410ArgumentNotValid(
-                context.char_index,
-                2,
-                context.name.to_string(),
-            ));
-        }
     };
-
-    Ok(Value::bool(contains_result))
+    Ok(Value::bool(match pattern {
+        Pattern::Undefined => return Ok(Value::undefined()),
+        Pattern::Text(token) => text.contains(token),
+        Pattern::Matcher(matcher) => matcher.contains(&context, text_input, text)?,
+    }))
 }
 
 pub fn fn_replace<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 3);
-
-    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
-    let pattern_value = args.get(1).copied().unwrap_or_else(Value::undefined);
-    let replacement_value = args.get(2).copied().unwrap_or_else(Value::undefined);
-    let limit_value = args.get(3).copied().unwrap_or_else(Value::undefined);
-
-    if str_value.is_undefined() {
+    let (text_input @ Value::String(text), (pattern, replacement_value, limit)) =
+        arguments::string(&context, args, |a| {
+            Ok((a.pattern()?, a.replacement()?, a.optional_number()?))
+        })?
+    else {
         return Ok(Value::undefined());
-    }
-
-    if pattern_value.is_string() && pattern_value.as_str().is_empty() {
-        return Err(Error::D3010EmptyPattern(context.char_index));
-    }
-
-    assert_arg!(str_value.is_string(), context, 1);
-
-    if pattern_value.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
-    let str_value = str_value.as_str();
-    let limit_value = if limit_value.is_undefined() {
-        None
-    } else {
-        assert_arg!(limit_value.is_number(), context, 4);
-        if limit_value.as_isize().is_negative() {
-            return Err(Error::D3011NegativeLimit(context.char_index));
-        }
-        Some(limit_value.as_isize() as usize)
     };
-
-    // Check if pattern_value is a Regex or String and handle appropriately
-    let regex = match pattern_value {
-        Value::Regex(ref regex_literal) => regex_literal.get_regex(),
-        Value::String(ref pattern_str) => {
-            assert_arg!(replacement_value.is_string(), context, 3);
-            let replacement_str = replacement_value.as_str();
-
-            let replaced_string = if let Some(limit) = limit_value {
-                str_value.replacen(&pattern_str.to_string(), &replacement_str, limit)
-            } else {
-                str_value.replace(&pattern_str.to_string(), &replacement_str)
+    let limit_value = limit.map(|n| n.ceil() as usize);
+    let str_value = text.as_str();
+    match pattern {
+        Pattern::Undefined => Ok(Value::undefined()),
+        Pattern::Text("") => Err(Error::D3010EmptyPattern(context.char_index)),
+        _ if limit.is_some_and(|n| n < 0.0) => Err(Error::D3011NegativeLimit(context.char_index)),
+        Pattern::Matcher(matcher) => matcher.replace(
+            &context,
+            text_input,
+            str_value,
+            replacement_value,
+            limit_value,
+        ),
+        Pattern::Text(pattern) => {
+            let replacement = match replacement_value {
+                Value::String(s) => s.as_str(),
+                Value::Undefined => "undefined",
+                _ if limit_value == Some(0) || !str_value.contains(pattern) => {
+                    return Ok(text_input)
+                }
+                _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
             };
-
-            return Ok(Value::string(context.arena, &replaced_string));
-        }
-        _ => bad_arg!(context, 2),
-    };
-
-    let mut result = String::new();
-    let mut last_end = 0;
-
-    for (replacements, m) in regex.find_iter(&str_value).enumerate() {
-        if m.range().is_empty() {
-            return Err(Error::D1004ZeroLengthMatch(context.char_index));
-        }
-
-        if let Some(limit) = limit_value {
-            if replacements >= limit {
-                break;
-            }
-        }
-
-        result.push_str(&str_value[last_end..m.start()]);
-
-        let match_str = &str_value[m.start()..m.end()];
-
-        // Process replacement based on the replacement_value type
-        let replacement_text = match replacement_value {
-            Value::NativeFn { func, .. } => {
-                let match_list = evaluate_match(context.arena, regex, match_str, None);
-
-                let func_result = func(context.clone(), &[match_list])?;
-
-                if let Value::String(ref s) = func_result {
-                    s.as_str().to_string()
-                } else {
-                    return Err(Error::D3012InvalidReplacementType(context.char_index));
-                }
-            }
-
-            func @ Value::Lambda { .. } => {
-                let match_list = evaluate_match(context.arena, regex, match_str, None);
-
-                let args = &[match_list];
-
-                let func_result =
-                    context.trampoline_evaluate_value(context.evaluate_function(func, args)?)?;
-
-                match func_result {
-                    Value::String(ref s) => s.as_str().to_string(),
-                    _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
-                }
-            }
-
-            Value::String(replacement_str) => {
-                evaluate_replacement_string(replacement_str.as_str(), &str_value, &m)
-            }
-
-            _ => bad_arg!(context, 3),
-        };
-
-        result.push_str(&replacement_text);
-        last_end = m.end();
-    }
-
-    result.push_str(&str_value[last_end..]);
-
-    Ok(Value::string(context.arena, &result))
-}
-
-/// Parse and evaluate a replacement string.
-///
-/// Parsing the string is context-dependent because of an odd jsonata behavior:
-/// - if $NM is a valid match group number, it is replaced with the match.
-/// - if $NM is not valid, it is replaced with the match for $M followed by a literal 'N'.
-///
-/// This is why the `Match` object is needed.
-///
-/// # Parameters
-/// - `replacement_str`: The replacement string to parse and evaluate.
-/// - `str_value`: The complete original string, the first argument to `$replace`.
-/// - `m`: The `Match` object for the current match which is being replaced.
-fn evaluate_replacement_string(
-    replacement_str: &str,
-    str_value: &str,
-    m: &regress::Match,
-) -> String {
-    #[derive(Debug)]
-    enum S {
-        Literal,
-        Dollar,
-        Group(u32),
-        End,
-    }
-
-    let mut state = S::Literal;
-    let mut acc = String::new();
-
-    let groups: Vec<Option<Range>> = m.groups().collect();
-    let mut chars = replacement_str.chars();
-
-    loop {
-        let c = chars.next();
-        match (&state, c) {
-            (S::Literal, Some('$')) => {
-                state = S::Dollar;
-            }
-            (S::Literal, Some(c)) => {
-                acc.push(c);
-            }
-            (S::Dollar, Some('$')) => {
-                acc.push('$');
-                state = S::Literal;
-            }
-
-            // Start parsing a group number
-            (S::Dollar, Some(c)) if c.is_numeric() => {
-                let digit = c
-                    .to_digit(10)
-                    .expect("numeric char failed to parse as digit");
-                state = S::Group(digit);
-            }
-
-            // `$` followed by something other than a group number
-            // (including end of string) is treated as a literal `$`
-            (S::Dollar, c) => {
-                acc.push('$');
-                c.inspect(|c| acc.push(*c));
-                state = S::Literal;
-            }
-
-            // Still parsing a group number
-            (S::Group(so_far), Some(c)) if c.is_numeric() => {
-                let digit = c
-                    .to_digit(10)
-                    .expect("numeric char failed to parse as digit");
-
-                let next = so_far * 10 + digit;
-                let groups_len = groups.len() as u32;
-
-                // A bizarre behavior of the jsonata reference implementation is that in $NM if NM is not a
-                // valid group number, it will use $N and treat M as a literal. This is not documented behavior and
-                // feels like a bug, but our test cases cover it in several ways.
-                if next >= groups_len {
-                    if let Some(match_range) = groups.get(*so_far as usize).and_then(|x| x.as_ref())
-                    {
-                        str_value
-                            .get(match_range.start..match_range.end)
-                            .inspect(|s| acc.push_str(s));
-                    } else {
-                        // The capture group did not match.
-                    }
-
-                    acc.push(c);
-
-                    state = S::Literal
-                } else {
-                    state = S::Group(next);
-                }
-            }
-
-            // The group number is complete, so we can now process it
-            (S::Group(index), c) => {
-                if let Some(match_range) = groups.get(*index as usize).and_then(|x| x.as_ref()) {
-                    str_value
-                        .get(match_range.start..match_range.end)
-                        .inspect(|s| acc.push_str(s));
-                } else {
-                    // The capture group did not match.
-                }
-
-                if let Some(c) = c {
-                    if c == '$' {
-                        state = S::Dollar;
-                    } else {
-                        acc.push(c);
-                        state = S::Literal;
-                    }
-                } else {
-                    state = S::End;
-                }
-            }
-            (S::Literal, None) => {
-                state = S::End;
-            }
-
-            (S::End, _) => {
-                break;
-            }
+            let result = match limit_value {
+                Some(limit) => str_value.replacen(pattern, replacement, limit),
+                None => str_value.replace(pattern, replacement),
+            };
+            Ok(Value::string(context.arena, &result))
         }
     }
-    acc
 }
 
 pub fn fn_split<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    min_args!(context, args, 2);
-
-    let str_value = args.first().copied().unwrap_or_else(Value::undefined);
-    let separator_value = args.get(1).copied().unwrap_or_else(Value::undefined);
-    let limit_value = args.get(2).copied().unwrap_or_else(Value::undefined);
-
-    if str_value.is_undefined() {
+    let (text_input @ Value::String(text), (separator, limit)) =
+        arguments::string(&context, args, |a| Ok((a.pattern()?, a.optional_number()?)))?
+    else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(str_value.is_string(), context, 1);
-
-    if separator_value.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
-    let str_value = str_value.as_str();
-    let separator_is_regex = match separator_value {
-        Value::Regex(_) => true,
-        Value::String(_) => false,
-        _ => {
-            return Err(Error::T0410ArgumentNotValid(
-                context.char_index,
-                2,
-                context.name.to_string(),
-            ));
-        }
     };
-
-    // Handle optional limit
-    let limit = if limit_value.is_undefined() {
-        None
-    } else {
-        assert_arg!(limit_value.is_number(), context, 3);
-        if limit_value.as_f64() < 0.0 {
-            return Err(Error::D3020NegativeLimit(context.char_index));
-        }
-        Some(limit_value.as_f64() as usize)
-    };
-
-    let substrings: Vec<String> = if separator_is_regex {
-        // Regex-based split using find_iter to find matches
-        let regex = match separator_value {
-            Value::Regex(ref regex_literal) => regex_literal.get_regex(),
-            _ => unreachable!(),
-        };
-
-        let mut results = Vec::new();
-        let mut last_end = 0;
-        let effective_limit = limit.unwrap_or(usize::MAX);
-
-        for m in regex.find_iter(&str_value) {
-            if results.len() >= effective_limit {
-                break;
-            }
-
-            if m.start() > last_end {
-                let substring = str_value[last_end..m.start()].to_string();
-                results.push(substring);
-            }
-
-            last_end = m.end();
-        }
-
-        if results.len() < effective_limit {
-            let remaining = str_value[last_end..].to_string();
-            results.push(remaining);
-        }
-        results
-    } else {
-        // Convert separator_value to &str
-        let separator_str = separator_value.as_str().to_string();
-        let separator_str = separator_str.as_str();
-        if separator_str.is_empty() {
-            // Split into individual characters, collecting directly into a Vec<String>
-            if let Some(limit) = limit {
-                str_value
-                    .chars()
-                    .take(limit)
-                    .map(|c| c.to_string())
-                    .collect()
-            } else {
-                str_value.chars().map(|c| c.to_string()).collect()
-            }
-        } else if let Some(limit) = limit {
-            str_value
-                .split(separator_str)
-                .take(limit)
-                .map(|s| s.to_string())
-                .collect()
-        } else {
-            str_value
-                .split(separator_str)
-                .map(|s| s.to_string())
-                .collect()
-        }
+    let negative = limit.is_some_and(|n| n < 0.0);
+    let str_value = text.as_str();
+    let substrings: Vec<String> = match separator {
+        Pattern::Undefined => return Ok(Value::undefined()),
+        _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
+        Pattern::Matcher(matcher) => matcher.split(
+            &context,
+            text_input,
+            str_value,
+            limit.map(|n| n.ceil() as usize),
+        )?,
+        Pattern::Text("") => str_value
+            .chars()
+            .take(limit.map_or(usize::MAX, |n| n as usize))
+            .map(|c| c.to_string())
+            .collect(),
+        Pattern::Text(separator) => str_value
+            .split(separator)
+            .take(limit.map_or(usize::MAX, |n| n as usize))
+            .map(str::to_owned)
+            .collect(),
     };
 
     let result = Value::array_with_capacity(context.arena, substrings.len(), ArrayFlags::empty());
@@ -1011,17 +782,13 @@ pub fn fn_ceil<'a>(
     Ok(Value::number(context.arena, arg.as_f64().ceil()))
 }
 
-pub fn fn_lookup_internal<'a>(
-    context: FunctionContext<'a, '_>,
-    input: &'a Value<'a>,
-    key: &str,
-) -> &'a Value<'a> {
+pub fn fn_lookup_internal<'a>(arena: &'a Bump, input: &'a Value<'a>, key: &str) -> &'a Value<'a> {
     match input {
         Value::Array { .. } => {
-            let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+            let result = Value::array(arena, ArrayFlags::SEQUENCE);
 
             for input in input.members() {
-                let res = fn_lookup_internal(context.clone(), input, key);
+                let res = fn_lookup_internal(arena, input, key);
                 match res {
                     Value::Undefined => {}
                     Value::Array { .. } => {
@@ -1042,10 +809,16 @@ pub fn fn_lookup<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let input = args.first().copied().unwrap_or_else(Value::undefined);
-    let key = args.get(1).copied().unwrap_or_else(Value::undefined);
+    let (input, key) = match args {
+        [input, key] => (*input, *key),
+        [] => bad_arg!(context, 1),
+        _ => bad_arg!(context, 2),
+    };
+    if key.is_undefined() {
+        return Ok(Value::undefined());
+    }
     assert_arg!(key.is_string(), context, 2);
-    Ok(fn_lookup_internal(context.clone(), input, &key.as_str()))
+    Ok(fn_lookup_internal(context.arena, input, &key.as_str()))
 }
 
 pub fn fn_count<'a>(
@@ -1054,11 +827,15 @@ pub fn fn_count<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let count = match args.first() {
-        Some(Value::Array(a, _)) => a.len() as f64,
-        Some(Value::Undefined) => 0.0,
-        Some(_) => 1.0,
-        None => 0.0,
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
+
+    let count = match arg {
+        Value::Array(a, _) => a.len() as f64,
+        Value::Range(r) => r.len() as f64,
+        Value::Undefined => 0.0,
+        _ => 1.0,
     };
 
     Ok(Value::number(context.arena, count))
@@ -1070,7 +847,9 @@ pub fn fn_max<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     // $max(undefined) and $max([]) return undefined
     if arg.is_undefined() || (arg.is_array() && arg.is_empty()) {
@@ -1094,7 +873,9 @@ pub fn fn_min<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     // $min(undefined) and $min([]) return undefined
     if arg.is_undefined() || (arg.is_array() && arg.is_empty()) {
@@ -1178,39 +959,20 @@ pub fn fn_now<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
 
-    let now = Utc::now();
-
-    let (picture, timezone) = match args {
-        [picture, timezone] => (picture.as_str(), timezone.as_str()),
-        [picture] => (picture.as_str(), Cow::Borrowed("")),
-        [] => (Cow::Borrowed(""), Cow::Borrowed("")),
-        _ => return Ok(Value::string(context.arena, "")),
+    let picture = optional_string_arg!(context, args, 1);
+    let timezone = optional_string_arg!(context, args, 2);
+    let offset = match timezone.as_deref() {
+        Some(zone) => datetime::parse_timezone_offset(zone).ok_or_else(|| {
+            Error::T0410ArgumentNotValid(context.char_index, 2, context.name.to_string())
+        })?,
+        None => 0,
     };
-
-    if picture.is_empty() && timezone.is_empty() {
-        return Ok(Value::string(
-            context.arena,
-            &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        ));
-    }
-
-    let adjusted_time = if !timezone.is_empty() {
-        parse_timezone_offset(&timezone)
-            .map(|offset| now.with_timezone(&offset))
-            .ok_or_else(|| Error::T0410ArgumentNotValid(2, 1, context.name.to_string()))?
-    } else {
-        now.into()
-    };
-
-    // If a valid picture is provided, format the time accordingly
-    if !picture.is_empty() {
-        // Handle the Result<String, Error> from format_custom_date
-        let formatted_date = format_custom_date(&adjusted_time, &picture)?;
-        return Ok(Value::string(context.arena, &formatted_date));
-    }
-
-    // Return an empty string if the picture is empty but a valid timezone is provided
-    Ok(Value::string(context.arena, ""))
+    let formatted = datetime::format_date(
+        datetime::now_millis() as f64,
+        picture.as_deref(),
+        Some(offset),
+    )?;
+    Ok(Value::string(context.arena, &formatted))
 }
 
 pub fn fn_exists<'a>(
@@ -1232,72 +994,19 @@ pub fn from_millis<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arr.is_undefined() {
+    max_args!(context, args, 3);
+    let millis = args.first().copied().unwrap_or(context.input);
+    if millis.is_undefined() {
         return Ok(Value::undefined());
     }
-
-    max_args!(context, args, 3);
-    assert_arg!(args[0].is_number(), context, 1);
-
-    let millis = args[0].as_f64() as i64;
-
-    let Some(timestamp) = Utc.timestamp_millis_opt(millis).single() else {
-        bad_arg!(context, 1);
+    assert_arg!(millis.is_number(), context, 1);
+    let picture = optional_string_arg!(context, args, 2);
+    let offset = match optional_string_arg!(context, args, 3) {
+        Some(zone) => datetime::parse_timezone_offset(&zone),
+        None => Some(0),
     };
-
-    let (picture, timezone) = match args {
-        [_, picture, timezone] if picture.is_undefined() => {
-            assert_arg!(timezone.is_string(), context, 3);
-            (Cow::Borrowed(""), timezone.as_str())
-        }
-        [_, picture, timezone] => {
-            assert_arg!(picture.is_string(), context, 2);
-            assert_arg!(timezone.is_string(), context, 3);
-            (picture.as_str(), timezone.as_str())
-        }
-        [_, picture] => {
-            assert_arg!(picture.is_string(), context, 2);
-            (picture.as_str(), Cow::Borrowed(""))
-        }
-        _ => (Cow::Borrowed(""), Cow::Borrowed("")),
-    };
-
-    // Handle default case: ISO 8601 format in UTC
-    if picture.is_empty() && timezone.is_empty() {
-        return Ok(Value::string(
-            context.arena,
-            &timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        ));
-    }
-
-    // Check for balanced brackets in the picture string
-    if let Err(err) = check_balanced_brackets(&picture) {
-        return Err(Error::D3135PictureStringNoClosingBracketError(err));
-    }
-
-    let adjusted_time = if !timezone.is_empty() {
-        parse_timezone_offset(&timezone)
-            .map(|offset| timestamp.with_timezone(&offset))
-            .ok_or_else(|| Error::T0410ArgumentNotValid(0, 1, context.name.to_string()))?
-    } else {
-        timestamp.into()
-    };
-
-    // If a picture is provided, format the timestamp accordingly
-    if !picture.is_empty() {
-        // Call format_custom_date and handle its result
-        let formatted_result = format_custom_date(&adjusted_time, &picture)?;
-
-        return Ok(Value::string(context.arena, &formatted_result));
-    }
-
-    // Return ISO 8601 if only timezone is provided
-    Ok(Value::string(
-        context.arena,
-        &adjusted_time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    ))
+    let formatted = datetime::format_date(millis.as_f64(), picture.as_deref(), offset)?;
+    Ok(Value::string(context.arena, &formatted))
 }
 
 pub fn fn_millis<'a>(
@@ -1332,33 +1041,14 @@ pub fn to_millis<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arr: &Value<'a> = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arr.is_undefined() {
-        return Ok(Value::undefined());
-    }
-
     max_args!(context, args, 2);
-    assert_arg!(args[0].is_string(), context, 1);
-
-    // Extract the timestamp string
-    let timestamp_str = args[0].as_str();
-    if timestamp_str.is_empty() {
+    let timestamp = args.first().copied().unwrap_or(context.input);
+    if timestamp.is_undefined() {
         return Ok(Value::undefined());
     }
-
-    // Extract the optional picture string
-    let picture = match args {
-        [_, picture] if picture.is_undefined() => Cow::Borrowed(""),
-        [_, picture] => {
-            assert_arg!(picture.is_string(), context, 2);
-            picture.as_str()
-        }
-        _ => Cow::Borrowed(""),
-    };
-
-    // Handle different formats using a match handler function
-    match parse_custom_format(&timestamp_str, &picture) {
+    assert_arg!(timestamp.is_string(), context, 1);
+    let picture = optional_string_arg!(context, args, 2);
+    match datetime::to_millis(&timestamp.as_str(), picture.as_deref())? {
         Some(millis) => Ok(Value::number(context.arena, millis as f64)),
         None => Ok(Value::undefined()),
     }
@@ -1368,58 +1058,32 @@ pub fn fn_zip<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    // Check for null or undefined values in the arguments
-    if args.iter().any(|arg| arg.is_null() || arg.is_undefined()) {
+    min_args!(context, args, 1);
+
+    if args.iter().any(|arg| arg.is_undefined()) {
         return Ok(Value::array(context.arena, ArrayFlags::empty()));
     }
 
-    let arrays: Vec<&bumpalo::collections::Vec<'a, &'a Value<'a>>> = args
+    let min_length = args
         .iter()
-        .filter_map(|arg| match *arg {
-            Value::Array(arr, _) => Some(arr),
-            _ => None,
-        })
-        .collect();
+        .map(|arg| if arg.is_array() { arg.len() } else { 1 })
+        .min()
+        .unwrap_or(0);
 
-    if arrays.is_empty() {
-        let result: bumpalo::collections::Vec<&Value<'a>> =
-            args.iter().copied().collect_in(context.arena);
-
-        let outer_array =
-            Value::array_from(context.arena, result, ArrayFlags::empty()) as &Value<'a>;
-
-        let outer_array_alloc: bumpalo::collections::Vec<&Value<'a>> =
-            bumpalo::vec![in context.arena; outer_array];
-
-        return Ok(Value::array_from(
-            context.arena,
-            outer_array_alloc,
-            ArrayFlags::empty(),
-        ));
+    let mut result = BumpVec::with_capacity_in(min_length, context.arena);
+    for i in 0..min_length {
+        let mut tuple = BumpVec::with_capacity_in(args.len(), context.arena);
+        for &arg in args {
+            let elem = if arg.is_array() {
+                arg.get_member(i)
+            } else {
+                arg
+            };
+            tuple.push(elem);
+        }
+        result.push(Value::array_from(context.arena, tuple, ArrayFlags::empty()) as &Value<'a>);
     }
 
-    let min_length = arrays.iter().map(|arr| arr.len()).min().unwrap_or(0);
-    let mut iterators: Vec<_> = arrays
-        .iter()
-        .map(|arr| arr.iter().take(min_length))
-        .collect();
-
-    // Use an iterator of zipping all the array iterators and collect the result in bumpalo
-    let result: bumpalo::collections::Vec<&Value<'a>> = std::iter::repeat_n((), min_length)
-        .map(|_| {
-            let zipped: bumpalo::collections::Vec<&Value<'a>> = iterators
-                .iter_mut()
-                .map(|it| *it.next().unwrap()) // Dereference here to get `&Value<'a>`
-                .collect_in(context.arena);
-
-            // Allocate the zipped tuple as a new array in the bumpalo arena
-            context
-                .arena
-                .alloc(Value::Array(zipped, ArrayFlags::empty())) as &Value<'a>
-        })
-        .collect_in(context.arena);
-
-    // Return the final result array created from the zipped arrays
     Ok(Value::array_from(
         context.arena,
         result,
@@ -1433,60 +1097,56 @@ pub fn single<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
 
-    let arr: &Value<'a> = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
+    let func = if let Some(&func) = args.get(1) {
+        assert_arg!(func.is_function(), context, 2);
+        Some(func)
+    } else {
+        None
+    };
+
     if arr.is_undefined() {
         return Ok(Value::undefined());
     }
 
-    let func = args
-        .get(1)
-        .filter(|f| f.is_function())
-        .copied()
-        .unwrap_or_else(|| {
-            // Default function that always returns true
-            context
-                .arena
-                .alloc(Value::nativefn(context.arena, "default_true", 1, |_, _| {
-                    Ok(&Value::Bool(true))
-                }))
-        });
+    let arr = Value::wrap_in_array_if_needed(context.arena, arr, ArrayFlags::empty());
 
-    if !arr.is_array() {
-        let res = context.evaluate_function(func, &[arr])?;
-        return if res.as_bool() {
-            Ok(arr)
+    let mut result: Option<&'a Value<'a>> = None;
+
+    for (index, entry) in arr.members().enumerate() {
+        let matched = if let Some(func) = func {
+            let arity = func.arity();
+            let mut func_args = Vec::with_capacity(arity.clamp(1, 3));
+            func_args.push(entry);
+            if arity >= 2 {
+                func_args.push(Value::number(context.arena, index as f64));
+            }
+            if arity >= 3 {
+                func_args.push(arr);
+            }
+
+            let res = context.evaluate_function(func, &func_args)?;
+            let res = context.trampoline_evaluate_value(res)?;
+            fn_boolean(context.clone(), &[res])?.is_truthy()
         } else {
-            Err(Error::D3139Error(
-                "No value matched the predicate.".to_string(),
-            ))
+            true
         };
-    }
 
-    if let Value::Array(elements, _) = arr {
-        let mut result: Option<&'a Value<'a>> = None;
-
-        for (index, entry) in elements.iter().enumerate() {
-            let res = context.evaluate_function(
-                func,
-                &[entry, Value::number(context.arena, index as f64), arr],
-            )?;
-
-            if res.as_bool() {
-                if result.is_some() {
-                    return Err(Error::D3138Error(format!(
-                        "More than one value matched the predicate at index {}",
-                        index
-                    )));
-                } else {
-                    result = Some(entry);
-                }
+        if matched {
+            if result.is_some() {
+                return Err(Error::D3138Error(format!(
+                    "More than one value matched the predicate at index {}",
+                    index
+                )));
+            } else {
+                result = Some(entry);
             }
         }
-
-        result.ok_or_else(|| Error::D3139Error("No values matched the predicate.".to_string()))
-    } else {
-        Err(Error::T0410ArgumentNotValid(0, 2, context.name.to_string()))
     }
+
+    result.ok_or_else(|| Error::D3139Error("No values matched the predicate.".to_string()))
 }
 
 pub fn fn_assert<'a>(
@@ -1590,13 +1250,15 @@ pub fn fn_reverse<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     if arr.is_undefined() {
         return Ok(Value::undefined());
     }
 
-    assert_arg!(arr.is_array(), context, 1);
+    let arr = Value::wrap_in_array_if_needed(context.arena, arr, ArrayFlags::empty());
 
     let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::empty());
     arr.members().rev().for_each(|member| result.push(member));
@@ -1662,7 +1324,15 @@ pub fn fn_sort<'a, 'e>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
 
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
+    let comparator = if let Some(&comp) = args.get(1) {
+        assert_arg!(comp.is_function(), context, 2);
+        Some(comp)
+    } else {
+        None
+    };
 
     if arr.is_undefined() {
         return Ok(Value::undefined());
@@ -1676,83 +1346,97 @@ pub fn fn_sort<'a, 'e>(
         ));
     }
 
-    // TODO: This is all a bit inefficient, copying Vecs of references around, but
-    // at least it's just references.
-
-    let unsorted = arr.members().collect::<Vec<&'a Value<'a>>>();
-    let sorted = if args.get(1).is_none() {
+    let mut items = BumpVec::with_capacity_in(arr.len(), context.arena);
+    items.extend(arr.members());
+    if let Some(comparator) = comparator {
         merge_sort(
-            unsorted,
+            context.arena,
+            &mut items,
+            &|a: &'a Value<'a>, b: &'a Value<'a>| {
+                let result = context.evaluate_function(comparator, &[a, b])?;
+                let result = context.trampoline_evaluate_value(result)?;
+                Ok(result.is_truthy())
+            },
+        )?;
+    } else {
+        let mut all_valid_numbers = true;
+        let mut all_strings = true;
+        for item in &items {
+            if !item.is_valid_number()? {
+                all_valid_numbers = false;
+            }
+            if !item.is_string() {
+                all_strings = false;
+            }
+        }
+        if !all_valid_numbers && !all_strings {
+            return Err(Error::D3070InvalidDefaultSort(context.char_index));
+        }
+
+        merge_sort(
+            context.arena,
+            &mut items,
             &|a: &'a Value<'a>, b: &'a Value<'a>| match (a, b) {
                 (Value::Number(a), Value::Number(b)) => Ok(a > b),
                 (Value::String(a), Value::String(b)) => Ok(a > b),
                 _ => Err(Error::D3070InvalidDefaultSort(context.char_index)),
             },
-        )?
-    } else {
-        let comparator = args.get(1).copied().unwrap_or_else(Value::undefined);
-        assert_arg!(comparator.is_function(), context, 2);
-        merge_sort(unsorted, &|a: &'a Value<'a>, b: &'a Value<'a>| {
-            let result = context.evaluate_function(comparator, &[a, b])?;
-            Ok(result.is_truthy())
-        })?
-    };
+        )?;
+    }
 
-    let result = Value::array_with_capacity(context.arena, sorted.len(), arr.get_flags());
-    sorted.iter().for_each(|member| result.push(member));
-
-    Ok(result)
+    Ok(Value::array_from(context.arena, items, ArrayFlags::empty()))
 }
 
-pub fn merge_sort<'a, F>(items: Vec<&'a Value<'a>>, comp: &F) -> Result<Vec<&'a Value<'a>>>
+pub fn merge_sort<'a, F>(arena: &'a Bump, items: &mut [&'a Value<'a>], comp: &F) -> Result<()>
 where
     F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
 {
-    fn merge_iter<'a, F>(
-        result: &mut Vec<&'a Value<'a>>,
-        left: &[&'a Value<'a>],
-        right: &[&'a Value<'a>],
+    fn sort_slice<'a, F>(
+        items: &mut [&'a Value<'a>],
+        scratch: &mut [&'a Value<'a>],
         comp: &F,
     ) -> Result<()>
     where
         F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
     {
-        if left.is_empty() {
-            result.extend(right);
-            Ok(())
-        } else if right.is_empty() {
-            result.extend(left);
-            Ok(())
-        } else if comp(left[0], right[0])? {
-            result.push(right[0]);
-            merge_iter(result, left, &right[1..], comp)
-        } else {
-            result.push(left[0]);
-            merge_iter(result, &left[1..], right, comp)
+        let len = items.len();
+        if len <= 1 {
+            return Ok(());
         }
+        let mid = len / 2;
+        let (items_left, items_right) = items.split_at_mut(mid);
+        let (scratch_left, scratch_right) = scratch.split_at_mut(mid);
+        sort_slice(items_left, scratch_left, comp)?;
+        sort_slice(items_right, scratch_right, comp)?;
+
+        let (left, right) = items.split_at(mid);
+        let mut left_iter = left.iter().copied().peekable();
+        let mut right_iter = right.iter().copied().peekable();
+        let mut out = scratch.iter_mut();
+        while let (Some(&l), Some(&r)) = (left_iter.peek(), right_iter.peek()) {
+            let next = if comp(l, r)? {
+                right_iter.next()
+            } else {
+                left_iter.next()
+            };
+            if let (Some(slot), Some(val)) = (out.next(), next) {
+                *slot = val;
+            }
+        }
+        for (slot, val) in out.zip(left_iter.chain(right_iter)) {
+            *slot = val;
+        }
+        items.copy_from_slice(scratch);
+        Ok(())
     }
 
-    fn merge<'a, F>(
-        left: &[&'a Value<'a>],
-        right: &[&'a Value<'a>],
-        comp: &F,
-    ) -> Result<Vec<&'a Value<'a>>>
-    where
-        F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
-    {
-        let mut merged = Vec::with_capacity(left.len() + right.len());
-        merge_iter(&mut merged, left, right, comp)?;
-        Ok(merged)
+    let len = items.len();
+    if len <= 1 {
+        return Ok(());
     }
-
-    if items.len() <= 1 {
-        return Ok(items);
-    }
-    let middle = (items.len() as f64 / 2.0).floor() as usize;
-    let (left, right) = items.split_at(middle);
-    let left = merge_sort(left.to_vec(), comp)?;
-    let right = merge_sort(right.to_vec(), comp)?;
-    merge(&left, &right, comp)
+    let mut scratch = BumpVec::with_capacity_in(len, arena);
+    scratch.resize(len, Value::undefined());
+    sort_slice(items, &mut scratch, comp)
 }
 
 pub fn fn_base64_encode<'a>(
@@ -1812,83 +1496,53 @@ pub fn fn_round<'a>(
     Ok(Value::number(context.arena, num))
 }
 
-fn is_array_of_strings(value: &Value) -> bool {
-    if let Value::Array(elements, _) = value {
-        elements.iter().all(|v| v.is_string())
-    } else {
-        false
-    }
-}
-
 pub fn fn_reduce<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 3);
 
-    if args.len() < 2 {
-        return Err(Error::T0410ArgumentNotValid(0, 2, context.name.to_string()));
-    }
+    let Some(&sequence) = args.first() else {
+        bad_arg!(context, 1);
+    };
+    let func = args.get(1).copied().unwrap_or_else(Value::undefined);
+    assert_arg!(func.is_function(), context, 2);
 
-    let original_value = args[0];
-    let func = args[1];
-    let init = args.get(2).copied();
-
-    if func.is_function() && func.arity() < 2 {
-        return Err(Error::D3050SecondArguement(context.name.to_string()));
-    }
-
-    if !original_value.is_array() {
-        if original_value.is_number() {
-            return Ok(original_value);
-        }
-
-        if original_value.is_string() {
-            return Ok(original_value);
-        }
-
+    if sequence.is_undefined() {
         return Ok(Value::undefined());
     }
 
-    let (elements, _extra_field) = match original_value {
-        Value::Array(elems, extra) => (elems, extra),
-        _ => return Err(Error::D3050SecondArguement(context.name.to_string())),
-    };
-
-    if elements.is_empty() {
-        return Ok(init.unwrap_or_else(|| Value::undefined()));
+    let arity = func.arity();
+    if arity < 2 {
+        return Err(Error::D3050SecondArguement(context.name.to_string()));
     }
 
-    if !func.is_function() {
-        return Err(Error::T0410ArgumentNotValid(1, 1, context.name.to_string()));
-    }
+    let sequence = Value::wrap_in_array_if_needed(context.arena, sequence, ArrayFlags::empty());
 
-    let mut accumulator = init.unwrap_or_else(|| elements[0]);
+    let init = args.get(2).copied().filter(|v| !v.is_undefined());
 
-    let has_init_value = init.is_some();
-    let is_non_single_array_of_strings = is_array_of_strings(original_value) && elements.len() > 1;
-
-    let start_index = if has_init_value || is_non_single_array_of_strings {
-        0
-    } else {
-        1
+    let mut members = sequence.members().enumerate();
+    let mut accumulator = match init {
+        Some(init) => init,
+        None => match members.next() {
+            Some((_, first)) => first,
+            None => return Ok(Value::undefined()),
+        },
     };
 
-    for (index, value) in elements[start_index..].iter().enumerate() {
-        let index_value = Value::number(context.arena, index as f64);
-
-        let result =
-            context.evaluate_function(func, &[accumulator, value, index_value, original_value]);
-
-        match result {
-            Ok(new_accumulator) => {
-                // If the result is a thunk, let's evaluate it so it's ready for the next iteration
-                accumulator = context.trampoline_evaluate_value(new_accumulator)?;
-            }
-            Err(_) => {
-                return Err(Error::T0410ArgumentNotValid(1, 1, context.name.to_string()));
-            }
+    for (index, value) in members {
+        let mut callback_args = Vec::with_capacity(arity.min(4));
+        callback_args.push(accumulator);
+        callback_args.push(value);
+        if arity >= 3 {
+            callback_args.push(Value::number(context.arena, index as f64));
         }
+        if arity >= 4 {
+            callback_args.push(sequence);
+        }
+
+        let next = context.evaluate_function(func, &callback_args)?;
+        accumulator = context.trampoline_evaluate_value(next)?;
     }
 
     Ok(accumulator)
@@ -1942,111 +1596,15 @@ pub fn fn_match<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let value_to_validate = match args.first().copied() {
-        Some(val) if !val.is_undefined() => val,
-        _ => return Ok(Value::undefined()),
+    let (text_input @ Value::String(text), (matcher, limit)) =
+        arguments::string(&context, args, |a| Ok((a.matcher()?, a.optional_number()?)))?
+    else {
+        return Ok(Value::undefined());
     };
-    assert_arg!(value_to_validate.is_string(), context, 1);
-
-    let pattern_value = match args.get(1).copied() {
-        Some(val) => val,
-        _ => return Err(Error::D3010EmptyPattern(context.char_index)),
-    };
-
-    let regex_literal = match pattern_value {
-        Value::Regex(ref regex_literal) => regex_literal,
-        Value::String(ref s) => {
-            let regex = RegexLiteral::new(s.as_str(), false, false)
-                .map_err(|_| Error::D3010EmptyPattern(context.char_index))?;
-            &*context.arena.alloc(regex)
-        }
-        _ => return Err(Error::D3010EmptyPattern(context.char_index)),
-    };
-
-    let limit = args.get(2).and_then(|val| {
-        if val.is_number() {
-            Some(val.as_f64() as usize)
-        } else {
-            None
-        }
-    });
-
-    Ok(evaluate_match(
-        context.arena,
-        regex_literal.get_regex(),
-        &value_to_validate.as_str(),
-        limit,
-    ))
-}
-
-/// An inner helper which evaluates the `$match` function.
-///
-/// The return value is a Value::Array which looks like:
-///
-/// [
-///   {
-///     "match": "ab",
-///     "index": 0,
-///     "groups": ["b"]
-///   },
-///   {
-///     "match": "abb",
-///     "index": 2,
-///     "groups": ["bb"]
-///   },
-///   {
-///     "match": "abb",
-///     "index": 5,
-///     "groups": ["bb" ]
-///   }
-/// ]
-fn evaluate_match<'a>(
-    arena: &'a Bump,
-    regex: &Regex,
-    input_str: &str,
-    limit: Option<usize>,
-) -> &'a Value<'a> {
-    let limit = limit.unwrap_or(usize::MAX);
-
-    let key_match = BumpString::from_str_in("match", arena);
-    let key_index = BumpString::from_str_in("index", arena);
-    let key_groups = BumpString::from_str_in("groups", arena);
-
-    let mut matches: bumpalo::collections::Vec<&Value<'a>> =
-        bumpalo::collections::Vec::new_in(arena);
-
-    // Regex ranges are byte offsets, but JavaScript match indices count UTF-16 units.
-    let mut previous = 0;
-    let mut index = 0;
-    for m in regex.find_iter(input_str).take(limit) {
-        index += input_str[previous..m.start()].encode_utf16().count();
-        previous = m.start();
-        let match_str = Value::string(arena, &input_str[m.range()]);
-        let index_val = Value::number(arena, index as f64);
-
-        // Extract capture groups as values
-        let capture_groups = m
-            .groups()
-            .filter_map(|group| group.map(|range| &input_str[range.start..range.end]))
-            .map(|s| BumpString::from_str_in(s, arena))
-            .map(|s| &*arena.alloc(Value::String(s)))
-            // Skip the first group which is the entire match
-            .skip(1);
-
-        let group_vec = BumpVec::from_iter_in(capture_groups, arena);
-
-        let groups_val = arena.alloc(Value::Array(group_vec, ArrayFlags::empty()));
-
-        let mut match_obj: HashMap<BumpString, &Value<'a>, DefaultHashBuilder, &Bump> =
-            HashMap::with_capacity_and_hasher_in(3, DefaultHashBuilder::default(), arena);
-        match_obj.insert(key_match.clone(), match_str);
-        match_obj.insert(key_index.clone(), index_val);
-        match_obj.insert(key_groups.clone(), groups_val);
-
-        matches.push(arena.alloc(Value::Object(match_obj)));
+    if limit.is_some_and(|n| n < 0.0) {
+        return Err(Error::D3040NegativeLimit(context.char_index));
     }
-
-    arena.alloc(Value::Array(matches, ArrayFlags::empty()))
+    matcher.find_matches(&context, text_input, text, limit.map(|n| n.ceil() as usize))
 }
 
 #[expect(
@@ -2087,6 +1645,199 @@ pub fn fn_eval<'a>(
         .evaluator
         .evaluate(&ast, input, &context.frame)
         .map_err(|err| Error::D3121EvalDynamicError(context.char_index, err.to_string()))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_average<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
+
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    let arr = Value::wrap_in_array_if_needed(context.arena, arg, ArrayFlags::empty());
+
+    if arr.is_empty() {
+        return Ok(Value::undefined());
+    }
+
+    let mut sum = 0.0;
+    let mut count = 0usize;
+
+    for member in arr.members() {
+        assert_array_of_type!(member.is_number(), context, 1, "number");
+        sum += member.as_f64();
+        count += 1;
+    }
+
+    Ok(Value::number(context.arena, sum / count as f64))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_shuffle<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    let arr = Value::wrap_in_array_if_needed(context.arena, arg, ArrayFlags::empty());
+    let mut items: Vec<&'a Value<'a>> = arr.members().collect();
+    let mut rng = rand::rng();
+    for i in (1..items.len()).rev() {
+        let j = rng.random_range(0..=i);
+        items.swap(i, j);
+    }
+
+    let result = Value::array_with_capacity(context.arena, items.len(), ArrayFlags::empty());
+    for item in items {
+        result.push(item);
+    }
+    Ok(result)
+}
+
+fn spread_inner<'a>(arena: &'a Bump, arg: &'a Value<'a>) -> &'a Value<'a> {
+    if arg.is_array() {
+        let result = Value::array(arena, ArrayFlags::empty());
+        let mut has_non_undefined = false;
+        for member in arg.members() {
+            let spread = spread_inner(arena, member);
+            if spread.is_undefined() {
+                continue;
+            }
+            has_non_undefined = true;
+            if spread.is_array() {
+                for sub in spread.members() {
+                    result.push(sub);
+                }
+            } else {
+                result.push(spread);
+            }
+        }
+        if has_non_undefined {
+            result
+        } else {
+            Value::undefined()
+        }
+    } else if arg.is_object() {
+        let result = Value::array(arena, ArrayFlags::SEQUENCE);
+        for (k, v) in arg.entries() {
+            let obj = Value::object_with_capacity(arena, 1);
+            obj.insert(k, v);
+            result.push(obj);
+        }
+        result
+    } else {
+        arg
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_spread<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+
+    let arg = if let Some(&arg) = args.first() {
+        arg
+    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
+        context.input.get_member(0)
+    } else {
+        context.input
+    };
+
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    Ok(spread_inner(context.arena, arg))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_format_base<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 2);
+
+    let value = args.first().copied().unwrap_or_else(Value::undefined);
+    if value.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(value.is_number(), context, 1);
+
+    let radix = match args.get(1).copied() {
+        None => 10.0,
+        Some(r) if r.is_undefined() => 10.0,
+        Some(r) => {
+            assert_arg!(r.is_number(), context, 2);
+            r.as_f64().round_ties_even()
+        }
+    };
+
+    if !(2.0..=36.0).contains(&radix) {
+        return Err(Error::D3100InvalidRadix(context.char_index, radix));
+    }
+
+    let radix_u = radix as u32;
+    let rounded = value.as_f64().round_ties_even();
+    if !rounded.is_finite() {
+        return Err(Error::D3001StringNotFinite(context.char_index));
+    }
+
+    if rounded == 0.0 {
+        return Ok(Value::string(context.arena, "0"));
+    }
+
+    let negative = rounded.is_sign_negative();
+    let mut mag = rounded.abs();
+    let base = f64::from(radix_u);
+    let mut digits = Vec::new();
+
+    // Every finite f64 integer fits in at most 1024 base-2 digits (f64::MAX < 2^1024).
+    for _ in 0..1024 {
+        if mag < 1.0 {
+            break;
+        }
+        if let Some(ch) = char::from_digit((mag % base) as u32, radix_u) {
+            digits.push(ch);
+        }
+        mag = (mag / base).floor();
+    }
+
+    let mut out = String::with_capacity(digits.len() + usize::from(negative));
+    if negative {
+        out.push('-');
+    }
+    for ch in digits.into_iter().rev() {
+        out.push(ch);
+    }
+
+    Ok(Value::string(context.arena, &out))
 }
 
 #[cfg(test)]
@@ -2185,5 +1936,323 @@ mod eval_tests {
         assert!(err
             .to_string()
             .contains("Dynamic error evaluating the expression passed to function eval"));
+    }
+}
+
+#[cfg(test)]
+mod datetime_tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn from_millis_and_to_millis_ignore_undefined_optional_args() {
+        let arena = Bump::new();
+        let expr = JsonAta::new("$fromMillis(0, '[Y0001]', nonexistent)", &arena);
+        assert!(expr.is_ok());
+        if let Ok(expr) = expr {
+            let result = expr.evaluate(Some("{}"), None);
+            assert!(result.is_ok());
+            if let Ok(val) = result {
+                assert_eq!(val.as_str(), "1970");
+            }
+        }
+
+        let expr = JsonAta::new("$toMillis('1970-01-01', nonexistent)", &arena);
+        assert!(expr.is_ok());
+        if let Ok(expr) = expr {
+            let result = expr.evaluate(Some("{}"), None);
+            assert!(result.is_ok());
+            if let Ok(val) = result {
+                assert_eq!(val.as_f64(), 0.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod simple_builtin_tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    #[test]
+    fn spread_array_preserves_singleton_and_average_shuffle_require_arg() {
+        let arena = Bump::new();
+        for (expr_src, expected) in [
+            (r#"$spread([{}, {"a": 1}])"#, r#"[{"a":1}]"#),
+            (r#"$spread([{"a": 1}])"#, r#"[{"a":1}]"#),
+            (r#"$spread([{}])"#, r#"[]"#),
+            (r#"$spread({"a": 1})"#, r#"{"a":1}"#),
+            (r#"$spread([1])"#, r#"[1]"#),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(Some("{}"), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
+
+        for expr_src in ["$spread([])", "$spread({})", "$spread([missing])"] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            assert!(
+                expr.evaluate(Some("{}"), None).unwrap().is_undefined(),
+                "expected undefined for {expr_src}"
+            );
+        }
+
+        for expr_src in ["$average()", "$shuffle()"] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let err = expr.evaluate(Some("{}"), None).unwrap_err();
+            assert_eq!(err.code(), "T0410", "expected T0410 for {expr_src}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta, Value};
+
+    fn eval_ok<'a>(arena: &'a Bump, expr: &str, input: Option<&str>) -> &'a Value<'a> {
+        let parsed = JsonAta::new(expr, arena).expect("expression should parse");
+        parsed
+            .evaluate(input, None)
+            .expect("expression should evaluate")
+    }
+
+    fn eval_err(expr: &str, input: Option<&str>) -> Error {
+        let arena = Bump::new();
+        let parsed = JsonAta::new(expr, &arena).expect("expression should parse");
+        parsed
+            .evaluate(input, None)
+            .expect_err("expression should fail")
+    }
+
+    #[test]
+    fn append_preserves_array_and_range_flags_and_validates_args() {
+        let arena = Bump::new();
+
+        assert_eq!(
+            eval_ok(&arena, "$append([], 1)", None).serialize(false),
+            "[1]"
+        );
+        assert_eq!(
+            eval_ok(&arena, "$append([], [])", None).serialize(false),
+            "[]"
+        );
+
+        let single_range = JsonAta::new("$append($r, [])", &arena).expect("parse");
+        single_range.assign_var("r", Value::range(&arena, 1, 1));
+        assert_eq!(
+            single_range
+                .evaluate(None, None)
+                .expect("eval")
+                .serialize(false),
+            "[1]"
+        );
+
+        let multi_range = JsonAta::new("$append($r, 9)", &arena).expect("parse");
+        multi_range.assign_var("r", Value::range(&arena, 1, 3));
+        assert_eq!(
+            multi_range
+                .evaluate(None, None)
+                .expect("eval")
+                .serialize(false),
+            "[1,2,3,9]"
+        );
+
+        assert!(matches!(
+            eval_err("$append()", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 1, _)
+        ));
+        assert!(matches!(
+            eval_err("$append(1)", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+        assert!(matches!(
+            eval_err("$append(1, 2, 3)", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+    }
+
+    #[test]
+    fn boolean_handles_range_variants_and_implicit_context() {
+        let arena = Bump::new();
+
+        for (start, end, expected) in [(0, 0, false), (1, 1, true), (0, 1, true), (1, 3, true)] {
+            let expr = JsonAta::new("$boolean($r)", &arena).expect("parse");
+            expr.assign_var("r", Value::range(&arena, start, end));
+            assert_eq!(
+                expr.evaluate(None, None).expect("eval").as_bool(),
+                expected,
+                "for range {start}..{end}"
+            );
+        }
+
+        assert!(eval_ok(&arena, "$boolean()", Some(r#"{"k":1}"#)).as_bool());
+        assert!(!eval_ok(&arena, "$boolean()", Some("{}")).as_bool());
+        assert!(eval_ok(&arena, "$boolean()", Some("[1]")).as_bool());
+        assert!(!eval_ok(&arena, "$boolean()", Some("[]")).as_bool());
+        assert!(!eval_ok(&arena, "$not()", Some(r#"{"k":1}"#)).as_bool());
+        assert!(eval_ok(&arena, "$not()", Some("{}")).as_bool());
+    }
+
+    #[test]
+    fn lookup_validates_args_and_handles_undefined_key() {
+        let arena = Bump::new();
+
+        assert!(eval_ok(&arena, r#"$lookup({"a": 1}, missing)"#, Some("{}")).is_undefined());
+        assert!(eval_ok(&arena, r#"$lookup(missing, "a")"#, Some("{}")).is_undefined());
+
+        assert!(matches!(
+            eval_err("$lookup()", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 1, _)
+        ));
+        assert!(matches!(
+            eval_err(r#"$lookup({"a": 1})"#, Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+        assert!(matches!(
+            eval_err(r#"$lookup({"a": 1}, "a", "extra")"#, Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+        assert!(matches!(
+            eval_err("$lookup(missing, 123)", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _)
+        ));
+    }
+
+    #[test]
+    fn count_handles_range_and_required_arg_checks() {
+        let arena = Bump::new();
+
+        let count_range = JsonAta::new("$count($r)", &arena).expect("parse");
+        count_range.assign_var("r", Value::range(&arena, 1, 5));
+        assert_eq!(
+            count_range.evaluate(None, None).expect("eval").as_f64(),
+            5.0
+        );
+
+        for expr in [
+            "$count()",
+            "$max()",
+            "$min()",
+            "$merge()",
+            "$reverse()",
+            "$sort()",
+            "$single()",
+            "$reduce()",
+        ] {
+            assert!(
+                matches!(
+                    eval_err(expr, Some("{}")),
+                    Error::T0410ArgumentNotValid(_, 1, _)
+                ),
+                "expected T0410 arg 1 for {expr}"
+            );
+        }
+
+        assert_eq!(
+            eval_ok(&arena, "$reverse(42)", Some("{}")).serialize(false),
+            "[42]"
+        );
+        assert_eq!(
+            eval_err(r#"$merge([{"a": 1}, 2])"#, Some("{}")).code(),
+            "T0412"
+        );
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta};
+
+    #[test]
+    fn literal_replace_rejects_non_string_replacement_when_applied() {
+        let arena = Bump::new();
+        for expr in [
+            "$replace('abc', 'b', /x/, 1)",
+            "$replace('abc', 'b', function($m) { 'x' })",
+        ] {
+            let result = JsonAta::new(expr, &arena).unwrap().evaluate(None, None);
+            assert!(
+                matches!(result, Err(Error::D3012InvalidReplacementType(_))),
+                "{expr} expected D3012, got {result:?}"
+            );
+        }
+
+        for expr in [
+            "$replace('abc', 'z', /x/, 1)",
+            "$replace('abc', 'b', /x/, 0)",
+        ] {
+            let value = JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap();
+            assert_eq!(value.as_str(), "abc", "{expr}");
+        }
+    }
+
+    #[test]
+    fn custom_matcher_replace_handles_string_and_rejects_invalid_replacement() {
+        let arena = Bump::new();
+        let replaced = JsonAta::new(
+            "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, 'X'))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None)
+        .unwrap();
+        assert_eq!(replaced.as_str(), "aXc");
+
+        let invalid = JsonAta::new(
+            "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, /x/))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None);
+        assert!(
+            matches!(invalid, Err(Error::D3012InvalidReplacementType(_))),
+            "expected D3012, got {invalid:?}"
+        );
+    }
+
+    #[test]
+    fn custom_matcher_split_includes_tail_and_skips_matcher_at_zero_limit() {
+        let arena = Bump::new();
+        let full = JsonAta::new(
+            "($m := function($s){{'match':',','start':1,'end':2,'groups':[],'next':function(){{'match':',','start':3,'end':4,'groups':[]}}}}; $split('a,b,c', $m))",
+            &arena,
+        )
+        .unwrap()
+        .evaluate(None, None)
+        .unwrap();
+        assert_eq!(full.serialize(false), r#"["a","b","c"]"#);
+
+        let zero = JsonAta::new("($m := function($s){42}; $split('a,b,c', $m, 0))", &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(zero.serialize(false), "[]");
+    }
+
+    #[test]
+    fn custom_matcher_accepts_any_recognized_match_field() {
+        let arena = Bump::new();
+        for matcher in [
+            "function($s){{'start': 0}}",
+            "function($s){{'end': 1}}",
+            "function($s){{'groups': []}}",
+            "function($s){{'next': function(){undefined}}}",
+        ] {
+            let expr = format!("$contains('abc', {matcher})");
+            let value = JsonAta::new(&expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap();
+            assert_eq!(value.serialize(false), "true", "{expr}");
+        }
     }
 }

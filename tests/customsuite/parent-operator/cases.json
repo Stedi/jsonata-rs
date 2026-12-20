@@ -1,0 +1,225 @@
+[
+    {
+        "expr": "Account.Order.Product.SKU^(%.Price, >%.%.OrderID)",
+        "data": {
+            "Account": {
+                "Account Name": "Firefly",
+                "Order": [
+                    {
+                        "OrderID": "order103",
+                        "Product": [
+                            {"Product Name": "Bowler Hat", "SKU": "0406654608", "Price": 34.45, "Quantity": 2},
+                            {"Product Name": "Trilby hat", "SKU": "0406634348", "Price": 21.67, "Quantity": 1}
+                        ]
+                    },
+                    {
+                        "OrderID": "order104",
+                        "Product": [
+                            {"Product Name": "Bowler Hat", "SKU": "040657863", "Price": 34.45, "Quantity": 4},
+                            {"Product Name": "Cloak", "SKU": "0406654603", "Price": 107.99, "Quantity": 1}
+                        ]
+                    }
+                ]
+            }
+        },
+        "result": ["0406634348", "040657863", "0406654608", "0406654603"]
+    },
+    {
+        "expr": "Account.Order.Product.Price.%[%.OrderID='order103'].SKU",
+        "data": {
+            "Account": {
+                "Order": [
+                    {
+                        "OrderID": "order103",
+                        "Product": [
+                            {"SKU": "0406654608", "Price": 34.45},
+                            {"SKU": "0406634348", "Price": 21.67}
+                        ]
+                    },
+                    {
+                        "OrderID": "order104",
+                        "Product": [{"SKU": "040657863", "Price": 34.45}]
+                    }
+                ]
+            }
+        },
+        "result": ["0406654608", "0406634348"]
+    },
+    {
+        "expr": "Account.Order.Product.( $parent := %; $parent.OrderID )",
+        "data": {
+            "Account": {
+                "Order": [
+                    {"OrderID": "order103", "Product": [{"x": 1}, {"x": 2}]},
+                    {"OrderID": "order104", "Product": [{"x": 3}]}
+                ]
+            }
+        },
+        "result": ["order103", "order103", "order104"]
+    },
+    {
+        "expr": "library.loans@$L.books@$B[$L.isbn=$B.isbn].{ 'book': $B.title, 'parent': $sort($keys(%)) }",
+        "data": {
+            "library": {
+                "books": [{"title": "SICP", "isbn": "1"}, {"title": "Dragon", "isbn": "2"}],
+                "loans": [{"isbn": "1", "customer": "c1"}, {"isbn": "2", "customer": "c2"}],
+                "customers": [{"id": "c1", "name": "Joe"}, {"id": "c2", "name": "Jason"}]
+            }
+        },
+        "result": [
+            {"book": "SICP", "parent": ["books", "customers", "loans"]},
+            {"book": "Dragon", "parent": ["books", "customers", "loans"]}
+        ]
+    },
+    {
+        "expr": "library.loans@$L.books@$B[$L.isbn=$B.isbn].customers@$C[$C.id=$L.customer].{ 'book': $B.title, 'customer': $C.name, 'grandparent': $sort($keys(%.%)) }",
+        "data": {
+            "library": {
+                "books": [{"title": "SICP", "isbn": "1"}],
+                "loans": [{"isbn": "1", "customer": "c1"}],
+                "customers": [{"id": "c1", "name": "Joe"}]
+            }
+        },
+        "result": {"book": "SICP", "customer": "Joe", "grandparent": ["library"]}
+    },
+    {
+        "expr": "a.c.(%.b{k:$sum(v)}.x)",
+        "data": {"a": [{"b": [{"k": "x", "v": 1}], "c": [1]}]},
+        "result": 1
+    },
+    {
+        "expr": "%.b{k:$sum(v)}.x",
+        "data": {},
+        "code": "S0217"
+    },
+    {
+        "expr": "items[]{k:v}.x",
+        "data": {"items": [{"k": "x", "v": 1}]},
+        "result": 1
+    },
+    {
+        "expr": "Account.(Order.Product).{ 'Order': %.OrderID, 'Account': %.%.AccountName }",
+        "data": {
+            "Account": {
+                "AccountName": "Firefly",
+                "Order": [
+                    {
+                        "OrderID": "order103",
+                        "Product": [{"SKU": "p1"}, {"SKU": "p2"}]
+                    },
+                    {
+                        "OrderID": "order104",
+                        "Product": [{"SKU": "p3"}]
+                    }
+                ]
+            }
+        },
+        "result": [
+            {"Order": "order103", "Account": "Firefly"},
+            {"Order": "order103", "Account": "Firefly"},
+            {"Order": "order104", "Account": "Firefly"}
+        ]
+    },
+    {
+        "expr": "(Account.Order).(Product).{ 'SKU': SKU, 'Order': %.OrderID, 'Account': %.%.AccountName }",
+        "data": {
+            "Account": {
+                "AccountName": "Firefly",
+                "Order": [
+                    {"OrderID": "order103", "Product": [{"SKU": "p1"}]},
+                    {"OrderID": "order104", "Product": [{"SKU": "p2"}]}
+                ]
+            }
+        },
+        "result": [
+            {"SKU": "p1", "Order": "order103", "Account": "Firefly"},
+            {"SKU": "p2", "Order": "order104", "Account": "Firefly"}
+        ]
+    },
+    {
+        "expr": "Account.Order.Product.Price[%.%.OrderID='order103']",
+        "data": {
+            "Account": {
+                "Order": [
+                    {"OrderID": "order103", "Product": [{"Price": 10}, {"Price": 20}]},
+                    {"OrderID": "order104", "Product": [{"Price": 30}]}
+                ]
+            }
+        },
+        "result": [10, 20]
+    },
+    {
+        "expr": "Account.Order.Product.Price.%[%.%.AccountName='Firefly'].SKU",
+        "data": {
+            "Account": [
+                {
+                    "AccountName": "Firefly",
+                    "Order": [{"Product": [{"SKU": "p1", "Price": 10}]}]
+                },
+                {
+                    "AccountName": "Other",
+                    "Order": [{"Product": [{"SKU": "p2", "Price": 20}]}]
+                }
+            ]
+        },
+        "result": "p1"
+    },
+    {
+        "expr": "(Account.Order.Product)[%.OrderID='order104']",
+        "data": {
+            "Account": {
+                "Order": [
+                    {"OrderID": "order103", "Product": [{"SKU": "p1"}]},
+                    {"OrderID": "order104", "Product": [{"SKU": "p2"}]}
+                ]
+            }
+        },
+        "result": {"SKU": "p2"}
+    },
+    {
+        "expr": "(Account.Order.Product)[%.%.AccountName='Firefly'].SKU",
+        "data": {
+            "Account": [
+                {
+                    "AccountName": "Firefly",
+                    "Order": [{"Product": [{"SKU": "p1"}]}]
+                },
+                {
+                    "AccountName": "Other",
+                    "Order": [{"Product": [{"SKU": "p2"}]}]
+                }
+            ]
+        },
+        "result": "p1"
+    },
+    {
+        "expr": "a@$A.b@$B.{ 'a': $A, 'b': $B, 'p': $sort($keys(%)) }",
+        "data": {"a": 1, "b": 2},
+        "result": {"a": 1, "b": 2, "p": ["a", "b"]}
+    },
+    {
+        "expr": "a@$A.b@$B.{ 'gp': %.% }",
+        "data": {"a": 1, "b": 2},
+        "code": "S0217"
+    },
+    {
+        "expr": "[[10, 20]].(([{'x': 1}, {'x': 2}].x).($ + 1))",
+        "data": {},
+        "result": [2, 3]
+    },
+    {
+        "expr": "[[10, 20]].((([{'x': 1}, {'x': 2}].x)).($ + 1))",
+        "data": {},
+        "result": [2, 3]
+    },
+    {
+        "expr": "($g := function() { $keys({'a': 1})[] }; $g())",
+        "data": {},
+        "result": ["a"]
+    },
+    {
+        "expr": "($f := function() { [{'k': 'a', 'v': 1}] }; $g := function() { $f(){k: v} }; $g())",
+        "data": {},
+        "result": {"a": 1}
+    }
+]

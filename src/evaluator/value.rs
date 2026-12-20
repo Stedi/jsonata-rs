@@ -15,6 +15,7 @@ use crate::{Error, Result};
 
 pub mod impls;
 pub mod iterator;
+mod json;
 mod range;
 pub mod serialize;
 
@@ -61,7 +62,7 @@ pub enum Value<'a> {
         frame: Frame<'a>,
     },
     NativeFn {
-        name: String,
+        name: &'a str,
         arity: usize,
         func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
     },
@@ -172,10 +173,19 @@ impl<'a> Value<'a> {
         func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
     ) -> &'a mut Value<'a> {
         arena.alloc(Value::NativeFn {
-            name: name.to_string(),
+            name: arena.alloc_str(name),
             arity,
             func,
         })
+    }
+
+    pub(crate) fn nativefn_static(
+        arena: &'a Bump,
+        name: &'static str,
+        arity: usize,
+        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
+    ) -> &'a mut Value<'a> {
+        arena.alloc(Value::NativeFn { name, arity, func })
     }
 
     pub fn transformer(
@@ -534,7 +544,7 @@ impl<'a> Value<'a> {
             Self::String(s) => arena.alloc(Value::String(s.clone())),
             Self::Array(a, f) => Value::array_from(arena, a.clone(), *f),
             Self::Object(o) => Value::object_from(o, arena),
-            Self::Lambda { ast, input, frame } => Value::lambda(arena, ast, input, frame.clone()),
+            Self::Lambda { ast, input, frame } => Value::lambda(arena, ast, input, *frame),
             Self::NativeFn { name, arity, func } => Value::nativefn(arena, name, *arity, *func),
             Self::Transformer {
                 pattern,

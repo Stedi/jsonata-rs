@@ -1,3 +1,4 @@
+use super::matcher::Matcher;
 use super::{ArrayFlags, Error, FunctionContext, Result, Value};
 
 // Keep the one-based position on failure. Trying the context form of a call
@@ -7,6 +8,12 @@ type Parsed<T> = std::result::Result<T, usize>;
 pub(super) struct Arguments<'s, 'a> {
     rest: &'s [&'a Value<'a>],
     index: usize,
+}
+
+pub(super) enum Pattern<'a> {
+    Undefined,
+    Text(&'a str),
+    Matcher(Matcher<'a>),
 }
 
 impl<'a> Arguments<'_, 'a> {
@@ -48,6 +55,35 @@ impl<'a> Arguments<'_, 'a> {
             Ok(None)
         } else {
             self.text()
+        }
+    }
+
+    pub(super) fn pattern(&mut self) -> Parsed<Pattern<'a>> {
+        match self.next()? {
+            Value::String(text) => Ok(Pattern::Text(text.as_str())),
+            Value::Regex(regex) => Ok(Pattern::Matcher(Matcher::Regex(regex))),
+            Value::Undefined => Ok(Pattern::Undefined),
+            value if value.is_function() => Ok(Pattern::Matcher(Matcher::Custom(value))),
+            _ => Err(self.index),
+        }
+    }
+
+    pub(super) fn matcher(&mut self) -> Parsed<Matcher<'a>> {
+        match self.next()? {
+            Value::Regex(regex) => Ok(Matcher::Regex(regex)),
+            value if value.is_function() => Ok(Matcher::Custom(value)),
+            _ => Err(self.index),
+        }
+    }
+
+    pub(super) fn replacement(&mut self) -> Parsed<&'a Value<'a>> {
+        let value = self.next()?;
+        if matches!(value, Value::String(_) | Value::Regex(_) | Value::Undefined)
+            || value.is_function()
+        {
+            Ok(value)
+        } else {
+            Err(self.index)
         }
     }
 }
@@ -181,6 +217,7 @@ mod tests {
             ("$uppercase('a', 'b')", 2),
             ("$string('a', true, 'extra')", 3),
             ("$join('a', ',', 'extra')", 3),
+            ("$match('abc', 'b')", 2),
             ("$each({}, function($v) { $v }, 'extra')", 3),
         ] {
             let result = JsonAta::new(expr, &arena)

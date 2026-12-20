@@ -1,1468 +1,634 @@
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+//! JSONata date/time pictures shared by $fromMillis, $now and $toMillis.
+mod format;
+mod numbers;
+mod parse;
 
-use crate::Error;
+use std::borrow::Cow;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn format_custom_date(date: &DateTime<FixedOffset>, picture: &str) -> Result<String, Error> {
-    let mut formatted_string = String::new();
-    let mut inside_brackets = false;
-    let mut current_pattern = String::new();
-    let mut i = 0;
-    let chars: Vec<char> = picture.chars().collect();
+use crate::{Error, Result};
 
-    while i < chars.len() {
-        let ch = chars[i];
+pub use format::{format_date, parse_timezone_offset};
+pub use parse::to_millis;
 
-        if ch == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
-            formatted_string.push('[');
-            i += 2; // Skip both [[
-            continue;
-        }
-
-        if ch == ']' && i + 1 < chars.len() && chars[i + 1] == ']' {
-            formatted_string.push(']');
-            i += 2; // Skip both ]]
-            continue;
-        }
-
-        if ch == '[' {
-            inside_brackets = true;
-            current_pattern.clear(); // Start new pattern
-            i += 1;
-            continue;
-        }
-
-        if ch == ']' {
-            inside_brackets = false;
-
-            let trimmed_pattern = current_pattern
-                .trim()
-                .replace("\n", "")
-                .replace("\t", "")
-                .replace(" ", "");
-
-            formatted_string.push_str(&handle_pattern(&trimmed_pattern, date)?);
-
-            current_pattern.clear();
-            i += 1;
-            continue;
-        }
-
-        if inside_brackets {
-            current_pattern.push(ch);
-        } else {
-            formatted_string.push(ch);
-        }
-
-        i += 1;
-    }
-
-    Ok(formatted_string)
+enum Part<'a> {
+    Literal(Cow<'a, str>),
+    Field(Field),
 }
 
-fn handle_pattern(pattern: &str, date: &DateTime<FixedOffset>) -> Result<String, Error> {
-    match pattern {
-        // Year patterns
-        "X0001" => Ok(date.iso_week().year().to_string()),
-        "Y" | "Y0001" | "Y0001,2" => Ok(date.format("%Y").to_string()),
-        "Y,2" => Ok(date.format("%y").to_string()),
-        "Y01" => Ok(date.format("%y").to_string()),
-        "Y0001,2-2" | "Y##01,2-2" => handle_year_last_two_digits(date),
-        "Y9,999,*" => Ok(format_with_thousands_separators(date.year())),
-        "YI" => Ok(to_roman_numerals(date.year())),
-        "Yi" => Ok(to_roman_numerals_lower(date.year())),
-        "Yw" => Ok(to_year_in_words(date.year())),
-
-        // Month patterns
-        "M01" => Ok(date.format("%m").to_string()),
-        "m01" => Ok(date.format("%M").to_string()),
-        "M1,2" => Ok(format!("{:02}", date.month())),
-        "M" | "M#1" => Ok(date.format("%-m").to_string()),
-        "MA" => Ok(map_month_to_letter(date.month())),
-        "MNn" => Ok(date.format("%B").to_string()),
-        "MNn,3-3" => Ok(date.format("%B").to_string()[..3].to_string()),
-        "MN" => Ok(date.format("%B").to_string().to_uppercase()),
-
-        // Day patterns
-        "D01" | "D#1,2" => Ok(date.format("%d").to_string()),
-        "D" | "D#1" | "D1" => Ok(date.format("%-d").to_string()),
-        "Da" => Ok(map_day_to_letter(date.day())),
-        "Dwo" => Ok(format_day_in_words_with_ordinal(date.day())),
-        "dwo" => Ok(format_day_in_words_with_ordinal(date.ordinal())),
-        "D1o" => Ok(format_day_with_ordinal(date.day())),
-        "d" => Ok(calculate_total_days_in_year(date)),
-
-        // Week patterns
-        "W01" => Ok(date.format("%V").to_string()),
-        "W" => Ok(format!("{}", date.iso_week().week())),
-        "w" => Ok(handle_week_of_month(date)),
-
-        // Time patterns
-        "H01" => Ok(date.format("%H").to_string()),
-        "h" | "h#1" => Ok(date.format("%-I").to_string()),
-        "m" => Ok(date.format("%M").to_string()),
-        "s" | "s01" => Ok(date.format("%S").to_string()),
-        "f001" => Ok(date.format("%3f").to_string()),
-
-        // Timezone patterns
-        "Z01:01t" | "Z01:01" | "Z0101t" => handle_timezone(date, pattern),
-        "Z" => Ok(date.format("%:z").to_string()),
-        "z" => Ok(format!("GMT{}", date.format("%:z"))),
-        "Z0" => Ok(handle_trimmed_timezone(date)),
-        s if s.starts_with('Z') && s.chars().filter(|c| c.is_ascii_digit()).count() > 4 => Err(
-            Error::D3134TooManyTzDigits("Invalid datetime picture string".to_string()),
-        ),
-
-        // Day of the week patterns
-        "F0" | "F1" => Ok(date.format("%u").to_string()),
-        "FNn" => Ok(date.format("%A").to_string()),
-        "FNn,3-3" => Ok(date.format("%A").to_string()[..3].to_string()),
-        "F" => Ok(date.format("%A").to_string().to_lowercase()),
-
-        // Period patterns
-        "P" | "Pn" => Ok(date.format("%p").to_string().to_lowercase()),
-        "PN" => Ok(date.format("%p").to_string()),
-
-        // ISO/Era patterns
-        "E" | "C" => Ok("ISO".to_string()),
-
-        // Custom patterns
-        "xNn" => Ok(handle_xnn(date)),
-
-        "YN" => Err(Error::D3133PictureStringNameModifierError(
-            "Invalid datetime picture string".to_string(),
-        )),
-        // Fallback for unsupported patterns
-        s => Err(Error::D3137Error(format!(
-            "Unsupported datetime picture string: {s}"
-        ))),
-    }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Presentation {
+    Decimal,
+    Name,
+    Roman,
+    Letters,
+    Words,
 }
 
-pub fn parse_custom_format(timestamp_str: &str, picture: &str) -> Option<i64> {
-    match picture {
-        // Handle ISO 8601 dates (including with timezone offsets like "+0000")
-        "" => {
-            // Handle year-only input (e.g., "2018")
-            if let Some(millis) = parse_year_only(timestamp_str) {
-                return Some(millis);
-            }
-            // Handle date-only input (e.g., "2017-10-30")
-            if let Some(millis) = parse_date_only(timestamp_str) {
-                return Some(millis);
-            }
-            // Handle ISO 8601 formats with timezone offsets (e.g., "2018-02-01T09:42:13.123+0000")
-            if let Some(millis) = parse_iso8601_with_timezone(timestamp_str) {
-                return Some(millis);
-            }
-            // Handle other standard ISO 8601 formats (e.g., "1970-01-01T00:00:00.001Z")
-            if let Some(millis) = parse_iso8601_date(timestamp_str) {
-                return Some(millis);
-            }
-            None
-        }
-
-        // Handle the simple year format "[Y1]"
-        "[Y1]" => {
-            if let Ok(year) = timestamp_str.parse::<i32>() {
-                let parsed_year = NaiveDate::from_ymd_opt(year, 1, 1)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_year, time);
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle Roman numeral year format "[YI]" (e.g., 'MCMLXXXIV')
-        "[YI]" => {
-            if let Some(year) = roman_to_int(timestamp_str) {
-                let parsed_year = NaiveDate::from_ymd_opt(year, 1, 1)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_year, time);
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[Yw]' (e.g., 'one thousand, nine hundred and eighty-four')
-        "[Yw]" => {
-            // Convert the word-based year (e.g., 'one thousand, nine hundred and eighty-four') to a number
-            let year = words_to_number(&timestamp_str.to_lowercase())?;
-
-            // Set the date to January 1st of the given year
-            let parsed_date = NaiveDate::from_ymd_opt(year, 1, 1)?;
-            let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-            let datetime = NaiveDateTime::new(parsed_date, time);
-
-            Some(Utc.from_utc_datetime(&datetime).timestamp_millis())
-        }
-
-        "[Y]-[M]-[D]" => {
-            if let Some(millis) = parse_ymd_date(timestamp_str) {
-                return Some(millis);
-            }
-            None
-        }
-
-        // Handle the format '[H]:[m]' (e.g., '13:45')
-        "[H]:[m]" => {
-            let parts: Vec<&str> = timestamp_str.split(':').collect();
-            if parts.len() == 2 {
-                // Parse the hour and minute
-                let hour: u32 = parts[0].parse().ok()?;
-                let minute: u32 = parts[1].parse().ok()?;
-
-                // Use the current date along with the given time
-                let now = Utc::now(); // Get current date
-                let parsed_date = NaiveDate::from_ymd_opt(now.year(), now.month(), now.day())?;
-                let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-
-                // Return the timestamp in milliseconds
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Custom date format handling with time and AM/PM
-        "[D1]/[M1]/[Y0001] [h]:[m] [P]" => {
-            if let Some(parsed_datetime) = parse_custom_date(timestamp_str) {
-                let utc_datetime = Utc.from_utc_datetime(&parsed_datetime);
-                return Some(utc_datetime.timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[Y0001]-[d001]' (e.g., '2018-094')
-        "[Y0001]-[d001]" => {
-            if let Some(parsed_datetime) = parse_ordinal_date(timestamp_str) {
-                let utc_datetime = Utc.from_utc_datetime(&parsed_datetime);
-                return Some(utc_datetime.timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[FNn], [D1o] [MNn] [Y]' (e.g., 'Wednesday, 14th November 2018')
-        "[FNn], [D1o] [MNn] [Y]" => {
-            if let Some(parsed_datetime) = parse_custom_date_with_weekday(timestamp_str) {
-                let utc_datetime = Utc.from_utc_datetime(&parsed_datetime);
-                return Some(utc_datetime.timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[FNn,*-3], [DWwo] [MNn] [Y]' (e.g., 'Mon, Twelfth November 2018')
-        "[FNn,*-3], [DWwo] [MNn] [Y]" => {
-            if let Some(parsed_datetime) = parse_custom_date_with_weekday_and_ordinal(timestamp_str)
-            {
-                let utc_datetime = Utc.from_utc_datetime(&parsed_datetime);
-                return Some(utc_datetime.timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[dwo] day of [Y]' (e.g., 'three hundred and sixty-fifth day of 2018')
-        "[dwo] day of [Y]" => {
-            if let Some(parsed_datetime) = parse_ordinal_day_of_year(timestamp_str) {
-                let utc_datetime = Utc.from_utc_datetime(&parsed_datetime);
-                return Some(utc_datetime.timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[Y]--[d]' (e.g., '2018--180')
-        "[Y]--[d]" => {
-            if let Some(parsed_datetime) = parse_ordinal_date_with_dashes(timestamp_str) {
-                let utc_datetime = Utc.from_utc_datetime(&parsed_datetime);
-                return Some(utc_datetime.timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[Dw] [MNn] [Y0001]' (e.g., 'twenty-seven April 2008')
-        "[Dw] [MNn] [Y0001]" => {
-            // Split the timestamp string into parts (day, month, year)
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() != 3 {
-                return None;
-            }
-
-            let day_str = remove_day_suffix(parts[0]);
-            let day = words_to_number(&day_str.to_lowercase())? as u32;
-
-            // Convert the month name (e.g., 'April') into its corresponding numeric value
-            let month = month_name_to_int(parts[1])?;
-
-            // Handle the year: try parsing it as a direct number first, then fall back to word-based parsing
-            let year_str = parts[2..].join(" ");
-            let year = match year_str.parse::<i32>() {
-                Ok(num) => num,
-                Err(_) => words_to_number(&year_str)?, // If it's word-based (e.g., 'two thousand and seventeen')
-            };
-            println!("year {}", year);
-
-            let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-            let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-            let datetime = NaiveDateTime::new(parsed_date, time);
-
-            Some(Utc.from_utc_datetime(&datetime).timestamp_millis())
-        }
-
-        // Handle the format '[D1] [M01] [YI]' (e.g., '27 03 MMXVIII')
-        "[D1] [M01] [YI]" => {
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() == 3 {
-                let day: u32 = parts[0].parse().ok()?;
-                let month: u32 = parts[1].parse().ok()?;
-                let year = roman_to_int(parts[2])?;
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[D1] [Mi] [YI]' (e.g., '27 iii MMXVIII')
-        "[D1] [Mi] [YI]" => {
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() == 3 {
-                let day: u32 = parts[0].parse().ok()?;
-                let month = roman_to_int(parts[1].to_uppercase().as_str())? as u32;
-                let year = roman_to_int(parts[2])?;
-
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[Da] [MA] [Yi]' (e.g., 'w C mmxviii')
-        "[Da] [MA] [Yi]" => {
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() == 3 {
-                let month = roman_month_to_int(parts[1])?;
-                let year = roman_to_int(parts[2].to_uppercase().as_str())?;
-                let day = alphabetic_to_day(parts[0])?;
-
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[D1o] [M#1] [Y0001]' (e.g., '27th 3 1976')
-        "[D1o] [M#1] [Y0001]" => {
-            let cleaned_timestamp = timestamp_str
-                .replace("th", "")
-                .replace("st", "")
-                .replace("nd", "")
-                .replace("rd", "");
-            let parts: Vec<&str> = cleaned_timestamp.split_whitespace().collect();
-            if parts.len() == 3 {
-                let day: u32 = parts[0].parse().ok()?;
-                let month: u32 = parts[1].parse().ok()?;
-                let year: i32 = parts[2].parse().ok()?;
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[D1o] [MNn] [Y0001]' (e.g., '27th April 2008')
-        "[D1o] [MNn] [Y0001]" => {
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() == 3 {
-                let day = remove_ordinal_suffix(parts[0])?;
-                let month = month_name_to_int(parts[1])?;
-                let year = parts[2].parse::<i32>().ok()?;
-
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[D1] [MNn] [Y0001]' (e.g., '21 August 2017')
-        "[D1] [MNn] [Y0001]" => {
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() == 3 {
-                let day = parts[0].parse::<u32>().ok()?;
-                let month = month_name_to_int(parts[1])?;
-                let year = parts[2].parse::<i32>().ok()?;
-
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[D1] [MNn,3-3] [Y0001]' (e.g., '2 Feb 2012')
-        "[D1] [MNn,3-3] [Y0001]" => {
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() == 3 {
-                let day = parts[0].parse::<u32>().ok()?;
-                let month = abbreviated_month_to_int(parts[1])?;
-                let year = parts[2].parse::<i32>().ok()?;
-
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[D1o] [M01] [Y0001]' (e.g., '21st 12 1881')
-        "[D1o] [M01] [Y0001]" => {
-            let cleaned_timestamp = timestamp_str
-                .replace("th", "")
-                .replace("st", "")
-                .replace("nd", "")
-                .replace("rd", "");
-            let parts: Vec<&str> = cleaned_timestamp.split_whitespace().collect();
-            if parts.len() == 3 {
-                let day: u32 = parts[0].parse().ok()?;
-                let month: u32 = parts[1].parse().ok()?;
-                let year: i32 = parts[2].parse().ok()?;
-                let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[D01]/[M01]/[Y0001] [H01]:[m01]:[s01]' (e.g., '13/09/2024 13:45:00')
-        "[D01]/[M01]/[Y0001] [H01]:[m01]:[s01]" => {
-            // Split the input timestamp into date and time parts
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() != 2 {
-                return None;
-            }
-
-            let date_part = parts[0];
-            let time_part = parts[1];
-
-            // Split the date part into day, month, and year
-            let date_elements: Vec<&str> = date_part.split('/').collect();
-            if date_elements.len() != 3 {
-                return None;
-            }
-
-            let day = date_elements[0].parse::<u32>().ok()?;
-            let month = date_elements[1].parse::<u32>().ok()?;
-            let year = date_elements[2].parse::<i32>().ok()?;
-
-            // Split the time part into hours, minutes, and seconds
-            let time_elements: Vec<&str> = time_part.split(':').collect();
-            if time_elements.len() != 3 {
-                return None;
-            }
-
-            let hour = time_elements[0].parse::<u32>().ok()?;
-            let minute = time_elements[1].parse::<u32>().ok()?;
-            let second = time_elements[2].parse::<u32>().ok()?;
-
-            // Construct NaiveDate and NaiveTime objects from the parsed values
-            let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-            let parsed_time = NaiveTime::from_hms_opt(hour, minute, second)?;
-            let datetime = NaiveDateTime::new(parsed_date, parsed_time);
-
-            // Convert NaiveDateTime to UTC using TimeZone::from_utc_datetime
-            let utc_datetime: DateTime<Utc> = Utc.from_utc_datetime(&datetime);
-
-            // Return the milliseconds since Unix epoch for the UTC datetime
-            Some(utc_datetime.timestamp_millis())
-        }
-
-        // Handle ISO 8601-like formats with custom pattern handling
-        "[Y0001]-[M01]-[D01]" => {
-            if let Ok(parsed_date) = NaiveDate::parse_from_str(timestamp_str, "%Y-%m-%d") {
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        // Handle ISO 8601-like formats with custom pattern handling like '[Y1]-[M01]-[D01]'
-        "[Y1]-[M01]-[D01]" => {
-            if let Ok(parsed_date) = NaiveDate::parse_from_str(timestamp_str, "%Y-%m-%d") {
-                let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-                let datetime = NaiveDateTime::new(parsed_date, time);
-                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
-            }
-            None
-        }
-
-        "[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01].[f001]Z" => {
-            if let Ok(parsed_datetime) = DateTime::parse_from_rfc3339(timestamp_str) {
-                return Some(parsed_datetime.timestamp_millis());
-            }
-            None
-        }
-
-        // Handle the format '[Dw] [MNn] [Yw]' (e.g., 'twenty-first August two thousand and seventeen')
-        "[Dw] [MNn] [Yw]" => {
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() < 5 {
-                return None;
-            }
-
-            let day_str = parse_day_str(parts[0]);
-            let day = words_to_number(&day_str.to_lowercase())? as u32;
-            let month = month_name_to_int(parts[1])?;
-
-            let year_str = parts[2..].join(" ");
-            let year = words_to_number(&year_str.to_lowercase())?;
-
-            let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-            let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-            let datetime = NaiveDateTime::new(parsed_date, time);
-
-            // Return the timestamp in milliseconds
-            Some(Utc.from_utc_datetime(&datetime).timestamp_millis())
-        }
-
-        "[DW] [MNn] [Yw]" => {
-            // Split the timestamp string into parts (day, month, year)
-            let parts: Vec<&str> = timestamp_str.split_whitespace().collect();
-            if parts.len() < 5 {
-                return None;
-            }
-
-            let day_str = parse_day_str(parts[0]);
-            let day = words_to_number(&day_str.to_lowercase())? as u32;
-            let month = month_name_to_int(parts[1])?;
-
-            let year_str = parts[2..].join(" ");
-            let year = words_to_number(&year_str.to_lowercase())?;
-
-            let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-            let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-            let datetime = NaiveDateTime::new(parsed_date, time);
-
-            // Return the timestamp in milliseconds
-            Some(Utc.from_utc_datetime(&datetime).timestamp_millis())
-        }
-
-        // Handle the format '[DW] of [MNn], [Yw]' (e.g., 'Twentieth of August, two thousand and seventeen')
-        "[DW] of [MNn], [Yw]" => {
-            let cleaned_str = timestamp_str.replace("of", "").replace(",", "");
-            let parts: Vec<&str> = cleaned_str.split_whitespace().collect();
-            if parts.len() < 5 {
-                return None;
-            }
-
-            let day_str = parts[0]; // Handle the day part (e.g., "Twentieth")
-            let day = words_to_number(&day_str.to_lowercase())? as u32;
-            let month = month_name_to_int(parts[1])?; // Handle the month (e.g., "August")
-
-            let year_str = parts[2..].join(" ");
-            let year = words_to_number(&year_str.to_lowercase())?;
-
-            let parsed_date = NaiveDate::from_ymd_opt(year, month, day)?;
-            let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-            let datetime = NaiveDateTime::new(parsed_date, time);
-
-            Some(Utc.from_utc_datetime(&datetime).timestamp_millis())
-        }
-
-        // Default case: return None if the picture is not recognized
-        _ => None,
-    }
+struct Field {
+    component: char,
+    presentation: Presentation,
+    pattern: String,
+    modifier: Option<char>,
+    min: usize,
+    max: Option<usize>,
+    zero: char,
+    /// Grouping separators with the number of digits to their right, rightmost first.
+    separators: Vec<(usize, char)>,
 }
 
-fn parse_day_str(day_str: &str) -> String {
-    // Split the day string on hyphen, convert to lowercase, and join it back
-    day_str
-        .split('-')
-        .map(|part| part.to_lowercase())
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-fn handle_year_last_two_digits(date: &DateTime<FixedOffset>) -> Result<String, Error> {
-    let year = date.year();
-    let last_two_digits = year % 100; // Extract last 2 digits of the year
-    Ok(format!("{:02}", last_two_digits))
-}
-
-fn format_with_thousands_separators(n: i32) -> String {
-    let digits = n.unsigned_abs().to_string();
-    let mut formatted = String::new();
-    if n < 0 {
-        formatted.push('-');
+fn width(value: &str) -> Result<Option<usize>> {
+    if value == "*" {
+        return Ok(None);
     }
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            formatted.push(',');
-        }
-        formatted.push(digit);
-    }
-    formatted
-}
-
-fn map_day_to_letter(day: u32) -> String {
-    match day {
-        1..=26 => (b'a' + (day - 1) as u8) as char,
-        27..=31 => (b'a' + (day - 27) as u8) as char,
-        _ => ' ',
-    }
-    .to_string()
-}
-
-fn map_month_to_letter(month: u32) -> String {
-    match month {
-        1..=12 => (b'a' + (month - 1) as u8) as char,
-        _ => ' ',
-    }
-    .to_uppercase()
-    .to_string()
-}
-
-fn calculate_total_days_in_year(date: &DateTime<FixedOffset>) -> String {
-    let total_days = if date.date_naive().leap_year() {
-        366 // Leap year
-    } else {
-        365 // Regular year
-    };
-    total_days.to_string()
-}
-
-fn handle_week_of_month(date: &DateTime<FixedOffset>) -> String {
-    let iso_week = date.iso_week().week();
-    let month = date.month();
-    let day_of_month = date.day();
-    let first_day_of_month = date.with_day(1).unwrap();
-    let first_weekday_of_month = first_day_of_month.weekday().num_days_from_sunday();
-    let week_of_month = ((day_of_month + first_weekday_of_month - 1) / 7) + 1;
-
-    if (month == 12 && iso_week == 1)
-        || (week_of_month == 5 && month == 1 && iso_week == 5)
-        || (week_of_month == 1 && first_weekday_of_month == 5 && iso_week == 5)
-    {
-        format!("{}", iso_week)
-    } else if week_of_month == 5 && first_weekday_of_month == 0 {
-        format!("{}", 1)
-    } else if month == 1 && iso_week >= 52 && first_weekday_of_month == 0 {
-        format!("{}", 5)
-    } else {
-        format!("{}", week_of_month)
-    }
-}
-
-fn handle_trimmed_timezone(date: &DateTime<FixedOffset>) -> String {
-    let tz_offset = date.format("%z").to_string();
-
-    if tz_offset == "+0000" || tz_offset == "-0000" {
-        "0".to_string()
-    } else if tz_offset[3..] == *"00" {
-        format!(
-            "{}{}",
-            &tz_offset[..1],
-            tz_offset[1..3].trim_start_matches('0')
-        )
-    } else {
-        format!(
-            "{}{}:{}",
-            &tz_offset[..1],
-            tz_offset[1..3].trim_start_matches('0'),
-            &tz_offset[3..]
-        )
-    }
-}
-
-fn handle_xnn(date: &DateTime<FixedOffset>) -> String {
-    let days_from_monday = date.weekday().num_days_from_monday() as i64;
-    let first_day_of_week = *date - chrono::Duration::days(days_from_monday);
-    let last_day_of_week = first_day_of_week + chrono::Duration::days(6);
-    let first_day_month = first_day_of_week.month();
-    let last_day_month = last_day_of_week.month();
-
-    let week_month = if first_day_month != last_day_month {
-        if last_day_of_week.day() >= 4 {
-            last_day_month
-        } else {
-            first_day_month
-        }
-    } else {
-        first_day_month
-    };
-
-    chrono::NaiveDate::from_ymd_opt(date.year(), week_month, 1)
-        .expect("Invalid month or day")
-        .format("%B")
-        .to_string()
-}
-
-fn handle_timezone(date: &DateTime<FixedOffset>, pattern: &str) -> Result<String, Error> {
-    match pattern {
-        "Z01:01t" => {
-            if date.offset().local_minus_utc() == 0 {
-                Ok("Z".to_string()) // UTC, add 'Z'
-            } else {
-                Ok(date.format("%:z").to_string()) // Timezone offset with colon (e.g., "+01:00")
-            }
-        }
-        "Z01:01" => {
-            if date.offset().local_minus_utc() == 0 {
-                Ok("+00:00".to_string()) // UTC, output '+00:00' instead of 'Z'
-            } else {
-                let offset_minutes = date.offset().local_minus_utc() / 60;
-                let hours = offset_minutes / 60;
-                let minutes = offset_minutes % 60;
-                Ok(format!("{:+03}:{:02}", hours, minutes)) // Format as '+01:00' or '-05:00'
-            }
-        }
-        "Z0101t" => {
-            if date.offset().local_minus_utc() == 0 {
-                Ok("Z".to_string()) // UTC, add 'Z'
-            } else {
-                let offset_minutes = date.offset().local_minus_utc() / 60;
-                let hours = offset_minutes / 60;
-                let minutes = offset_minutes % 60;
-                Ok(format!("{:+03}{:02}", hours, minutes)) // Format as '+0100' or '-0500' without colon
-            }
-        }
-        _ => Err(Error::D3134TooManyTzDigits(
-            "Invalid timezone format".to_string(),
-        )),
-    }
-}
-
-pub fn format_day_with_ordinal(day: u32) -> String {
-    match day {
-        1 | 21 | 31 => format!("{}st", day),
-        2 | 22 => format!("{}nd", day),
-        3 | 23 => format!("{}rd", day),
-        _ => format!("{}th", day),
-    }
-}
-
-fn to_year_in_words(year: i32) -> String {
-    if year < 0 {
-        return format!("minus {}", to_year_in_words(-year));
-    }
-
-    let below_20 = [
-        "",
-        "one",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "nine",
-        "ten",
-        "eleven",
-        "twelve",
-        "thirteen",
-        "fourteen",
-        "fifteen",
-        "sixteen",
-        "seventeen",
-        "eighteen",
-        "nineteen",
-    ];
-    let tens = [
-        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-    ];
-
-    let mut result = String::new();
-    let mut y = year;
-
-    // Handle thousands (e.g., 2000 -> "two thousand")
-    if y >= 1000 {
-        let thousands = y / 1000;
-        result.push_str(below_20[thousands as usize]);
-        result.push_str(" thousand");
-        y %= 1000;
-
-        // Add "and" only if the number is non-zero and below 1000
-        if y > 0 && y < 100 {
-            result.push_str(" and ");
-        } else if y > 0 {
-            result.push(' ');
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        match value.parse::<usize>() {
+            Ok(n @ 0..=100) => return Ok(Some(n)),
+            _ => return Err(Error::D3142WidthExceeded(value.to_owned())),
         }
     }
-
-    // Handle hundreds (e.g., 800 -> "eight hundred")
-    if y >= 100 {
-        let hundreds = y / 100;
-        result.push_str(below_20[hundreds as usize]);
-        result.push_str(" hundred");
-        y %= 100;
-
-        if y > 0 {
-            result.push_str(" and ");
-        }
-    }
-
-    // Handle tens and ones
-    if y >= 20 {
-        let t = y / 10;
-        result.push_str(tens[t as usize]);
-        y %= 10;
-
-        if y > 0 {
-            result.push('-');
-        }
-    }
-
-    if y > 0 {
-        result.push_str(below_20[y as usize]);
-    }
-
-    result.trim().to_string()
+    // Malformed widths (including negative ones) cannot match a numeric field.
+    Ok(Some(0))
 }
 
-pub fn to_roman_numerals(year: i32) -> String {
-    let mut year = year;
-    let mut roman = String::new();
-    let numerals = [
-        (1000, "M"),
-        (900, "CM"),
-        (500, "D"),
-        (400, "CD"),
-        (100, "C"),
-        (90, "XC"),
-        (50, "L"),
-        (40, "XL"),
-        (10, "X"),
-        (9, "IX"),
-        (5, "V"),
-        (4, "IV"),
-        (1, "I"),
-    ];
-
-    for &(value, symbol) in &numerals {
-        while year >= value {
-            roman.push_str(symbol);
-            year -= value;
-        }
-    }
-    roman
-}
-
-pub fn to_roman_numerals_lower(year: i32) -> String {
-    to_roman_numerals(year).to_lowercase()
-}
-
-// Helper function to parse timezone strings like "±HHMM"
-pub fn parse_timezone_offset(timezone: &str) -> Option<FixedOffset> {
-    if timezone == "0000" {
-        return FixedOffset::east_opt(0); // UTC
-    }
-    if timezone.len() != 5 {
-        return None;
-    }
-
-    let (hours, minutes) = (
-        timezone[1..3].parse::<i32>().ok()?,
-        timezone[3..5].parse::<i32>().ok()?,
-    );
-    let total_offset_seconds = (hours * 3600) + (minutes * 60);
-
-    match &timezone[0..1] {
-        "+" => FixedOffset::east_opt(total_offset_seconds),
-        "-" => FixedOffset::west_opt(total_offset_seconds),
-        _ => None,
-    }
-}
-
-fn format_day_in_words_with_ordinal(day: u32) -> String {
-    let word = to_words(day); // Convert the number to words
-
-    // Special cases for 11th, 12th, and 13th
-    if (11..=13).contains(&(day % 100)) {
-        return format!("{}th", word);
-    }
-
-    if word.ends_with("first") || word.ends_with("second") || word.ends_with("third") {
-        return word;
-    }
-
-    let suffix = match day % 10 {
-        1 => "st",
-        2 => "nd",
-        3 => "rd",
-        _ => "th",
-    };
-
-    format!("{}{}", word, suffix)
-}
-
-fn to_words(num: u32) -> String {
-    let below_20 = [
-        "",
-        "first",
-        "second",
-        "third",
-        "fourth",
-        "fifth",
-        "sixth",
-        "seventh",
-        "eighth",
-        "ninth",
-        "tenth",
-        "eleventh",
-        "twelfth",
-        "thirteenth",
-        "fourteenth",
-        "fifteenth",
-        "sixteenth",
-        "seventeenth",
-        "eighteenth",
-        "nineteenth",
-    ];
-    let tens = [
-        "",
-        "",
-        "twentieth",
-        "thirtieth",
-        "fortieth",
-        "fiftieth",
-        "sixtieth",
-        "seventieth",
-        "eightieth",
-        "ninetieth",
-    ];
-    let tens_with_units = [
-        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-    ];
-
-    // Handle numbers below 20
-    if num < 20 {
-        below_20[num as usize].to_string()
-    } else if num < 100 {
-        // Handle multiples of 10 (20, 30, etc.)
-        if num.is_multiple_of(10) {
-            return tens[(num / 10) as usize].to_string();
-        }
-        // Handle numbers between 21-99
-        let ten = tens_with_units[(num / 10) as usize];
-        let unit = below_20[(num % 10) as usize];
-        format!("{}-{}", ten, unit)
-    } else {
-        num.to_string()
-    }
-}
-
-fn roman_to_int(s: &str) -> Option<i32> {
-    let mut total = 0;
-    let mut prev_value = 0;
-
-    for c in s.chars().rev() {
-        let value = match c {
-            'I' => 1,
-            'V' => 5,
-            'X' => 10,
-            'L' => 50,
-            'C' => 100,
-            'D' => 500,
-            'M' => 1000,
-            _ => return None, // Invalid Roman numeral
+impl Field {
+    fn new(marker: &str) -> Result<Self> {
+        let marker: String = marker.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut chars = marker.chars();
+        let component = chars
+            .next()
+            .ok_or(Error::D3132UnknownComponent(String::new()))?;
+        let default = match component {
+            'F' | 'P' | 'C' | 'E' => "n",
+            'm' | 's' => "01",
+            'Z' | 'z' => "01:01",
+            'Y' | 'M' | 'D' | 'd' | 'W' | 'w' | 'X' | 'x' | 'H' | 'h' | 'f' => "1",
+            _ => return Err(Error::D3132UnknownComponent(component.to_string())),
         };
+        let (mut pattern, widths) = match chars.as_str().rsplit_once(',') {
+            Some((p, w)) => (p, Some(w)),
+            None => (chars.as_str(), None),
+        };
+        let (min_width, mut max) = match widths.map(|w| w.split_once('-').unwrap_or((w, "*"))) {
+            Some((a, b)) => (width(a)?, width(b)?),
+            None => (None, None),
+        };
+        let mut modifier = None;
+        if pattern.is_empty() {
+            pattern = default;
+        } else if pattern.len() > 1 && pattern.ends_with(['a', 't', 'c', 'o']) {
+            modifier = pattern.chars().next_back();
+            pattern = &pattern[..pattern.len() - 1];
+        }
 
-        if value < prev_value {
-            total -= value;
+        let presentation = match pattern {
+            "N" | "n" | "Nn" => Presentation::Name,
+            "I" | "i" => Presentation::Roman,
+            "A" | "a" => Presentation::Letters,
+            "W" | "w" | "Ww" => Presentation::Words,
+            _ => Presentation::Decimal,
+        };
+        let mut mandatory = 0;
+        let mut optional = 0;
+        let mut zero = '0';
+        let mut separators = Vec::new();
+        if presentation == Presentation::Decimal {
+            for ch in pattern.chars().rev() {
+                if let Some(base) = numbers::digit_zero(ch) {
+                    if mandatory > 0 && zero != base {
+                        return Err(Error::D3131MixedDigitFamilies);
+                    }
+                    mandatory += 1;
+                    zero = base;
+                } else if ch == '#' {
+                    optional += 1;
+                } else {
+                    separators.push((mandatory + optional, ch));
+                }
+            }
+            if mandatory == 0 && component != 'f' {
+                return Err(Error::D3130UnsupportedSequence(pattern.to_owned()));
+            }
+        }
+        let mut min = mandatory.max(min_width.unwrap_or(0));
+        if component == 'f' {
+            let digits = (mandatory + optional).max(min);
+            max = Some(if widths.is_none() && pattern.chars().count() == 1 {
+                3
+            } else {
+                digits.max(max.unwrap_or(0))
+            });
+        } else if component == 'Y' {
+            if let Some(n) = max {
+                min = n;
+            } else if !separators.is_empty() {
+                // Grouped years retain all significant digits, including years before 1000.
+                min = min_width.unwrap_or(1);
+            } else if presentation == Presentation::Decimal && min + optional >= 2 {
+                max = Some(min + optional);
+            }
+        }
+        Ok(Self {
+            component,
+            presentation,
+            pattern: pattern.to_owned(),
+            modifier,
+            min,
+            max,
+            zero,
+            separators,
+        })
+    }
+
+    /// The spacing of the separators when they repeat: all the same character,
+    /// at every multiple of one interval, as in `#,###,##0`.
+    fn regular_interval(&self) -> Option<usize> {
+        let &(interval, ch) = self.separators.first()?;
+        let regular = self
+            .separators
+            .iter()
+            .enumerate()
+            .all(|(i, &s)| s == ((i + 1) * interval, ch));
+        regular.then_some(interval)
+    }
+
+    /// The month or day names of a name field, cut to the field's maximum width.
+    fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let names: &[&str] = match self.component {
+            'M' | 'x' => &MONTHS,
+            'F' => &DAYS,
+            _ => &[],
+        };
+        names
+            .iter()
+            .map(|name| self.max.and_then(|max| name.get(..max)).unwrap_or(name))
+    }
+}
+
+fn picture(mut text: &str, max_parts: usize) -> Result<Vec<Part<'_>>> {
+    let mut parts = Vec::new();
+    let mut invalid_name = None;
+    loop {
+        if text.is_empty() {
+            break;
+        }
+        let part = if let Some(rest) = text.strip_prefix("[[") {
+            text = rest;
+            Part::Literal(Cow::Borrowed("["))
+        } else if let Some(rest) = text.strip_prefix('[') {
+            let (marker, rest) = rest.split_once(']').ok_or_else(|| {
+                Error::D3135PictureStringNoClosingBracketError(
+                    "Invalid datetime picture string".into(),
+                )
+            })?;
+            let field = Field::new(marker)?;
+            if field.presentation == Presentation::Name && !"MxFPCE".contains(field.component) {
+                invalid_name.get_or_insert(field.component);
+            }
+            text = rest;
+            Part::Field(field)
         } else {
-            total += value;
-        }
-
-        prev_value = value;
-    }
-
-    Some(total)
-}
-
-pub fn roman_month_to_int(month_str: &str) -> Option<u32> {
-    match month_str.to_uppercase().as_str() {
-        "I" | "A" => Some(1),    // January (I or A for abbreviated January)
-        "II" | "B" => Some(2),   // February (II or B for abbreviated February)
-        "III" | "C" => Some(3),  // March (III or C for abbreviated March)
-        "IV" | "D" => Some(4),   // April (IV or D for abbreviated April)
-        "V" | "E" => Some(5),    // May (V or E for abbreviated May)
-        "VI" | "F" => Some(6),   // June (VI or F for abbreviated June)
-        "VII" | "G" => Some(7),  // July (VII or G for abbreviated July)
-        "VIII" | "H" => Some(8), // August (VIII or H for abbreviated August)
-        "IX" => Some(9),         // September (IX for abbreviated September)
-        "X" | "J" => Some(10),   // October (X or J for abbreviated October)
-        "XI" | "K" => Some(11),  // November (XI or K for abbreviated November)
-        "XII" | "L" => Some(12), // December (XII or L for abbreviated December)
-        _ => None,               // Unsupported month
-    }
-}
-
-fn alphabetic_to_day(s: &str) -> Option<u32> {
-    let chars: Vec<char> = s.chars().collect();
-
-    if chars.len() == 1 {
-        // Single-letter day (e.g., 'w' -> 23)
-        let day = chars[0].to_ascii_lowercase() as u32 - 'a' as u32 + 1;
-        return if day <= 31 { Some(day) } else { None };
-    } else if chars.len() == 2 {
-        // Two-letter day (e.g., 'ae')
-        let first = chars[0].to_ascii_lowercase() as u32 - 'a' as u32 + 1;
-        let second = chars[1].to_ascii_lowercase() as u32 - 'a' as u32 + 1;
-
-        // Base-26 calculation for two-letter day
-        let day = first * 26 + second;
-        // Ensure the day is valid (1 to 31)
-        return if day <= 31 { Some(day) } else { None };
-    }
-
-    None // Invalid day format
-}
-
-fn remove_day_suffix(day_str: &str) -> String {
-    if day_str.ends_with("st") {
-        day_str.trim_end_matches("st").to_string()
-    } else if day_str.ends_with("nd") {
-        day_str.trim_end_matches("nd").to_string()
-    } else if day_str.ends_with("rd") {
-        day_str.trim_end_matches("rd").to_string()
-    } else if day_str.ends_with("th") {
-        day_str.trim_end_matches("th").to_string()
-    } else {
-        day_str.to_string()
-    }
-}
-
-fn remove_ordinal_suffix(day_str: &str) -> Option<u32> {
-    let cleaned_day = day_str.trim_end_matches(|c: char| c.is_alphabetic());
-    cleaned_day.parse::<u32>().ok()
-}
-
-fn month_name_to_int(month_str: &str) -> Option<u32> {
-    match month_str.to_lowercase().as_str() {
-        "january" => Some(1),
-        "february" => Some(2),
-        "march" => Some(3),
-        "april" => Some(4),
-        "may" => Some(5),
-        "june" => Some(6),
-        "july" => Some(7),
-        "august" => Some(8),
-        "september" => Some(9),
-        "october" => Some(10),
-        "november" => Some(11),
-        "december" => Some(12),
-        _ => None,
-    }
-}
-
-fn abbreviated_month_to_int(month_str: &str) -> Option<u32> {
-    match month_str.to_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
-}
-
-// Split the word string into tokens, handling hyphenated and punctuated numbers
-fn words_to_number(word_str: &str) -> Option<i32> {
-    let units = [
-        ("zero", 0),
-        ("one", 1),
-        ("two", 2),
-        ("three", 3),
-        ("four", 4),
-        ("five", 5),
-        ("six", 6),
-        ("seven", 7),
-        ("eight", 8),
-        ("nine", 9),
-        ("ten", 10),
-        ("eleven", 11),
-        ("twelve", 12),
-        ("thirteen", 13),
-        ("fourteen", 14),
-        ("fifteen", 15),
-        ("sixteen", 16),
-        ("seventeen", 17),
-        ("eighteen", 18),
-        ("nineteen", 19),
-        // Ordinal units
-        ("first", 1),
-        ("second", 2),
-        ("third", 3),
-        ("fourth", 4),
-        ("fifth", 5),
-        ("sixth", 6),
-        ("seventh", 7),
-        ("eighth", 8),
-        ("ninth", 9),
-        ("tenth", 10),
-        ("eleventh", 11),
-        ("twelfth", 12),
-        ("thirteenth", 13),
-        ("fourteenth", 14),
-        ("fifteenth", 15),
-        ("sixteenth", 16),
-        ("seventeenth", 17),
-        ("eighteenth", 18),
-        ("nineteenth", 19),
-        ("twentieth", 20),
-        ("twenty-first", 21),
-        ("twenty-second", 22),
-        ("twenty-third", 23),
-        ("twenty-fourth", 24),
-        ("twenty-fifth", 25),
-        ("twenty-sixth", 26),
-        ("twenty-seventh", 27),
-        ("twenty-eighth", 28),
-        ("twenty-ninth", 29),
-        ("thirtieth", 30),
-        ("thirty-first", 31),
-    ];
-
-    let tens = [
-        ("twenty", 20),
-        ("thirty", 30),
-        ("forty", 40),
-        ("fifty", 50),
-        ("sixty", 60),
-        ("seventy", 70),
-        ("eighty", 80),
-        ("ninety", 90),
-    ];
-
-    let scales = [("hundred", 100), ("thousand", 1000)];
-
-    let mut result = 0;
-    let mut current = 0;
-    let mut last_ten = None;
-
-    for word in word_str
-        .replace(",", "")
-        .to_lowercase() // Convert the input to lowercase
-        .split_whitespace()
-        .flat_map(|w| w.split('-'))
-    {
-        if word == "and" {
-            continue;
-        }
-
-        // Check if it's a unit or ordinal unit
-        if let Some(unit) = units.iter().find(|&&(w, _)| w == word).map(|(_, n)| n) {
-            if let Some(ten) = last_ten {
-                current += ten + unit;
-                last_ten = None;
+            let (literal, rest) = text.split_at(text.find('[').unwrap_or(text.len()));
+            text = rest;
+            Part::Literal(if literal.contains("]]") {
+                Cow::Owned(literal.replace("]]", "]"))
             } else {
-                current += unit;
+                Cow::Borrowed(literal)
+            })
+        };
+        // Keep validating after the size limit is crossed, but don't store
+        // the remaining parts of an unmatchable picture.
+        if parts.len() <= max_parts {
+            parts.push(part);
+        }
+    }
+    // An unterminated picture takes precedence over a name modifier error.
+    if let Some(c) = invalid_name {
+        return Err(Error::D3133PictureStringNameModifierError(c.to_string()));
+    }
+    Ok(parts)
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+const DAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
+const MILLIS_PER_DAY: i64 = 86_400_000;
+const MAX_MILLIS: i64 = 8_640_000_000_000_000;
+const DAYS_BEFORE_MONTH: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+
+pub fn now_millis() -> i64 {
+    system_time_to_millis(SystemTime::now())
+}
+
+fn system_time_to_millis(now: SystemTime) -> i64 {
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(e) => -(e.duration().as_nanos().div_ceil(1_000_000) as i64),
+    }
+}
+
+fn is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    Some(match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => return None,
+    })
+}
+
+fn day_of_year(year: i32, month: u32, day: u32) -> u32 {
+    DAYS_BEFORE_MONTH
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or(0)
+        + day
+        + u32::from(month > 2 && is_leap_year(year))
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::from(yoe) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    ((y + i64::from(m <= 2)) as i32, m, d)
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
+    if day < 1 || day > days_in_month(year, month)? {
+        return None;
+    }
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + i64::from(doe) - 719_468)
+}
+
+fn days_from_ordinal(year: i32, ordinal: u32) -> Option<i64> {
+    let max_day = if is_leap_year(year) { 366 } else { 365 };
+    if ordinal < 1 || ordinal > max_day {
+        return None;
+    }
+    Some(days_from_civil(year, 1, 1)? + i64::from(ordinal - 1))
+}
+
+fn timestamp_millis(days: i64, hour: u32, minute: u32, second: u32, millis: u32) -> Option<i64> {
+    if hour >= 24 || minute >= 60 || second >= 60 || millis >= 1000 {
+        return None;
+    }
+    let day_ms = i64::from(((hour * 60 + minute) * 60 + second) * 1000 + millis);
+    days.checked_mul(MILLIS_PER_DAY)?.checked_add(day_ms)
+}
+
+struct Date {
+    days: i64,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millis: u32,
+}
+
+impl Date {
+    fn new(millis: f64) -> Option<Self> {
+        if !millis.is_finite() || millis.abs() > MAX_MILLIS as f64 {
+            return None;
+        }
+        Some(Self::from_millis(millis as i64))
+    }
+
+    fn from_millis(millis: i64) -> Self {
+        let days = millis.div_euclid(MILLIS_PER_DAY);
+        let time = millis.rem_euclid(MILLIS_PER_DAY) as u32;
+        let (year, month, day) = civil_from_days(days);
+        Self {
+            days,
+            year,
+            month,
+            day,
+            hour: time / 3_600_000,
+            minute: (time / 60_000) % 60,
+            second: (time / 1_000) % 60,
+            millis: time % 1_000,
+        }
+    }
+
+    fn now() -> Self {
+        Self::from_millis(now_millis())
+    }
+
+    fn weekday(&self) -> u32 {
+        ((self.days + 3).rem_euclid(7) + 1) as u32
+    }
+
+    fn thursday(&self) -> (i32, u32, u32) {
+        civil_from_days(self.days + (4 - i64::from(self.weekday())))
+    }
+
+    fn component(&self, c: char) -> i32 {
+        match c {
+            'Y' => self.year,
+            'M' => self.month as i32,
+            'D' => self.day as i32,
+            'd' => day_of_year(self.year, self.month, self.day) as i32,
+            'F' => self.weekday() as i32,
+            'W' => {
+                let (y, m, d) = self.thursday();
+                ((day_of_year(y, m, d) - 1) / 7 + 1) as i32
             }
-        }
-        // Check if it's a ten or ordinal ten
-        else if let Some(ten) = tens.iter().find(|&&(w, _)| w == word).map(|(_, n)| n) {
-            if let Some(ten_value) = last_ten {
-                current += ten_value + ten;
-            } else {
-                last_ten = Some(ten);
-            }
-        }
-        // Check if it's a scale (e.g., "hundred", "thousand")
-        else if let Some(scale) = scales.iter().find(|&&(w, _)| w == word).map(|(_, n)| n) {
-            if *scale == 100 {
-                current *= scale;
-            } else if *scale == 1000 {
-                result += current * scale; // e.g., "two thousand" -> 2000
-                current = 0; // Reset to accumulate further values (like "seventeen")
-            }
+            'X' => self.thursday().0,
+            'x' => self.thursday().1 as i32,
+            'w' => ((self.thursday().2 - 1) / 7 + 1) as i32,
+            'H' => self.hour as i32,
+            'h' => match self.hour % 12 {
+                0 => 12,
+                h => h as i32,
+            },
+            'm' => self.minute as i32,
+            's' => self.second as i32,
+            'f' => self.millis as i32,
+            'P' => i32::from(self.hour >= 12),
+            _ => unreachable!(),
         }
     }
-
-    result += current;
-    Some(result)
 }
 
-fn parse_custom_date(date_str: &str) -> Option<NaiveDateTime> {
-    let parts: Vec<&str> = date_str.split_whitespace().collect();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if parts.len() != 3 {
-        return None;
+    fn utc_format(millis: f64, pattern: Option<&str>) -> String {
+        format_date(millis, pattern, parse_timezone_offset("+0000")).unwrap()
     }
 
-    // Split the date part into day, month, and year
-    let date_parts: Vec<&str> = parts[0].split('/').collect();
-    if date_parts.len() != 3 {
-        return None;
+    #[test]
+    fn formats_epoch_negative_and_boundary_timestamps() {
+        assert_eq!(utc_format(0.0, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(0.5, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(-0.5, None), "1970-01-01T00:00:00.000Z");
+        assert_eq!(utc_format(-1.0, None), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc_format(-1.5, None), "1969-12-31T23:59:59.999Z");
+        assert_eq!(utc_format(-86_400_000.0, None), "1969-12-31T00:00:00.000Z");
+        assert_eq!(
+            utc_format(
+                -8.64e15,
+                Some("[Y]-[M01]-[D01] [H01]:[m01]:[s01].[f001] [FNn]")
+            ),
+            "-271821-04-20 00:00:00.000 Tuesday"
+        );
+        assert_eq!(
+            utc_format(
+                8.64e15,
+                Some("[Y]-[M01]-[D01] [H01]:[m01]:[s01].[f001] [FNn]")
+            ),
+            "275760-09-13 00:00:00.000 Saturday"
+        );
+        assert_eq!(utc_format(8.64e15 + 1000.0, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(-8.64e15 - 1000.0, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(f64::NAN, Some("[Y]")), "NaN");
+        assert_eq!(utc_format(f64::INFINITY, Some("[Y]")), "NaN");
     }
 
-    let day: u32 = date_parts[0].parse().ok()?;
-    let month: u32 = date_parts[1].parse().ok()?;
-    let year: i32 = date_parts[2].parse().ok()?;
-
-    // Split the time part into hours and minutes
-    let time_parts: Vec<&str> = parts[1].split(':').collect();
-    if time_parts.len() != 2 {
-        return None;
-    }
-
-    let mut hour: u32 = time_parts[0].parse().ok()?;
-    let minute: u32 = time_parts[1].parse().ok()?;
-
-    let am_pm = parts[2].to_lowercase();
-    if am_pm == "am" {
-        if hour == 12 {
-            hour = 0;
+    #[test]
+    fn formats_leap_years_ordinals_weeks_and_12h_clock() {
+        let cases = [
+            (
+                "1900-02-28T00:00:00Z",
+                "1900-02-28 d059 F3 1900-W09 x3-w1 12am",
+            ),
+            (
+                "1900-03-01T00:00:00Z",
+                "1900-03-01 d060 F4 1900-W09 x3-w1 12am",
+            ),
+            (
+                "2000-02-29T12:34:56.007Z",
+                "2000-02-29 d060 F2 2000-W09 x3-w1 12pm",
+            ),
+            (
+                "2000-12-31T23:59:59.999Z",
+                "2000-12-31 d366 F7 2000-W52 x12-w4 11pm",
+            ),
+            (
+                "2004-02-29T01:02:03.040Z",
+                "2004-02-29 d060 F7 2004-W09 x2-w4 1am",
+            ),
+            (
+                "2005-01-01T13:00:00Z",
+                "2005-01-01 d001 F6 2004-W53 x12-w5 1pm",
+            ),
+            (
+                "2007-12-31T00:00:00Z",
+                "2007-12-31 d365 F1 2008-W01 x1-w1 12am",
+            ),
+            (
+                "2009-12-31T00:00:00Z",
+                "2009-12-31 d365 F4 2009-W53 x12-w5 12am",
+            ),
+            (
+                "2010-01-03T00:00:00Z",
+                "2010-01-03 d003 F7 2009-W53 x12-w5 12am",
+            ),
+            (
+                "2100-03-01T00:00:00Z",
+                "2100-03-01 d060 F1 2100-W09 x3-w1 12am",
+            ),
+            (
+                "0000-02-29T00:00:00Z",
+                "0000-02-29 d060 F2 0000-W09 x3-w1 12am",
+            ),
+        ];
+        let pic = "[Y0001]-[M01]-[D01] d[d001] F[F1] [X0001]-W[W01] x[x1]-w[w1] [h1][P]";
+        for (iso, expected) in cases {
+            let millis = to_millis(iso, None).unwrap().unwrap();
+            assert_eq!(utc_format(millis as f64, Some(pic)), expected, "for {iso}");
         }
-    } else if am_pm == "pm" {
-        if hour != 12 {
-            hour += 12;
+        assert_eq!(
+            utc_format(-62_288_352_000_000.0, Some("[Y]-[M01]-[D01] d[d001]")),
+            "-4-02-29 d060"
+        );
+        assert_eq!(
+            utc_format(-65_317_795_200_000.0, Some("[Y]-[M01]-[D01] d[d001]")),
+            "-100-03-01 d060"
+        );
+    }
+
+    #[test]
+    fn parses_timezone_offsets_at_boundaries() {
+        for (zone, expected) in [
+            ("+0000", "1970-01-01T00:00:00.000Z"),
+            ("-0000", "1970-01-01T00:00:00.000Z"),
+            ("0000", "1970-01-01T00:00:00.000Z"),
+            ("+0530", "1970-01-01T05:30:00.000+05:30"),
+            ("-0530", "1969-12-31T18:30:00.000-05:30"),
+            ("+1440", "1970-01-01T14:40:00.000+14:40"),
+            ("-1440", "1969-12-31T09:20:00.000-14:40"),
+            ("+2359", "1970-01-01T23:59:00.000+23:59"),
+            ("-2359", "1969-12-31T00:01:00.000-23:59"),
+            ("+0099", "1970-01-01T01:39:00.000+01:39"),
+        ] {
+            let offset = parse_timezone_offset(zone);
+            assert!(offset.is_some(), "expected {zone} to be valid");
+            assert_eq!(
+                format_date(0.0, None, offset).unwrap(),
+                expected,
+                "for {zone}"
+            );
         }
-    } else {
-        return None;
-    }
-
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
-    Some(NaiveDateTime::new(date, time))
-}
-
-fn parse_ordinal_date(date_str: &str) -> Option<NaiveDateTime> {
-    // Split the input based on the '-' separator
-    let parts: Vec<&str> = date_str.split('-').collect();
-
-    // Ensure we have exactly two parts: the year and the day of the year
-    if parts.len() != 2 {
-        return None;
-    }
-
-    // Parse the year (e.g., "2018")
-    let year: i32 = parts[0].parse().ok()?;
-
-    // Parse the day of the year (ordinal date, e.g., "094")
-    let ordinal_day: u32 = parts[1].parse().ok()?;
-
-    // Use from_yo_opt to create the date from the year and ordinal day
-    let date = NaiveDate::from_yo_opt(year, ordinal_day)?;
-
-    // Use 00:00:00 for the time portion
-    let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-
-    Some(NaiveDateTime::new(date, time))
-}
-
-fn parse_custom_date_with_weekday(date_str: &str) -> Option<NaiveDateTime> {
-    // Example input: "Wednesday, 14th November 2018"
-    let parts: Vec<&str> = date_str
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|&x| !x.is_empty())
-        .collect();
-
-    // Ensure we have 4 parts: "Wednesday", "14th", "November", "2018"
-    if parts.len() != 4 {
-        return None;
-    }
-
-    // Parse the ordinal day (e.g., "14th" -> 14)
-    let day_str = parts[1].trim_end_matches(|c: char| c.is_alphabetic());
-    let day: u32 = day_str.parse().ok()?;
-
-    // Parse the full month name (e.g., "November")
-    let month = match parts[2].to_lowercase().as_str() {
-        "january" => 1,
-        "february" => 2,
-        "march" => 3,
-        "april" => 4,
-        "may" => 5,
-        "june" => 6,
-        "july" => 7,
-        "august" => 8,
-        "september" => 9,
-        "october" => 10,
-        "november" => 11,
-        "december" => 12,
-        _ => return None, // Invalid month name
-    };
-
-    // Parse the year (e.g., "2018")
-    let year: i32 = parts[3].parse().ok()?;
-
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-    Some(NaiveDateTime::new(date, time))
-}
-
-fn parse_custom_date_with_weekday_and_ordinal(date_str: &str) -> Option<NaiveDateTime> {
-    // Example input: "Mon, Twelfth November 2018"
-    let parts: Vec<&str> = date_str
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|&x| !x.is_empty())
-        .collect();
-
-    // Ensure we have 4 parts: "Mon", "Twelfth", "November", "2018"
-    if parts.len() != 4 {
-        return None;
-    }
-
-    // Parse the ordinal day in words (e.g., "Twelfth")
-    let day = words_to_number(parts[1])? as u32;
-
-    // Parse the full month name (e.g., "November")
-    let month = match parts[2].to_lowercase().as_str() {
-        "january" => 1,
-        "february" => 2,
-        "march" => 3,
-        "april" => 4,
-        "may" => 5,
-        "june" => 6,
-        "july" => 7,
-        "august" => 8,
-        "september" => 9,
-        "october" => 10,
-        "november" => 11,
-        "december" => 12,
-        _ => return None, // Invalid month name
-    };
-
-    // Parse the year (e.g., "2018")
-    let year: i32 = parts[3].parse().ok()?;
-
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
-    let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-    Some(NaiveDateTime::new(date, time))
-}
-
-fn parse_ordinal_day_of_year(date_str: &str) -> Option<NaiveDateTime> {
-    // Example input: "three hundred and sixty-fifth day of 2018"
-    let parts: Vec<&str> = date_str.split_whitespace().collect();
-
-    // The input should follow the format: "[ordinal] day of [year]"
-    if parts.len() < 5 {
-        return None;
-    }
-
-    // Combine the first 3+ parts into the ordinal word (e.g., "three hundred and sixty-fifth")
-    let ordinal_day_words = parts[..(parts.len() - 3)].join(" ");
-
-    // Convert the ordinal day in words to a number
-    let day_of_year = words_to_number(&ordinal_day_words)? as u32;
-
-    // Parse the year (e.g., "2018")
-    let year: i32 = parts.last()?.parse().ok()?;
-
-    let parsed_date = NaiveDate::from_yo_opt(year, day_of_year)?;
-    let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-    Some(NaiveDateTime::new(parsed_date, time))
-}
-
-fn parse_ordinal_date_with_dashes(date_str: &str) -> Option<NaiveDateTime> {
-    // Example input: "2018--180"
-    let parts: Vec<&str> = date_str.split("--").collect();
-
-    // Ensure we have exactly two parts: the year and the day of the year
-    if parts.len() != 2 {
-        return None;
-    }
-
-    // Parse the year (e.g., "2018")
-    let year: i32 = parts[0].parse().ok()?;
-
-    // Parse the ordinal day of the year (e.g., "180")
-    let ordinal_day: u32 = parts[1].parse().ok()?;
-
-    // Use from_yo_opt to create the date from the year and ordinal day
-    let date = NaiveDate::from_yo_opt(year, ordinal_day)?;
-
-    // Use 00:00:00 for the time portion
-    let time = NaiveTime::from_hms_opt(0, 0, 0)?;
-
-    Some(NaiveDateTime::new(date, time))
-}
-
-fn parse_iso8601_date(date_str: &str) -> Option<i64> {
-    if let Ok(datetime) = DateTime::parse_from_rfc3339(date_str) {
-        Some(datetime.timestamp_millis())
-    } else {
-        None
-    }
-}
-
-fn parse_iso8601_with_timezone(date_str: &str) -> Option<i64> {
-    // Normalize the timezone format from "+0000" to "+00:00"
-    let normalized_str = if date_str.ends_with("+0000") {
-        date_str.replace("+0000", "+00:00")
-    } else {
-        date_str.to_string()
-    };
-
-    if let Ok(datetime) = DateTime::parse_from_rfc3339(&normalized_str) {
-        // Convert the parsed datetime to milliseconds since the Unix Epoch
-        Some(datetime.timestamp_millis())
-    } else {
-        None
-    }
-}
-
-fn parse_date_only(date_str: &str) -> Option<i64> {
-    if let Ok(naive_date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
-        if let Some(naive_datetime) = naive_date.and_hms_opt(0, 0, 0) {
-            return Some(Utc.from_utc_datetime(&naive_datetime).timestamp_millis());
+        for invalid in [
+            "+2400", "-2400", "+2360", "-2360", "abc", "+500", "+05:00", "",
+        ] {
+            assert!(
+                parse_timezone_offset(invalid).is_none(),
+                "expected {invalid} to be invalid"
+            );
         }
     }
-    None
-}
 
-fn parse_year_only(date_str: &str) -> Option<i64> {
-    // Try parsing the string as a year (e.g., "2018")
-    if let Ok(year) = date_str.parse::<i32>() {
-        // Create a NaiveDate for January 1st of the given year
-        if let Some(naive_date) = NaiveDate::from_ymd_opt(year, 1, 1) {
-            // Set the time to 00:00:00
-            if let Some(naive_datetime) = naive_date.and_hms_opt(0, 0, 0) {
-                return Some(Utc.from_utc_datetime(&naive_datetime).timestamp_millis());
-            }
+    #[test]
+    fn parses_iso_timestamps_and_rejects_invalid_inputs() {
+        let valid = [
+            ("1970", 0),
+            ("0000", -62_167_219_200_000),
+            ("2018", 1_514_764_800_000),
+            ("2018-02", 1_517_443_200_000),
+            ("2017-10-30", 1_509_321_600_000),
+            ("2020-02-29", 1_582_934_400_000),
+            ("2000-02-29", 951_782_400_000),
+            ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01T00:00:00z", 0),
+            ("1970-01-01T00:00:00", 0),
+            ("1970-01-01T00:00:00.1Z", 100),
+            ("1970-01-01T00:00:00.12Z", 120),
+            ("1970-01-01T00:00:00.123Z", 123),
+            ("1970-01-01T00:00:00.123456789Z", 123),
+            ("1970-01-01T00:00:00.1234567899Z", 123),
+            ("1970-01-01T00:00:00.5", 500),
+            ("2018-02-01T09:42:13.123+0000", 1_517_478_133_123),
+            ("2018-02-01T09:42:13.123-05:30", 1_517_497_933_123),
+            ("2018-02-01T09:42:13.123+0530", 1_517_458_333_123),
+            ("2018-02-01T09:42:13-00:00", 1_517_478_133_000),
+        ];
+        for (input, expected) in valid {
+            assert_eq!(
+                to_millis(input, None).unwrap(),
+                Some(expected),
+                "for {input}"
+            );
+        }
+
+        let invalid = [
+            "foo",
+            "+001",
+            "-001",
+            "2018-00",
+            "2018-13",
+            "2018-02-29",
+            "2018-02/01",
+            "1900-02-29",
+            "2018-02-01t00:00:00Z",
+            "2018-02-01 00:00:00Z",
+            "2018-02-01T00:00-00Z",
+            "2018-02-01T24:00:00Z",
+            "2018-02-01T00:60:00Z",
+            "2018-02-01T00:00:61Z",
+            "2018-02-01T00:00:00.",
+            "2018-02-01T00:00:00+24:00",
+            "2018-02-01T00:00:00+00:60",
+            "2018-02-01T00:00:00+05",
+            "2018-02-01T00:00",
+        ];
+        for input in invalid {
+            assert!(
+                matches!(to_millis(input, None), Err(Error::D3110InvalidTimestamp(_))),
+                "expected D3110 for {input}"
+            );
         }
     }
-    None
-}
 
-fn parse_ymd_date(timestamp_str: &str) -> Option<i64> {
-    // Split the input timestamp by the '-' separator
-    let parts: Vec<&str> = timestamp_str.split('-').collect();
-    if parts.len() != 3 {
-        return None; // Ensure the date format has exactly 3 parts (year, month, day)
+    #[test]
+    fn parses_picture_edge_cases() {
+        assert_eq!(to_millis("70-01-01", Some("[Y]-[M]-[D]")).unwrap(), Some(0));
+        assert_eq!(
+            to_millis("00-01-01", Some("[Y]-[M]-[D]")).unwrap(),
+            Some(-2_208_988_800_000)
+        );
+        assert_eq!(
+            to_millis("2020-001", Some("[Y]-[d]")).unwrap(),
+            Some(1_577_836_800_000)
+        );
+        assert_eq!(
+            to_millis("2020-366", Some("[Y]-[d]")).unwrap(),
+            Some(1_609_372_800_000)
+        );
+        assert_eq!(to_millis("2019-366", Some("[Y]-[d]")).unwrap(), None);
+        assert_eq!(to_millis("2020-000", Some("[Y]-[d]")).unwrap(), None);
+        assert_eq!(to_millis("2018-02-29", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(to_millis("2018-00-01", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(to_millis("2018-13-01", Some("[Y]-[M]-[D]")).unwrap(), None);
+        assert_eq!(
+            to_millis("2018-01-01 24:00", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
+            None
+        );
+        assert_eq!(
+            to_millis("2018-01-01 00:60", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
+            None
+        );
+        assert_eq!(
+            to_millis("2018-01-01 00:00:60", Some("[Y]-[M]-[D] [H]:[m]:[s]")).unwrap(),
+            None
+        );
     }
 
-    let year: i32 = parts[0].parse().ok()?;
-    let month: u32 = parts[1].parse().ok()?;
-    let day: u32 = parts[2].parse().ok()?;
-
-    if let Some(naive_date) = NaiveDate::from_ymd_opt(year, month, day) {
-        // Set the time to 00:00:00 (midnight)
-        if let Some(naive_datetime) = naive_date.and_hms_opt(0, 0, 0) {
-            return Some(Utc.from_utc_datetime(&naive_datetime).timestamp_millis());
-        }
+    #[test]
+    fn system_time_before_unix_epoch_is_negative() {
+        use std::time::Duration;
+        assert_eq!(system_time_to_millis(UNIX_EPOCH), 0);
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH + Duration::from_millis(1234)),
+            1234
+        );
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH - Duration::from_millis(1234)),
+            -1234
+        );
+        assert_eq!(
+            system_time_to_millis(UNIX_EPOCH - Duration::from_nanos(1)),
+            -1
+        );
     }
-    None
 }

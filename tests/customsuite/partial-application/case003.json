@@ -1,0 +1,6 @@
+{
+  "comment": "function call with predicate in tail position is not turned into a thunk",
+  "expr": "($f := function() { [10, 20, 30] }; $g := function() { $f()[1] }; $g())",
+  "bindings": {},
+  "result": 20
+}

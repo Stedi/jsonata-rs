@@ -1,0 +1,74 @@
+[
+  {
+    "comment": "reduce over array of strings without init does not duplicate first element",
+    "expr": "$reduce([\"a\", \"b\", \"c\"], function($acc, $v) { $acc & $v })",
+    "result": "abc"
+  },
+  {
+    "comment": "reduce passes actual index starting at 1 and array without init",
+    "expr": "$reduce([10, 20, 30], function($acc, $v, $i, $arr) { $string($acc) & \":\" & $i & \"/\" & $count($arr) })",
+    "result": "10:1/3:2/3"
+  },
+  {
+    "comment": "reduce passes index starting at 0 with init",
+    "expr": "$reduce([10, 20, 30], function($acc, $v, $i) { $acc & \":\" & $i }, \"start\")",
+    "result": "start:0:1:2"
+  },
+  {
+    "comment": "reduce scalar input with init invokes callback",
+    "expr": "$reduce(5, function($a, $b) { $a + $b }, 10)",
+    "result": 15
+  },
+  {
+    "comment": "reduce non-array object without init returns object",
+    "expr": "$reduce({\"a\": 1}, function($a, $b) { $a })",
+    "result": {
+      "a": 1
+    }
+  },
+  {
+    "comment": "reduce treats explicit undefined init as omitted",
+    "expr": "$reduce([1, 2], function($a, $b) { $a + $b }, missing)",
+    "result": 3
+  },
+  {
+    "comment": "reduce empty array without init returns undefined",
+    "expr": "$reduce([], function($a, $b) { $a + $b })",
+    "undefinedResult": true
+  },
+  {
+    "comment": "reduce undefined input returns undefined even with init",
+    "expr": "$reduce(missing, function($a, $b) { $a }, 10)",
+    "undefinedResult": true
+  },
+  {
+    "comment": "reduce respects 2-arity built-in callback",
+    "expr": "$reduce([2, 3], $power)",
+    "result": 8
+  },
+  {
+    "comment": "reduce evaluates tail-call thunks returned by callback",
+    "expr": "$reduce([1, 2, 3], function($acc, $v) { $sum([$acc, $v]) })",
+    "result": 6
+  },
+  {
+    "comment": "reduce propagates errors thrown inside callback",
+    "expr": "$reduce([1, 2], function($a, $b) { $error(\"boom\") })",
+    "code": "D3137"
+  },
+  {
+    "comment": "reduce validates second argument is a function on scalar input",
+    "expr": "$reduce(5, \"bad\")",
+    "code": "T0410"
+  },
+  {
+    "comment": "reduce validates second argument is a function on undefined input",
+    "expr": "$reduce(missing, \"bad\")",
+    "code": "T0410"
+  },
+  {
+    "comment": "reduce with 0 arguments fails with T0410",
+    "expr": "$reduce()",
+    "code": "T0410"
+  }
+]

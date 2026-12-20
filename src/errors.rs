@@ -16,6 +16,7 @@ pub enum Error {
     S0202UnexpectedToken(usize, String, String),
     S0204UnknownOperator(usize, String),
     S0203ExpectedTokenBeforeEnd(usize, String),
+    S0207UnexpectedEnd(usize),
     S0208InvalidFunctionParam(usize, String),
     S0209InvalidPredicate(usize),
     S0210MultipleGroupBy(usize),
@@ -25,6 +26,7 @@ pub enum Error {
     S0214ExpectedVarRight(usize, String),
     S0215BindingAfterPredicates(usize),
     S0216BindingAfterSort(usize),
+    S0217InvalidParent(usize),
     S0301EmptyRegex(usize),
     S0302UnterminatedRegex(usize),
     // This variant is not present in the JS implementation
@@ -46,6 +48,7 @@ pub enum Error {
     D3012InvalidReplacementType(usize),
     D3020NegativeLimit(usize),
     D3030NonNumericCast(usize, String),
+    D3040NegativeLimit(usize),
     D3050SecondArguement(String),
     D3060SqrtNegative(usize, String),
     D3061PowUnrepresentable(usize, String, String),
@@ -64,12 +67,19 @@ pub enum Error {
     D3091FractionOptionalFollowedByDigit(usize),
     D3092PercentWithExponent(usize),
     D3093InvalidExponentDigits(usize),
+    D3100InvalidRadix(usize, f64),
     D3120EvalSyntaxError(usize, String),
     D3121EvalDynamicError(usize, String),
     D3141Assert(String),
     D3137Error(String),
     D3138Error(String),
     D3139Error(String),
+    D3110InvalidTimestamp(String),
+    D3130UnsupportedSequence(String),
+    D3131MixedDigitFamilies,
+    D3132UnknownComponent(String),
+    D3136MissingDateComponents,
+    D3142WidthExceeded(String),
     D3133PictureStringNameModifierError(String),
     D3134TooManyTzDigits(String),
     D3135PictureStringNoClosingBracketError(String),
@@ -81,6 +91,9 @@ pub enum Error {
     T1003NonStringKey(usize, String),
     T1005InvokedNonFunctionSuggest(usize, String),
     T1006InvokedNonFunction(usize),
+    T1007PartialNonFunctionSuggest(usize, String),
+    T1008PartialNonFunction(usize),
+    T1010InvalidMatcher(usize, String),
     T2001LeftSideNotNumber(usize, String),
     T2002RightSideNotNumber(usize, String),
     T2003LeftSideNotInteger(usize),
@@ -100,6 +113,9 @@ pub enum Error {
 
     // Features of JSONata this implementation does not support
     U2000PartialApplicationUnsupported(usize),
+
+    // Input parsing errors
+    InvalidJson(String),
 }
 
 impl error::Error for Error {}
@@ -132,6 +148,7 @@ impl Error {
             Error::S0202UnexpectedToken(..) => "S0202",
             Error::S0203ExpectedTokenBeforeEnd(..) => "S0203",
             Error::S0204UnknownOperator(..) => "S0204",
+            Error::S0207UnexpectedEnd(..) => "S0207",
             Error::S0208InvalidFunctionParam(..) => "S0208",
             Error::S0209InvalidPredicate(..) => "S0209",
             Error::S0210MultipleGroupBy(..) => "S0210",
@@ -141,6 +158,7 @@ impl Error {
             Error::S0214ExpectedVarRight(..) => "S0214",
             Error::S0215BindingAfterPredicates(..) => "S0215",
             Error::S0216BindingAfterSort(..) => "S0216",
+            Error::S0217InvalidParent(..) => "S0217",
             Error::S0301EmptyRegex(..) => "S0301",
             Error::S0302UnterminatedRegex(..) => "S0302",
             Error::S0303InvalidRegex(..) => "S0303",
@@ -161,6 +179,7 @@ impl Error {
             Error::D3012InvalidReplacementType(..) => "D3012",
             Error::D3020NegativeLimit(..) => "D3020",
             Error::D3030NonNumericCast(..) => "D3030",
+            Error::D3040NegativeLimit(..) => "D3040",
             Error::D3050SecondArguement(..) => "D3050",
             Error::D3060SqrtNegative(..) => "D3060",
             Error::D3061PowUnrepresentable(..) => "D3061",
@@ -179,8 +198,15 @@ impl Error {
             Error::D3091FractionOptionalFollowedByDigit(..) => "D3091",
             Error::D3092PercentWithExponent(..) => "D3092",
             Error::D3093InvalidExponentDigits(..) => "D3093",
+            Error::D3100InvalidRadix(..) => "D3100",
+            Error::D3110InvalidTimestamp(..) => "D3110",
             Error::D3120EvalSyntaxError(..) => "D3120",
             Error::D3121EvalDynamicError(..) => "D3121",
+            Error::D3130UnsupportedSequence(..) => "D3130",
+            Error::D3131MixedDigitFamilies => "D3131",
+            Error::D3132UnknownComponent(..) => "D3132",
+            Error::D3136MissingDateComponents => "D3136",
+            Error::D3142WidthExceeded(..) => "D3142",
             Error::D3133PictureStringNameModifierError(..) => "D3133",
             Error::D3134TooManyTzDigits(..) => "D3134",
             Error::D3135PictureStringNoClosingBracketError(..) => "D3135",
@@ -196,6 +222,9 @@ impl Error {
             Error::T1003NonStringKey(..) => "T1003",
             Error::T1005InvokedNonFunctionSuggest(..) => "T1005",
             Error::T1006InvokedNonFunction(..) => "T1006",
+            Error::T1007PartialNonFunctionSuggest(..) => "T1007",
+            Error::T1008PartialNonFunction(..) => "T1008",
+            Error::T1010InvalidMatcher(..) => "T1010",
             Error::T2001LeftSideNotNumber(..) => "T2001",
             Error::T2002RightSideNotNumber(..) => "T2002",
             Error::T2003LeftSideNotInteger(..) => "T2003",
@@ -214,6 +243,9 @@ impl Error {
             Error::U1001Timeout => "U1001",
 
             Error::U2000PartialApplicationUnsupported(..) => "U2000",
+
+            // Input parsing errors
+            Error::InvalidJson(..) => "InvalidJson",
         }
     }
 }
@@ -222,6 +254,10 @@ impl fmt::Display for Error {
     #[allow(clippy::many_single_char_names)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use Error::*;
+
+        if let InvalidJson(ref msg) = *self {
+            return write!(f, "Invalid JSON input: {}", msg);
+        }
 
         write!(f, "{} @ ", self.code())?;
 
@@ -249,6 +285,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: Expected `{}` before end of expression", p, t),
             S0204UnknownOperator(ref p, ref t) =>
                 write!(f, "{}: Unknown operator: `{}`", p, t),
+            S0207UnexpectedEnd(ref p) =>
+                write!(f, "{}: Unexpected end of expression", p),
             S0208InvalidFunctionParam(ref p, ref k) =>
                 write!(f, "{}: Parameter `{}` of function definition must be a variable name (start with $)", p, k),
             S0209InvalidPredicate(ref p) =>
@@ -267,6 +305,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: A context variable binding must precede any predicates on a step", p),
             S0216BindingAfterSort(ref p) =>
                 write!(f, "{}: A context variable binding must precede the 'order-by' clause on a step", p),
+            S0217InvalidParent(ref p) =>
+                write!(f, "{}: The object representing the 'parent' cannot be derived from this expression", p),
             S0301EmptyRegex(ref p) =>
                 write!(f, "{}: Empty regular expressions are not allowed", p),
             S0302UnterminatedRegex(ref p) =>
@@ -304,6 +344,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: Third argument of split function must evaluate to a positive number", p),
             D3030NonNumericCast(ref p, ref n) =>
                 write!(f, "{}: Unable to cast value to a number: {}", p, n),
+            D3040NegativeLimit(p) =>
+                write!(f, "{p}: Third argument of match function must evaluate to a positive number"),
             D3050SecondArguement(ref p) =>
                 write!(f, "{}: The second argument of reduce function must be a function with at least two arguments", p),
             D3060SqrtNegative(ref p, ref n) =>
@@ -340,12 +382,20 @@ impl fmt::Display for Error {
                 write!(f, "{}: A sub-picture that contains a 'percent' or 'per-mille' character must not contain a character treated as an 'exponent-separator'", p),
             D3093InvalidExponentDigits(ref p) =>
                 write!(f, "{}: The exponent part of the sub-picture must comprise only of one or more characters that are members of the 'decimal digit family'", p),
+            D3100InvalidRadix(ref p, ref v) =>
+                write!(f, "{}: The radix of the formatBase function must be between 2 and 36.  It was given {}", p, v),
+            D3110InvalidTimestamp(ref m) => write!(f, "The argument of the toMillis function must be an ISO 8601 formatted timestamp. Given {}", m),
             D3120EvalSyntaxError(ref p, ref v) =>
                 write!(f, "{}: Syntax error in expression passed to function eval: {}", p, v),
             D3121EvalDynamicError(ref p, ref v) =>
                 write!(f, "{}: Dynamic error evaluating the expression passed to function eval: {}", p, v),
+            D3130UnsupportedSequence(ref m) => write!(f, "Formatting or parsing an integer as a sequence starting with {} is not supported by this implementation", m),
+            D3131MixedDigitFamilies => write!(f, "In a decimal digit pattern, all digits must be from the same decimal group"),
+            D3132UnknownComponent(ref m) => write!(f, "Unknown component specifier {} in date/time picture string", m),
+            D3136MissingDateComponents => write!(f, "The date/time picture string is missing specifiers required to parse the timestamp"),
+            D3142WidthExceeded(ref m) => write!(f, "A width modifier in a date/time picture string cannot be greater than 100: {}", m),
             D3133PictureStringNameModifierError(ref m) =>
-                write!(f, "{}: The 'name' modifier can only be applied to months and days in the date/time picture string, not Y", m),
+                write!(f, "The 'name' modifier can only be applied to months and days in the date/time picture string, not {}", m),
             D3134TooManyTzDigits(ref m) =>
                 write!(f, "{}: The timezone integer format specifier cannot have more than four digits", m),
             D3135PictureStringNoClosingBracketError(ref m) =>
@@ -371,6 +421,12 @@ impl fmt::Display for Error {
                 write!(f, "{}: Attempted to invoke a non-function. Did you mean ${}?", p, t),
             T1006InvokedNonFunction(ref p) =>
                 write!(f, "{}: Attempted to invoke a non-function", p),
+            T1007PartialNonFunctionSuggest(ref p, ref t) =>
+                write!(f, "{}: Attempted to partially apply a non-function. Did you mean ${}?", p, t),
+            T1008PartialNonFunction(ref p) =>
+                write!(f, "{}: Attempted to partially apply a non-function", p),
+            T1010InvalidMatcher(ref p, ref t) =>
+                write!(f, "{}: The matcher function argument passed to function {} does not return the correct object structure", p, t),
             T2001LeftSideNotNumber(ref p, ref o) =>
                 write!( f, "{}: The left side of the `{}` operator must evaluate to a number", p, o),
             T2002RightSideNotNumber(ref p, ref o) =>
@@ -403,6 +459,7 @@ impl fmt::Display for Error {
 
             U2000PartialApplicationUnsupported(ref p) =>
                 write!(f, "{p}: Partial function application is not supported"),
+            InvalidJson(..) => unreachable!(),
         }
     }
 }
@@ -431,7 +488,6 @@ impl fmt::Display for Error {
 // "D3011": "Fourth argument of replace function must evaluate to a positive number",
 // "D3012": "Attempted to replace a matched string with a non-string value",
 // "D3020": "Third argument of split function must evaluate to a positive number",
-// "D3040": "Third argument of match function must evaluate to a positive number",
 // "D3050": "The second argument of reduce function must be a function with at least two arguments",
 // "D3080": "The picture string must only contain a maximum of two sub-pictures",
 // "D3081": "The sub-picture must not contain more than one instance of the 'decimal-separator' character",
@@ -448,16 +504,11 @@ impl fmt::Display for Error {
 // "D3092": "A sub-picture that contains a 'percent' or 'per-mille' character must not contain a character treated as an 'exponent-separator'",
 // "D3093": "The exponent part of the sub-picture must comprise only of one or more characters that are members of the 'decimal digit family'",
 // "D3100": "The radix of the formatBase function must be between 2 and 36.  It was given {{value}}",
-// "D3110": "The argument of the toMillis function must be an ISO 8601 formatted timestamp. Given {{value}}",
 // "D3120": "Syntax error in expression passed to function eval: {{value}}",
 // "D3121": "Dynamic error evaluating the expression passed to function eval: {{value}}",
-// "D3130": "Formatting or parsing an integer as a sequence starting with {{value}} is not supported by this implementation",
-// "D3131": "In a decimal digit pattern, all digits must be from the same decimal group",
-// "D3132": "Unknown component specifier {{value}} in date/time picture string",
 // "D3133": "The 'name' modifier can only be applied to months and days in the date/time picture string, not {{value}}",
 // "D3134": "The timezone integer format specifier cannot have more than four digits",
 // "D3135": "No matching closing bracket ']' in date/time picture string",
-// "D3136": "The date/time picture string is missing specifiers required to parse the timestamp",
 // "D3138": "The $single() function expected exactly 1 matching result.  Instead it matched more.",
 // "D3139": "The $single() function expected exactly 1 matching result.  Instead it matched 0.",
 // "D3140": "Malformed URL passed to ${{{functionName}}}(): {{value}}",

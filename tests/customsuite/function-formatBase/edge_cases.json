@@ -1,0 +1,29 @@
+[
+    {
+        "expr": "$formatBase(100, undefined)",
+        "data": null,
+        "result": "100"
+    },
+    {
+        "expr": "$formatBase(0, 16)",
+        "data": null,
+        "result": "0"
+    },
+    {
+        "expr": "$formatBase(-0, 16)",
+        "data": null,
+        "result": "0"
+    },
+    {
+        "expr": "$spread()",
+        "data": [{"a": 1, "b": 2}],
+        "result": [{"a": 1}, {"b": 2}],
+        "unordered": true
+    },
+    {
+        "expr": "$spread()",
+        "data": {"a": 1, "b": 2},
+        "result": [{"a": 1}, {"b": 2}],
+        "unordered": true
+    }
+]

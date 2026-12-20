@@ -87,7 +87,7 @@ pub enum AstKind {
     Block(Vec<Ast>),
     Wildcard,
     Descendent,
-    Parent,
+    Parent(Option<String>),
     Function {
         name: String,
         proc: Box<Ast>,
@@ -150,6 +150,8 @@ pub struct Ast {
 
     // A variable to bind the context of a step to
     pub focus: Option<String>,
+
+    pub ancestor: Option<String>,
 }
 
 impl Default for Ast {
@@ -172,6 +174,7 @@ impl Ast {
             tuple: false,
             index: None,
             focus: None,
+            ancestor: None,
         }
     }
 }

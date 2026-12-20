@@ -18,9 +18,9 @@ bumpalo = { version = "3.16.0", features = [
     "boxed",
     "allocator-api2",
 ] }
-chrono = "0.4.38"
 clap = { version = "4.5.4", features = ["derive"] }
 hashbrown = "0.17.1"
+jiter = { version = "0.21.0", default-features = false }
 rand = "0.10.0"
 regress = "0.12.0"
 serde_json = "1.0.117"
@@ -32,3 +32,6 @@ glob = "0.3"
 [dev-dependencies]
 regress = "=0.12.0"
 test-case = "=3.4.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+stateright = "=0.31.0"
