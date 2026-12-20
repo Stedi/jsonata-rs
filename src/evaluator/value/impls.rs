@@ -114,6 +114,7 @@ impl std::fmt::Debug for Value<'_> {
             Self::Lambda { .. } => write!(f, "<lambda>"),
             Self::NativeFn { .. } => write!(f, "<nativefn>"),
             Self::Transformer { .. } => write!(f, "<transformer>"),
+            Self::RegexNext { .. } => write!(f, "<regex-next>"),
             Self::Range(r) => write!(f, "<range({},{})>", r.start(), r.end()),
         }
     }
@@ -163,7 +164,7 @@ impl Hash for Value<'_> {
             }
             Value::Lambda { .. } => generate_random_hash(state),
             Value::NativeFn { name, .. } => name.hash(state),
-            Value::Transformer { .. } => generate_random_hash(state),
+            Value::Transformer { .. } | Value::RegexNext { .. } => generate_random_hash(state),
         }
     }
 }
@@ -299,5 +300,28 @@ mod tests {
         neg_zero_arr.push(Value::number(&arena, -0.0));
         assert_eq!(zero_range, neg_zero_arr);
         assert_eq!(hash_of(zero_range), hash_of(neg_zero_arr));
+    }
+
+    #[test]
+    fn hash_distinguishes_values_and_is_consistent_for_equal_values() {
+        let arena = Bump::new();
+        assert_eq!(
+            hash_of(Value::number(&arena, 1.0)),
+            hash_of(Value::number(&arena, 1.0))
+        );
+        assert_ne!(
+            hash_of(Value::number(&arena, 1.0)),
+            hash_of(Value::number(&arena, 2.0))
+        );
+        assert_ne!(
+            hash_of(Value::string(&arena, "a")),
+            hash_of(Value::string(&arena, "b"))
+        );
+        assert_eq!(format!("{:?}", Value::number(&arena, 1.0)), "1.0");
+        let next_fn = crate::JsonAta::new(r#"(/a/("abac")).next"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(format!("{:?}", next_fn), "<regex-next>");
     }
 }

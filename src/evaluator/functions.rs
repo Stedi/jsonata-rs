@@ -1,15 +1,11 @@
 use base64::Engine;
-use hashbrown::{DefaultHashBuilder, HashMap};
 use rand::RngExt;
-use regress::{Range, Regex};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::datetime;
-use crate::evaluator::RegexLiteral;
 
-use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
@@ -21,7 +17,8 @@ use super::value::{ArrayFlags, Value};
 use super::Evaluator;
 
 mod arguments;
-use arguments::{MatchPattern, Pattern};
+mod matcher;
+use arguments::Pattern;
 
 macro_rules! min_args {
     ($context:ident, $args:ident, $min:literal) => {
@@ -92,8 +89,10 @@ macro_rules! assert_array_of_type {
 }
 
 mod format_number;
+mod integer_picture;
 
 pub use format_number::fn_format_number;
+pub use integer_picture::{fn_format_integer, fn_parse_integer};
 
 #[derive(Clone)]
 pub struct FunctionContext<'a, 'e> {
@@ -103,6 +102,81 @@ pub struct FunctionContext<'a, 'e> {
     pub frame: Frame<'a>,
     pub evaluator: &'e Evaluator<'a>,
     pub arena: &'a Bump,
+}
+
+pub(crate) type NativeFn<'a> =
+    fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>;
+
+pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, NativeFn<'a>)> {
+    Some(match name {
+        "abs" => ("abs", 1, fn_abs),
+        "append" => ("append", 2, fn_append),
+        "assert" => ("assert", 2, fn_assert),
+        "average" => ("average", 1, fn_average),
+        "base64decode" => ("base64decode", 1, fn_base64_decode),
+        "base64encode" => ("base64encode", 1, fn_base64_encode),
+        "boolean" => ("boolean", 1, fn_boolean),
+        "ceil" => ("ceil", 1, fn_ceil),
+        "clone" => ("clone", 1, fn_clone),
+        "contains" => ("contains", 2, fn_contains),
+        "count" => ("count", 1, fn_count),
+        "decodeUrl" => ("decodeUrl", 1, fn_decode_url),
+        "decodeUrlComponent" => ("decodeUrlComponent", 1, fn_decode_url_component),
+        "distinct" => ("distinct", 1, fn_distinct),
+        "each" => ("each", 2, fn_each),
+        "encodeUrl" => ("encodeUrl", 1, fn_encode_url),
+        "encodeUrlComponent" => ("encodeUrlComponent", 1, fn_encode_url_component),
+        "error" => ("error", 1, fn_error),
+        "eval" => ("eval", 2, fn_eval),
+        "exists" => ("exists", 1, fn_exists),
+        "fromMillis" => ("fromMillis", 3, from_millis),
+        "toMillis" => ("toMillis", 2, to_millis),
+        "single" => ("single", 2, single),
+        "filter" => ("filter", 2, fn_filter),
+        "floor" => ("floor", 1, fn_floor),
+        "formatBase" => ("formatBase", 2, fn_format_base),
+        "formatInteger" => ("formatInteger", 2, fn_format_integer),
+        "formatNumber" => ("formatNumber", 3, fn_format_number),
+        "join" => ("join", 2, fn_join),
+        "keys" => ("keys", 1, fn_keys),
+        "length" => ("length", 1, fn_length),
+        "lookup" => ("lookup", 2, fn_lookup),
+        "lowercase" => ("lowercase", 1, fn_lowercase),
+        "map" => ("map", 2, fn_map),
+        "match" => ("match", 2, fn_match),
+        "max" => ("max", 1, fn_max),
+        "merge" => ("merge", 1, fn_merge),
+        "min" => ("min", 1, fn_min),
+        "not" => ("not", 1, fn_not),
+        "now" => ("now", 2, fn_now),
+        "number" => ("number", 1, fn_number),
+        "pad" => ("pad", 2, fn_pad),
+        "parseInteger" => ("parseInteger", 2, fn_parse_integer),
+        "power" => ("power", 2, fn_power),
+        "random" => ("random", 0, fn_random),
+        "reduce" => ("reduce", 3, fn_reduce),
+        "replace" => ("replace", 4, fn_replace),
+        "reverse" => ("reverse", 1, fn_reverse),
+        "round" => ("round", 2, fn_round),
+        "shuffle" => ("shuffle", 1, fn_shuffle),
+        "sift" => ("sift", 2, fn_sift),
+        "sort" => ("sort", 2, fn_sort),
+        "split" => ("split", 3, fn_split),
+        "spread" => ("spread", 1, fn_spread),
+        "sqrt" => ("sqrt", 1, fn_sqrt),
+        "string" => ("string", 1, fn_string),
+        "substring" => ("substring", 3, fn_substring),
+        "substringBefore" => ("substringBefore", 2, fn_substring_before),
+        "substringAfter" => ("substringAfter", 2, fn_substring_after),
+        "sum" => ("sum", 1, fn_sum),
+        "trim" => ("trim", 1, fn_trim),
+        "type" => ("type", 1, fn_type),
+        "uppercase" => ("uppercase", 1, fn_uppercase),
+        "zip" => ("zip", 1, fn_zip),
+        "millis" => ("millis", 0, fn_millis),
+        "uuid" => ("uuid", 0, fn_uuid),
+        _ => return None,
+    })
 }
 
 #[allow(clippy::needless_lifetimes)]
@@ -214,9 +288,10 @@ pub fn fn_boolean<'a>(
             }
         },
         Value::Regex(_) => Value::bool(true),
-        Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => {
-            Value::bool(false)
-        }
+        Value::Lambda { .. }
+        | Value::NativeFn { .. }
+        | Value::Transformer { .. }
+        | Value::RegexNext { .. } => Value::bool(false),
         Value::Range(ref range) => Value::bool(range.len() != 1 || range.start() != 0),
     })
 }
@@ -236,7 +311,7 @@ pub fn fn_map<'a>(
 
     assert_arg!(func.is_function(), context, 2);
 
-    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+    let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::SEQUENCE);
 
     for (index, item) in arr.members().enumerate() {
         let mapped = context.apply_callback(
@@ -320,29 +395,31 @@ pub fn fn_keys<'a>(
         return Ok(Value::undefined());
     }
 
-    let mut keys = Vec::new();
-
     if obj.is_array() && obj.members().all(|member| member.is_object()) {
+        let mut keys: BumpVec<'a, &'a str> = BumpVec::new_in(context.arena);
         for sub_object in obj.members() {
             for (key, _) in sub_object.entries() {
-                // deduplicating keys from multiple objects
-                if !keys.iter().any(|item| item == key) {
-                    keys.push(key.to_string());
+                let key_str = key.as_str();
+                if !keys.contains(&key_str) {
+                    keys.push(key_str);
                 }
             }
         }
-    } else if obj.is_object() {
-        for (key, _) in obj.entries() {
-            keys.push(key.to_string());
+        let result = Value::array_with_capacity(context.arena, keys.len(), ArrayFlags::SEQUENCE);
+        for key in keys {
+            result.push(Value::string(context.arena, key));
         }
+        Ok(result)
+    } else if obj.is_object() {
+        let entries = obj.entries();
+        let result = Value::array_with_capacity(context.arena, entries.len(), ArrayFlags::SEQUENCE);
+        for (key, _) in entries {
+            result.push(Value::string(context.arena, key.as_str()));
+        }
+        Ok(result)
+    } else {
+        Ok(Value::array(context.arena, ArrayFlags::SEQUENCE))
     }
-
-    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
-    for key in keys {
-        result.push(Value::string(context.arena, &key));
-    }
-
-    Ok(result)
 }
 
 pub fn fn_merge<'a>(
@@ -481,7 +558,8 @@ pub fn fn_type<'a>(
         Value::Lambda { .. }
         | Value::NativeFn { .. }
         | Value::Transformer { .. }
-        | Value::Regex(_) => "function",
+        | Value::Regex(_)
+        | Value::RegexNext { .. } => "function",
     };
     Ok(Value::string(context.arena, name))
 }
@@ -586,8 +664,7 @@ pub fn fn_contains<'a>(
     Ok(Value::bool(match pattern {
         Pattern::Undefined => return Ok(Value::undefined()),
         Pattern::Text(token) => text.contains(token),
-        Pattern::Regex(regex) => regex.find(text).is_some(),
-        Pattern::Matcher(matcher) => !invoke_matcher(&context, matcher, text_input)?.is_undefined(),
+        Pattern::Matcher(matcher) => matcher.contains(&context, text_input, text)?,
     }))
 }
 
@@ -604,46 +681,17 @@ pub fn fn_replace<'a>(
     };
     let limit_value = limit.map(|n| n.ceil() as usize);
     let str_value = text.as_str();
-    let regex = match pattern {
-        Pattern::Undefined => return Ok(Value::undefined()),
-        Pattern::Text("") => return Err(Error::D3010EmptyPattern(context.char_index)),
-        _ if limit.is_some_and(|n| n < 0.0) => {
-            return Err(Error::D3011NegativeLimit(context.char_index))
-        }
-        Pattern::Regex(regex) => regex,
-        Pattern::Matcher(matcher) => {
-            if limit_value == Some(0) {
-                return Ok(text_input);
-            }
-            let matches = collect_matcher_matches(&context, matcher, text_input, limit_value)?;
-            let utf16_units: Vec<u16> = str_value.encode_utf16().collect();
-            let mut out = String::new();
-            let mut last_end = 0usize;
-            for m in matches {
-                let start = m.get_entry("start").as_f64() as usize;
-                let end = m.get_entry("end").as_f64() as usize;
-                let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
-                out.push_str(&String::from_utf16_lossy(slice));
-                match replacement_value {
-                    Value::String(replacement_str) => out.push_str(replacement_str.as_str()),
-                    func if func.is_function() => {
-                        let rep = context
-                            .trampoline_evaluate_value(context.evaluate_function(func, &[m])?)?;
-                        match rep {
-                            Value::String(ref s) => out.push_str(s.as_str()),
-                            _ => {
-                                return Err(Error::D3012InvalidReplacementType(context.char_index))
-                            }
-                        }
-                    }
-                    _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
-                }
-                last_end = end;
-            }
-            let tail = utf16_units.get(last_end..).unwrap_or(&[]);
-            out.push_str(&String::from_utf16_lossy(tail));
-            return Ok(Value::string(context.arena, &out));
-        }
+    match pattern {
+        Pattern::Undefined => Ok(Value::undefined()),
+        Pattern::Text("") => Err(Error::D3010EmptyPattern(context.char_index)),
+        _ if limit.is_some_and(|n| n < 0.0) => Err(Error::D3011NegativeLimit(context.char_index)),
+        Pattern::Matcher(matcher) => matcher.replace(
+            &context,
+            text_input,
+            str_value,
+            replacement_value,
+            limit_value,
+        ),
         Pattern::Text(pattern) => {
             let replacement = match replacement_value {
                 Value::String(s) => s.as_str(),
@@ -657,190 +705,9 @@ pub fn fn_replace<'a>(
                 Some(limit) => str_value.replacen(pattern, replacement, limit),
                 None => str_value.replace(pattern, replacement),
             };
-            return Ok(Value::string(context.arena, &result));
-        }
-    };
-
-    if limit_value == Some(0) {
-        return Ok(text_input);
-    }
-
-    let mut result = String::new();
-    let mut last_end = 0;
-    let mut utf16_pos = 0;
-    let mut utf16_byte = 0;
-
-    for (replacements, m) in regex.find_iter(str_value).enumerate() {
-        if let Some(limit) = limit_value {
-            if replacements >= limit {
-                break;
-            }
-        }
-
-        if m.range().is_empty() {
-            return Err(Error::D1004ZeroLengthMatch(context.char_index));
-        }
-
-        result.push_str(&str_value[last_end..m.start()]);
-
-        // Process replacement based on the replacement_value type
-        let replacement_text = match replacement_value {
-            func if func.is_function() => {
-                utf16_pos += str_value[utf16_byte..m.start()].encode_utf16().count();
-                let start = utf16_pos;
-                utf16_pos += str_value[m.range()].encode_utf16().count();
-                let end = utf16_pos;
-                utf16_byte = m.end();
-
-                let match_obj = replace_match_object(context.arena, str_value, &m, start, end);
-
-                let func_result = context
-                    .trampoline_evaluate_value(context.evaluate_function(func, &[match_obj])?)?;
-
-                match func_result {
-                    Value::String(ref s) => s.as_str().to_string(),
-                    _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
-                }
-            }
-
-            Value::String(replacement_str) => {
-                evaluate_replacement_string(replacement_str.as_str(), str_value, &m)
-            }
-
-            _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
-        };
-
-        result.push_str(&replacement_text);
-        last_end = m.end();
-    }
-
-    result.push_str(&str_value[last_end..]);
-
-    Ok(Value::string(context.arena, &result))
-}
-
-/// Parse and evaluate a replacement string.
-///
-/// Parsing the string is context-dependent because of an odd jsonata behavior:
-/// - if $NM is a valid match group number, it is replaced with the match.
-/// - if $NM is not valid, it is replaced with the match for $M followed by a literal 'N'.
-///
-/// This is why the `Match` object is needed.
-///
-/// # Parameters
-/// - `replacement_str`: The replacement string to parse and evaluate.
-/// - `str_value`: The complete original string, the first argument to `$replace`.
-/// - `m`: The `Match` object for the current match which is being replaced.
-fn evaluate_replacement_string(
-    replacement_str: &str,
-    str_value: &str,
-    m: &regress::Match,
-) -> String {
-    #[derive(Debug)]
-    enum S {
-        Literal,
-        Dollar,
-        Group(u32),
-        End,
-    }
-
-    let mut state = S::Literal;
-    let mut acc = String::new();
-
-    let groups: Vec<Option<Range>> = m.groups().collect();
-    let mut chars = replacement_str.chars();
-
-    loop {
-        let c = chars.next();
-        match (&state, c) {
-            (S::Literal, Some('$')) => {
-                state = S::Dollar;
-            }
-            (S::Literal, Some(c)) => {
-                acc.push(c);
-            }
-            (S::Dollar, Some('$')) => {
-                acc.push('$');
-                state = S::Literal;
-            }
-
-            // Start parsing a group number
-            (S::Dollar, Some(c)) if c.is_numeric() => {
-                let digit = c
-                    .to_digit(10)
-                    .expect("numeric char failed to parse as digit");
-                state = S::Group(digit);
-            }
-
-            // `$` followed by something other than a group number
-            // (including end of string) is treated as a literal `$`
-            (S::Dollar, c) => {
-                acc.push('$');
-                c.inspect(|c| acc.push(*c));
-                state = S::Literal;
-            }
-
-            // Still parsing a group number
-            (S::Group(so_far), Some(c)) if c.is_numeric() => {
-                let digit = c
-                    .to_digit(10)
-                    .expect("numeric char failed to parse as digit");
-
-                let next = so_far * 10 + digit;
-                let groups_len = groups.len() as u32;
-
-                // A bizarre behavior of the jsonata reference implementation is that in $NM if NM is not a
-                // valid group number, it will use $N and treat M as a literal. This is not documented behavior and
-                // feels like a bug, but our test cases cover it in several ways.
-                if next >= groups_len {
-                    if let Some(match_range) = groups.get(*so_far as usize).and_then(|x| x.as_ref())
-                    {
-                        str_value
-                            .get(match_range.start..match_range.end)
-                            .inspect(|s| acc.push_str(s));
-                    } else {
-                        // The capture group did not match.
-                    }
-
-                    acc.push(c);
-
-                    state = S::Literal
-                } else {
-                    state = S::Group(next);
-                }
-            }
-
-            // The group number is complete, so we can now process it
-            (S::Group(index), c) => {
-                if let Some(match_range) = groups.get(*index as usize).and_then(|x| x.as_ref()) {
-                    str_value
-                        .get(match_range.start..match_range.end)
-                        .inspect(|s| acc.push_str(s));
-                } else {
-                    // The capture group did not match.
-                }
-
-                if let Some(c) = c {
-                    if c == '$' {
-                        state = S::Dollar;
-                    } else {
-                        acc.push(c);
-                        state = S::Literal;
-                    }
-                } else {
-                    state = S::End;
-                }
-            }
-            (S::Literal, None) => {
-                state = S::End;
-            }
-
-            (S::End, _) => {
-                break;
-            }
+            Ok(Value::string(context.arena, &result))
         }
     }
-    acc
 }
 
 pub fn fn_split<'a>(
@@ -857,54 +724,12 @@ pub fn fn_split<'a>(
     let substrings: Vec<String> = match separator {
         Pattern::Undefined => return Ok(Value::undefined()),
         _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
-        Pattern::Matcher(matcher) => {
-            let effective_limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
-            let mut results = Vec::new();
-            if effective_limit != 0 {
-                let matches = collect_matcher_matches(&context, matcher, text_input, None)?;
-                let utf16_units: Vec<u16> = str_value.encode_utf16().collect();
-                let mut last_end = 0usize;
-                for m in matches {
-                    if results.len() >= effective_limit {
-                        break;
-                    }
-                    let start = m.get_entry("start").as_f64() as usize;
-                    let end = m.get_entry("end").as_f64() as usize;
-                    let slice = utf16_units.get(last_end..start).unwrap_or(&[]);
-                    results.push(String::from_utf16_lossy(slice));
-                    last_end = end;
-                }
-                if results.len() < effective_limit {
-                    let tail = utf16_units.get(last_end..).unwrap_or(&[]);
-                    results.push(String::from_utf16_lossy(tail));
-                }
-            }
-            results
-        }
-        Pattern::Regex(regex) => {
-            let limit = limit.map_or(usize::MAX, |n| n.ceil() as usize);
-            let mut results = Vec::new();
-            if limit != 0 {
-                let mut last_end = 0;
-
-                for m in regex.find_iter(str_value) {
-                    if results.len() >= limit {
-                        break;
-                    }
-                    if m.range().is_empty() {
-                        return Err(Error::D1004ZeroLengthMatch(context.char_index));
-                    }
-
-                    results.push(str_value[last_end..m.start()].to_string());
-                    last_end = m.end();
-                }
-
-                if results.len() < limit {
-                    results.push(str_value[last_end..].to_string());
-                }
-            }
-            results
-        }
+        Pattern::Matcher(matcher) => matcher.split(
+            &context,
+            text_input,
+            str_value,
+            limit.map(|n| n.ceil() as usize),
+        )?,
         Pattern::Text("") => str_value
             .chars()
             .take(limit.map_or(usize::MAX, |n| n as usize))
@@ -969,17 +794,13 @@ pub fn fn_ceil<'a>(
     Ok(Value::number(context.arena, arg.as_f64().ceil()))
 }
 
-pub fn fn_lookup_internal<'a>(
-    context: FunctionContext<'a, '_>,
-    input: &'a Value<'a>,
-    key: &str,
-) -> &'a Value<'a> {
+pub fn fn_lookup_internal<'a>(arena: &'a Bump, input: &'a Value<'a>, key: &str) -> &'a Value<'a> {
     match input {
         Value::Array { .. } => {
-            let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+            let result = Value::array(arena, ArrayFlags::SEQUENCE);
 
             for input in input.members() {
-                let res = fn_lookup_internal(context.clone(), input, key);
+                let res = fn_lookup_internal(arena, input, key);
                 match res {
                     Value::Undefined => {}
                     Value::Array { .. } => {
@@ -1009,7 +830,7 @@ pub fn fn_lookup<'a>(
         return Ok(Value::undefined());
     }
     assert_arg!(key.is_string(), context, 2);
-    Ok(fn_lookup_internal(context.clone(), input, &key.as_str()))
+    Ok(fn_lookup_internal(context.arena, input, &key.as_str()))
 }
 
 pub fn fn_count<'a>(
@@ -1537,20 +1358,22 @@ pub fn fn_sort<'a, 'e>(
         ));
     }
 
-    // TODO: This is all a bit inefficient, copying Vecs of references around, but
-    // at least it's just references.
-
-    let unsorted = arr.members().collect::<Vec<&'a Value<'a>>>();
-    let sorted = if let Some(comparator) = comparator {
-        merge_sort(unsorted, &|a: &'a Value<'a>, b: &'a Value<'a>| {
-            let result = context.evaluate_function(comparator, &[a, b])?;
-            let result = context.trampoline_evaluate_value(result)?;
-            Ok(result.is_truthy())
-        })?
+    let mut items = BumpVec::with_capacity_in(arr.len(), context.arena);
+    items.extend(arr.members());
+    if let Some(comparator) = comparator {
+        merge_sort(
+            context.arena,
+            &mut items,
+            &|a: &'a Value<'a>, b: &'a Value<'a>| {
+                let result = context.evaluate_function(comparator, &[a, b])?;
+                let result = context.trampoline_evaluate_value(result)?;
+                Ok(result.is_truthy())
+            },
+        )?;
     } else {
         let mut all_valid_numbers = true;
         let mut all_strings = true;
-        for item in &unsorted {
+        for item in &items {
             if !item.is_valid_number()? {
                 all_valid_numbers = false;
             }
@@ -1563,58 +1386,69 @@ pub fn fn_sort<'a, 'e>(
         }
 
         merge_sort(
-            unsorted,
+            context.arena,
+            &mut items,
             &|a: &'a Value<'a>, b: &'a Value<'a>| match (a, b) {
                 (Value::Number(a), Value::Number(b)) => Ok(a > b),
                 (Value::String(a), Value::String(b)) => Ok(a > b),
                 _ => Err(Error::D3070InvalidDefaultSort(context.char_index)),
             },
-        )?
-    };
+        )?;
+    }
 
-    let result = Value::array_with_capacity(context.arena, sorted.len(), ArrayFlags::empty());
-    sorted.iter().for_each(|member| result.push(member));
-
-    Ok(result)
+    Ok(Value::array_from(context.arena, items, ArrayFlags::empty()))
 }
 
-pub fn merge_sort<'a, F>(items: Vec<&'a Value<'a>>, comp: &F) -> Result<Vec<&'a Value<'a>>>
+pub fn merge_sort<'a, F>(arena: &'a Bump, items: &mut [&'a Value<'a>], comp: &F) -> Result<()>
 where
     F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
 {
-    fn merge<'a, F>(
-        left: &[&'a Value<'a>],
-        right: &[&'a Value<'a>],
+    fn sort_slice<'a, F>(
+        items: &mut [&'a Value<'a>],
+        scratch: &mut [&'a Value<'a>],
         comp: &F,
-    ) -> Result<Vec<&'a Value<'a>>>
+    ) -> Result<()>
     where
         F: Fn(&'a Value<'a>, &'a Value<'a>) -> Result<bool>,
     {
-        let mut merged = Vec::with_capacity(left.len() + right.len());
+        let len = items.len();
+        if len <= 1 {
+            return Ok(());
+        }
+        let mid = len / 2;
+        let (items_left, items_right) = items.split_at_mut(mid);
+        let (scratch_left, scratch_right) = scratch.split_at_mut(mid);
+        sort_slice(items_left, scratch_left, comp)?;
+        sort_slice(items_right, scratch_right, comp)?;
+
+        let (left, right) = items.split_at(mid);
         let mut left_iter = left.iter().copied().peekable();
         let mut right_iter = right.iter().copied().peekable();
+        let mut out = scratch.iter_mut();
         while let (Some(&l), Some(&r)) = (left_iter.peek(), right_iter.peek()) {
-            if comp(l, r)? {
-                merged.push(r);
-                right_iter.next();
+            let next = if comp(l, r)? {
+                right_iter.next()
             } else {
-                merged.push(l);
-                left_iter.next();
+                left_iter.next()
+            };
+            if let (Some(slot), Some(val)) = (out.next(), next) {
+                *slot = val;
             }
         }
-        merged.extend(left_iter);
-        merged.extend(right_iter);
-        Ok(merged)
+        for (slot, val) in out.zip(left_iter.chain(right_iter)) {
+            *slot = val;
+        }
+        items.copy_from_slice(scratch);
+        Ok(())
     }
 
-    if items.len() <= 1 {
-        return Ok(items);
+    let len = items.len();
+    if len <= 1 {
+        return Ok(());
     }
-    let middle = items.len() / 2;
-    let (left, right) = items.split_at(middle);
-    let left = merge_sort(left.to_vec(), comp)?;
-    let right = merge_sort(right.to_vec(), comp)?;
-    merge(&left, &right, comp)
+    let mut scratch = BumpVec::with_capacity_in(len, arena);
+    scratch.resize(len, Value::undefined());
+    sort_slice(items, &mut scratch, comp)
 }
 
 pub fn fn_base64_encode<'a>(
@@ -1774,7 +1608,7 @@ pub fn fn_match<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let (text_input @ Value::String(text), (pattern, limit)) =
+    let (text_input @ Value::String(text), (matcher, limit)) =
         arguments::string(&context, args, |a| Ok((a.matcher()?, a.optional_number()?)))?
     else {
         return Ok(Value::undefined());
@@ -1782,175 +1616,7 @@ pub fn fn_match<'a>(
     if limit.is_some_and(|n| n < 0.0) {
         return Err(Error::D3040NegativeLimit(context.char_index));
     }
-    let limit = limit.map(|n| n.ceil() as usize);
-    match pattern {
-        MatchPattern::Regex(regex) => Ok(evaluate_match(
-            context.arena,
-            regex.get_regex(),
-            text,
-            limit,
-        )),
-        MatchPattern::Matcher(matcher) => {
-            let matches = collect_matcher_matches(&context, matcher, text_input, limit)?;
-            let result =
-                Value::array_with_capacity(context.arena, matches.len(), ArrayFlags::empty());
-            for m in matches {
-                let entry = Value::object_with_capacity(context.arena, 3);
-                entry.insert("match", m.get_entry("match"));
-                entry.insert("index", m.get_entry("start"));
-                entry.insert("groups", m.get_entry("groups"));
-                result.push(entry);
-            }
-            Ok(result)
-        }
-    }
-}
-
-fn invoke_matcher<'a>(
-    context: &FunctionContext<'a, '_>,
-    matcher: &'a Value<'a>,
-    str_val: &'a Value<'a>,
-) -> Result<&'a Value<'a>> {
-    let raw = context.evaluate_function(matcher, &[str_val])?;
-    let result = context.trampoline_evaluate_value(raw)?;
-    if !result.is_undefined() {
-        let valid = result.is_object()
-            && (result.get_entry("start").is_number()
-                || result.get_entry("end").is_number()
-                || result.get_entry("groups").is_array()
-                || result.get_entry("next").is_function());
-        if !valid {
-            return Err(Error::T1010InvalidMatcher(
-                context.char_index,
-                context.name.to_string(),
-            ));
-        }
-    }
-    Ok(result)
-}
-
-fn collect_matcher_matches<'a>(
-    context: &FunctionContext<'a, '_>,
-    matcher: &'a Value<'a>,
-    str_val: &'a Value<'a>,
-    limit: Option<usize>,
-) -> Result<Vec<&'a Value<'a>>> {
-    let max_count = limit.unwrap_or(usize::MAX);
-    let mut matches = Vec::new();
-    if max_count == 0 {
-        return Ok(matches);
-    }
-    let mut current = invoke_matcher(context, matcher, str_val)?;
-    while !current.is_undefined() {
-        matches.push(current);
-        if matches.len() >= max_count {
-            break;
-        }
-        let next_fn = current.get_entry("next");
-        if !next_fn.is_function() {
-            break;
-        }
-        let raw_next = context.evaluate_function(next_fn, &[])?;
-        current = context.trampoline_evaluate_value(raw_next)?;
-    }
-    Ok(matches)
-}
-
-fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a Value<'a> {
-    let capture_groups = m
-        .groups()
-        // Skip the first group which is the entire match
-        .skip(1)
-        .filter_map(|group| group.map(|range| &*Value::string(arena, &input_str[range])));
-
-    let group_vec = BumpVec::from_iter_in(capture_groups, arena);
-    arena.alloc(Value::Array(group_vec, ArrayFlags::empty()))
-}
-
-fn replace_match_object<'a>(
-    arena: &'a Bump,
-    input_str: &str,
-    m: &regress::Match,
-    start: usize,
-    end: usize,
-) -> &'a Value<'a> {
-    let mut match_obj: HashMap<BumpString, &Value<'a>, DefaultHashBuilder, &Bump> =
-        HashMap::with_capacity_and_hasher_in(4, DefaultHashBuilder::default(), arena);
-    match_obj.insert(
-        BumpString::from_str_in("match", arena),
-        Value::string(arena, &input_str[m.range()]),
-    );
-    match_obj.insert(
-        BumpString::from_str_in("start", arena),
-        Value::number(arena, start as f64),
-    );
-    match_obj.insert(
-        BumpString::from_str_in("end", arena),
-        Value::number(arena, end as f64),
-    );
-    match_obj.insert(
-        BumpString::from_str_in("groups", arena),
-        match_groups(arena, input_str, m),
-    );
-    arena.alloc(Value::Object(match_obj))
-}
-
-/// An inner helper which evaluates the `$match` function.
-///
-/// The return value is a Value::Array which looks like:
-///
-/// [
-///   {
-///     "match": "ab",
-///     "index": 0,
-///     "groups": ["b"]
-///   },
-///   {
-///     "match": "abb",
-///     "index": 2,
-///     "groups": ["bb"]
-///   },
-///   {
-///     "match": "abb",
-///     "index": 5,
-///     "groups": ["bb" ]
-///   }
-/// ]
-fn evaluate_match<'a>(
-    arena: &'a Bump,
-    regex: &Regex,
-    input_str: &str,
-    limit: Option<usize>,
-) -> &'a Value<'a> {
-    let limit = limit.unwrap_or(usize::MAX);
-
-    let key_match = BumpString::from_str_in("match", arena);
-    let key_index = BumpString::from_str_in("index", arena);
-    let key_groups = BumpString::from_str_in("groups", arena);
-
-    let mut matches: bumpalo::collections::Vec<&Value<'a>> =
-        bumpalo::collections::Vec::new_in(arena);
-
-    // Regex ranges are byte offsets, but JavaScript match indices count UTF-16 units.
-    let mut previous = 0;
-    let mut index = 0;
-    for m in regex.find_iter(input_str).take(limit) {
-        index += input_str[previous..m.start()].encode_utf16().count();
-        previous = m.start();
-        let match_str = Value::string(arena, &input_str[m.range()]);
-        let index_val = Value::number(arena, index as f64);
-        let groups_val = match_groups(arena, input_str, &m);
-
-        let mut match_obj: HashMap<BumpString, &Value<'a>, DefaultHashBuilder, &Bump> =
-            HashMap::with_capacity_and_hasher_in(3, DefaultHashBuilder::default(), arena);
-        match_obj.insert(key_match.clone(), match_str);
-        match_obj.insert(key_index.clone(), index_val);
-        match_obj.insert(key_groups.clone(), groups_val);
-
-        matches.push(arena.alloc(Value::Object(match_obj)));
-    }
-
-    arena.alloc(Value::Array(matches, ArrayFlags::empty()))
+    matcher.find_matches(&context, text_input, text, limit.map(|n| n.ceil() as usize))
 }
 
 #[expect(
@@ -2184,6 +1850,308 @@ pub fn fn_format_base<'a>(
     }
 
     Ok(Value::string(context.arena, &out))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_sift<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 2);
+
+    let (obj, func) = match args {
+        [func] => {
+            let obj_arg = if context.input.has_flags(ArrayFlags::WRAPPED) {
+                context.input.get_member(0)
+            } else {
+                context.input
+            };
+            (obj_arg, *func)
+        }
+        [obj, func] => (*obj, *func),
+        _ => {
+            return Err(Error::T0410ArgumentNotValid(
+                context.char_index,
+                1,
+                context.name.to_string(),
+            ))
+        }
+    };
+
+    if obj.is_undefined() {
+        return Ok(Value::undefined());
+    }
+
+    assert_arg!(obj.is_object(), context, 1);
+    assert_arg!(func.is_function(), context, 2);
+
+    let result = Value::object(context.arena);
+    let max_params = func.arity().min(3);
+    let mut has_entries = false;
+
+    for (key, value) in obj.entries() {
+        let key_val: &'a Value<'a> = Value::string(context.arena, key);
+        let all_args = [*value, key_val, obj];
+        let call_args = all_args.get(..max_params).unwrap_or(&all_args);
+        let keep = context.evaluate_function(func, call_args)?;
+        let keep = context.trampoline_evaluate_value(keep)?;
+        if keep.is_truthy() {
+            result.insert(key, value);
+            has_entries = true;
+        }
+    }
+
+    if !has_entries {
+        Ok(Value::undefined())
+    } else {
+        Ok(result)
+    }
+}
+
+fn deep_clone_value<'a>(arena: &'a Bump, value: &'a Value<'a>) -> &'a Value<'a> {
+    match value {
+        Value::Array(items, flags) => {
+            let cloned = Value::array_with_capacity(arena, items.len(), *flags);
+            for item in items.iter() {
+                cloned.push(deep_clone_value(arena, item));
+            }
+            cloned
+        }
+        Value::Object(map) => {
+            let cloned = Value::object_with_capacity(arena, map.len());
+            for (k, v) in map.iter() {
+                cloned.insert(k.as_str(), deep_clone_value(arena, v));
+            }
+            cloned
+        }
+        _ => value.clone(arena),
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_clone<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = if let Some(&arg) = args.first() {
+        arg
+    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
+        context.input.get_member(0)
+    } else {
+        context.input
+    };
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_object() || arg.is_array(), context, 1);
+    Ok(deep_clone_value(context.arena, arg))
+}
+
+fn is_uri_unescaped(b: u8, encode_component: bool) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+        )
+        || (!encode_component
+            && matches!(
+                b,
+                b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+            ))
+}
+
+fn is_uri_reserved(b: u8) -> bool {
+    matches!(
+        b,
+        b';' | b',' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b'#'
+    )
+}
+
+fn encode_uri_impl(
+    input: &str,
+    encode_component: bool,
+    char_index: usize,
+    func_name: &str,
+) -> Result<String> {
+    if input.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Error::D3140MalformedUrl(
+            char_index,
+            func_name.to_string(),
+            input.to_string(),
+        ));
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut buf = [0u8; 4];
+    for ch in input.chars() {
+        if ch.is_ascii() && is_uri_unescaped(ch as u8, encode_component) {
+            out.push(ch);
+        } else {
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                let hi = char::from_digit(u32::from(b >> 4), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase();
+                let lo = char::from_digit(u32::from(b & 0x0F), 16)
+                    .unwrap_or('0')
+                    .to_ascii_uppercase();
+                out.push('%');
+                out.push(hi);
+                out.push(lo);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn next_hex_byte(chars: &mut std::str::Chars<'_>) -> Option<(u8, char, char)> {
+    let c1 = chars.next()?;
+    let c2 = chars.next()?;
+    let hi = u8::try_from(c1.to_digit(16)?).ok()?;
+    let lo = u8::try_from(c2.to_digit(16)?).ok()?;
+    Some(((hi << 4) + lo, c1, c2))
+}
+
+fn decode_uri_impl(
+    input: &str,
+    decode_component: bool,
+    char_index: usize,
+    func_name: &str,
+) -> Result<String> {
+    let malformed =
+        || Error::D3140MalformedUrl(char_index, func_name.to_string(), input.to_string());
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+
+        let (first, c1, c2) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+        if first < 0x80 {
+            if !decode_component && is_uri_reserved(first) {
+                out.push('%');
+                out.push(c1);
+                out.push(c2);
+            } else {
+                out.push(char::from(first));
+            }
+            continue;
+        }
+
+        let seq_len = match first {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return Err(malformed()),
+        };
+
+        let mut utf8_buf = [0u8; 4];
+        utf8_buf[0] = first;
+        for slot in utf8_buf.get_mut(1..seq_len).ok_or_else(malformed)? {
+            if chars.next() != Some('%') {
+                return Err(malformed());
+            }
+            let (cont, _, _) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+            *slot = cont;
+        }
+
+        let slice = utf8_buf.get(..seq_len).ok_or_else(malformed)?;
+        let decoded = std::str::from_utf8(slice).map_err(|_| malformed())?;
+        out.push_str(decoded);
+    }
+
+    Ok(out)
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_encode_url<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let encoded = encode_uri_impl(&arg.as_str(), false, context.char_index, "encodeUrl")?;
+    Ok(Value::string(context.arena, &encoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_encode_url_component<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let encoded = encode_uri_impl(
+        &arg.as_str(),
+        true,
+        context.char_index,
+        "encodeUrlComponent",
+    )?;
+    Ok(Value::string(context.arena, &encoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_decode_url<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let decoded = decode_uri_impl(&arg.as_str(), false, context.char_index, "decodeUrl")?;
+    Ok(Value::string(context.arena, &decoded))
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "Native functions all receive FunctionContext by value"
+)]
+pub fn fn_decode_url_component<'a>(
+    context: FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    assert_arg!(arg.is_string(), context, 1);
+    let decoded = decode_uri_impl(
+        &arg.as_str(),
+        true,
+        context.char_index,
+        "decodeUrlComponent",
+    )?;
+    Ok(Value::string(context.arena, &decoded))
 }
 
 #[cfg(test)]
@@ -2600,5 +2568,91 @@ mod pattern_tests {
                 .unwrap();
             assert_eq!(value.serialize(false), "true", "{expr}");
         }
+    }
+}
+
+#[cfg(test)]
+mod url_sift_clone_tests {
+    use bumpalo::Bump;
+
+    use crate::{Error, JsonAta};
+
+    #[test]
+    fn clone_deep_copies_nested_objects_and_arrays() {
+        let arena = Bump::new();
+        let obj_expr = r#"($orig := {"nested": {"a": 1}}; {"orig": $orig, "copy": $clone($orig)})"#;
+        let obj_pair = JsonAta::new(obj_expr, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        let orig_obj = obj_pair.get_entry("orig");
+        let copy_obj = obj_pair.get_entry("copy");
+        assert!(!std::ptr::eq(orig_obj, copy_obj));
+        assert!(!std::ptr::eq(
+            orig_obj.get_entry("nested"),
+            copy_obj.get_entry("nested")
+        ));
+        assert_eq!(copy_obj.serialize(false), r#"{"nested":{"a":1}}"#);
+
+        let arr_expr = r#"($orig := [[{"a": 1}]]; {"orig": $orig, "copy": $clone($orig)})"#;
+        let arr_pair = JsonAta::new(arr_expr, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        let orig_arr = arr_pair.get_entry("orig");
+        let copy_arr = arr_pair.get_entry("copy");
+        assert!(!std::ptr::eq(orig_arr, copy_arr));
+        assert!(!std::ptr::eq(
+            orig_arr.get_member(0),
+            copy_arr.get_member(0)
+        ));
+        assert_eq!(copy_arr.serialize(false), r#"[[{"a":1}]]"#);
+    }
+
+    #[test]
+    fn decode_url_handles_utf8_boundaries_and_reserved_case() {
+        let arena = Bump::new();
+        let eval_str = |expr: &str| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(None, None)
+                .unwrap()
+                .as_str()
+                .into_owned()
+        };
+
+        assert_eq!(eval_str(r#"$decodeUrl("%C3%A9")"#), "é");
+        assert_eq!(eval_str(r#"$decodeUrl("%E2%82%AC")"#), "€");
+        assert_eq!(eval_str(r#"$decodeUrl("%F0%9F%98%80")"#), "😀");
+        assert_eq!(eval_str(r#"$decodeUrl("%2f")"#), "%2f");
+        assert_eq!(eval_str(r#"$decodeUrlComponent("%2f")"#), "/");
+
+        let err = JsonAta::new(r#"$decodeUrl("%80")"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(err, Error::D3140MalformedUrl(..)));
+    }
+
+    #[test]
+    fn regex_next_reports_function_type_and_zero_arity() {
+        let arena = Bump::new();
+        let typ = JsonAta::new(r#"$type((/a/("abac")).next)"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(typ.as_str(), "function");
+
+        let mapped = JsonAta::new(r#"$map(["x"], (/a/("abac")).next).match"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap();
+        assert_eq!(mapped.as_str(), "a");
+
+        let err = JsonAta::new(r#"$reduce([1, 2], (/a/("abac")).next)"#, &arena)
+            .unwrap()
+            .evaluate(None, None)
+            .unwrap_err();
+        assert!(matches!(err, Error::D3050SecondArguement(_)));
     }
 }

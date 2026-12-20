@@ -1,0 +1,200 @@
+name: Sync upstream JSONata
+
+on:
+  schedule:
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: sync-jsonata
+
+jobs:
+  sync:
+    if: github.ref_name == github.event.repository.default_branch
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore this run's original release and classification
+        if: github.run_attempt != '1'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: jsonata-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/sync
+
+      - name: Select upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
+          pin="$RUNNER_TEMP/sync/revision"
+          if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+            tag=$(gh api repos/jsonata-js/jsonata/releases/latest --jq .tag_name)
+          elif [[ -s "$pin" ]]; then
+            read -r tag revision < "$pin"
+          else
+            echo "::error::Original release unavailable. Start a new sync."
+            exit 1
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          branch="automation/jsonata-upstream/$tag"
+          existing_branch=$(git ls-remote --heads origin "refs/heads/$branch")
+          patch="$RUNNER_TEMP/sync/fixtures.patch"
+          if [[ -n "$existing_branch" ]]; then
+            echo "[$tag already has an update branch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$branch)." >> "$GITHUB_STEP_SUMMARY"
+            if [[ ! -f "$patch" ]]; then
+              exit 0
+            fi
+            echo 'existing=true' >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -f "$patch" ]]; then
+            echo 'replay=true' >> "$GITHUB_OUTPUT"
+          else
+            upstream="$RUNNER_TEMP/jsonata-upstream"
+            git clone --quiet --depth 1 --branch "$tag" https://github.com/jsonata-js/jsonata.git "$upstream"
+            sha=$(git -C "$upstream" rev-parse HEAD)
+            if [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]; then
+              mkdir -p "$RUNNER_TEMP/sync"
+              echo "$tag $sha" > "$pin"
+            elif [[ "$sha" != "$revision" ]]; then
+              echo "::error::Upstream tag $tag moved since the original attempt."
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Save release before testing
+        if: github.run_attempt == '1' && steps.release.outputs.tag != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jsonata-release
+          path: ${{ runner.temp }}/sync/revision
+          if-no-files-found: error
+
+      - name: Install the WASI target
+        if: steps.release.outputs.tag != ''
+        run: rustup target add wasm32-wasip1
+
+      - if: steps.release.outputs.tag != ''
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          version: 2026.12.13
+          install_args: wasmtime
+          add_shims_to_path: false
+
+      - name: Verify the existing test suite
+        if: steps.release.outputs.tag != ''
+        run: |
+          cargo test --locked --all-features
+          cargo test --locked --target wasm32-wasip1
+
+      - name: Import and classify upstream fixtures
+        id: classify
+        if: steps.release.outputs.tag != ''
+        env:
+          RESULTS: ${{ runner.temp }}/sync
+          REPLAY: ${{ steps.release.outputs.replay }}
+          UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
+          if [[ "$REPLAY" == true ]]; then
+            git apply --allow-empty --index --include='tests/testsuite/**' "$RESULTS/fixtures.patch"
+          else
+            JSONATA_FAILURES="$RESULTS/failures.json" GITHUB_STEP_SUMMARY="$RESULTS/summary.md" \
+              cargo xtask sync-jsonata "$RUNNER_TEMP/jsonata-upstream" "$UPSTREAM_TAG"
+            git add -- tests/testsuite
+            git diff --cached --binary -- tests/testsuite > "$RESULTS/fixtures.patch"
+          fi
+          cat "$RESULTS/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save classified fixtures before publication
+        if: steps.release.outputs.tag != '' && steps.release.outputs.replay != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jsonata-results
+          path: |
+            ${{ runner.temp }}/sync/fixtures.patch
+            ${{ runner.temp }}/sync/failures.json
+            ${{ runner.temp }}/sync/summary.md
+          if-no-files-found: error
+
+      - name: Publish the classified fixtures
+        id: publish
+        if: steps.release.outputs.tag != '' && steps.release.outputs.existing != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
+          UPDATE_BRANCH: ${{ steps.release.outputs.branch }}
+        run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+
+          api="repos/$GITHUB_REPOSITORY/git"
+          tree=$(
+            git diff --cached --name-only -z -- tests/testsuite |
+              while IFS= read -r -d '' path; do
+                jq -cn --arg path "$path" --rawfile content "$path" \
+                  '{path: $path, mode: "100644", type: "blob", content: $content}'
+              done |
+              jq -s --arg base "$(git rev-parse 'HEAD^{tree}')" '{base_tree: $base, tree: .}' |
+              gh api "$api/trees" --input - --jq .sha
+          )
+          if [[ "$tree" != "$(git write-tree)" ]]; then
+            echo "::error::GitHub's tree differs from the staged fixtures"
+            exit 1
+          fi
+
+          # Let GitHub sign as github-actions[bot] by omitting author and committer.
+          commit=$(gh api "$api/commits" -f tree="$tree" -f "parents[]=$GITHUB_SHA" \
+            -f message="test: sync JSONata fixtures from $UPSTREAM_TAG")
+          if ! jq -e '.verification.verified == true' <<< "$commit" > /dev/null; then
+            echo "::error::GitHub could not verify the sync commit ($(jq -r '.verification.reason' <<< "$commit"))"
+            exit 1
+          fi
+
+          # Create only. A concurrent run or a maintainer may already own this branch.
+          gh api "$api/refs" -f ref="refs/heads/$UPDATE_BRANCH" -f sha="$(jq -r .sha <<< "$commit")" --silent
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+          echo "[Update branch]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/tree/$UPDATE_BRANCH)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report new failures by function
+        if: github.repository == 'Stedi/jsonata-rs' && (steps.publish.outputs.published == 'true' || steps.release.outputs.existing == 'true')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          # anti-slop-disable prefer-typescript-script -- Rust-only workflow; core sync logic lives in xtask
+          cargo xtask report-failures "$RUNNER_TEMP/sync/failures.json" "$UPSTREAM_TAG" > "$RUNNER_TEMP/updates.jsonl"
+          while IFS= read -r update; do
+            endpoint="repos/$GITHUB_REPOSITORY/issues"
+            number=$(jq -r '.number // empty' <<< "$update")
+            if [[ -n "$number" ]]; then
+              endpoint="$endpoint/$number/comments"
+            fi
+            jq 'del(.number)' <<< "$update" | gh api "$endpoint" --method POST --input - --jq .html_url
+          done < "$RUNNER_TEMP/updates.jsonl"
+
+      - name: Test imported fixtures on native Rust
+        if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
+        run: cargo test --locked --all-features
+
+      - name: Test imported fixtures on WASI
+        if: ${{ !cancelled() && steps.classify.outcome == 'success' }}
+        run: cargo test --locked --target wasm32-wasip1 -- --nocapture

@@ -1,2 +1,5 @@
 [target.wasm32-wasip1]
 runner = "wasmtime --dir=."
+
+[alias]
+xtask = "run --locked --manifest-path xtask/Cargo.toml --"

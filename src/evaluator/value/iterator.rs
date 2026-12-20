@@ -1,47 +1,71 @@
 use std::iter::Iterator;
-use std::ops::Range;
+use std::slice;
 
-use super::Value;
+use super::{Range, Value};
+
+#[derive(Debug)]
+enum MemberIterKind<'a> {
+    Slice(slice::Iter<'a, &'a Value<'a>>),
+    Range {
+        range: &'a Range<'a>,
+        indices: std::ops::Range<usize>,
+    },
+}
 
 #[derive(Debug)]
 pub struct MemberIterator<'a> {
-    value: &'a Value<'a>,
-    indices: Range<usize>,
+    kind: MemberIterKind<'a>,
 }
 
 impl<'a> MemberIterator<'a> {
+    #[inline]
     pub fn new(value: &'a Value<'a>) -> Self {
-        Self {
-            value,
-            indices: 0..value.len(),
-        }
+        let kind = match value {
+            Value::Array(array, _) => MemberIterKind::Slice(array.iter()),
+            Value::Range(range) => MemberIterKind::Range {
+                range,
+                indices: 0..range.len(),
+            },
+            _ => unreachable!(),
+        };
+        Self { kind }
     }
 }
 
 impl<'a> Iterator for MemberIterator<'a> {
     type Item = &'a Value<'a>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let index = self.indices.next()?;
-        match self.value {
-            Value::Array(array, _) => array.get(index).copied(),
-            Value::Range(range) => range.nth(index),
-            _ => unreachable!(),
+        match &mut self.kind {
+            MemberIterKind::Slice(iter) => iter.next().copied(),
+            MemberIterKind::Range { range, indices } => indices.next().and_then(|i| range.nth(i)),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.kind {
+            MemberIterKind::Slice(iter) => iter.size_hint(),
+            MemberIterKind::Range { indices, .. } => indices.size_hint(),
         }
     }
 }
 
 #[allow(clippy::needless_lifetimes)]
 impl<'a> DoubleEndedIterator for MemberIterator<'a> {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let index = self.indices.next_back()?;
-        match self.value {
-            Value::Array(array, _) => array.get(index).copied(),
-            Value::Range(range) => range.nth(index),
-            _ => unreachable!(),
+        match &mut self.kind {
+            MemberIterKind::Slice(iter) => iter.next_back().copied(),
+            MemberIterKind::Range { range, indices } => {
+                indices.next_back().and_then(|i| range.nth(i))
+            }
         }
     }
 }
+
+impl ExactSizeIterator for MemberIterator<'_> {}
 
 #[cfg(test)]
 mod tests {
@@ -318,5 +342,38 @@ mod tests {
         fn stateright_member_iterator_double_ended() {
             check_mode(Mode::DoubleEnded);
         }
+    }
+
+    #[test]
+    fn mixed_ends_and_exact_size_hint() {
+        let arena = Bump::new();
+        let range = Value::range(&arena, 1, 5);
+        let mut iter = MemberIterator::new(range);
+        assert_eq!(iter.size_hint(), (5, Some(5)));
+        assert_eq!(iter.len(), 5);
+
+        assert_eq!(*iter.next().unwrap(), 1_isize);
+        assert_eq!(iter.size_hint(), (4, Some(4)));
+        assert_eq!(*iter.next_back().unwrap(), 5_isize);
+        assert_eq!(iter.size_hint(), (3, Some(3)));
+        assert_eq!(*iter.next().unwrap(), 2_isize);
+        assert_eq!(*iter.next_back().unwrap(), 4_isize);
+        assert_eq!(iter.size_hint(), (1, Some(1)));
+        assert_eq!(*iter.next().unwrap(), 3_isize);
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+
+        assert!(iter.next().is_none());
+        assert!(iter.next().is_none());
+        assert!(iter.next_back().is_none());
+        assert_eq!(iter.size_hint(), (0, Some(0)));
+        assert_eq!(iter.len(), 0);
+
+        let arr = Value::array(&arena, super::super::ArrayFlags::empty());
+        arr.push(Value::number(&arena, 10));
+        arr.push(Value::number(&arena, 20));
+        let mut arr_iter = MemberIterator::new(arr);
+        assert_eq!(arr_iter.size_hint(), (2, Some(2)));
+        assert_eq!(*arr_iter.next().unwrap(), 10_isize);
+        assert_eq!(arr_iter.len(), 1);
     }
 }

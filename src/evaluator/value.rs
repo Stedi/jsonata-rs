@@ -15,6 +15,7 @@ use crate::{Error, Result};
 
 pub mod impls;
 pub mod iterator;
+mod json;
 mod range;
 pub mod serialize;
 
@@ -61,7 +62,7 @@ pub enum Value<'a> {
         frame: Frame<'a>,
     },
     NativeFn {
-        name: String,
+        name: &'a str,
         arity: usize,
         func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
     },
@@ -69,6 +70,11 @@ pub enum Value<'a> {
         pattern: std::boxed::Box<Ast>,
         update: std::boxed::Box<Ast>,
         delete: Option<std::boxed::Box<Ast>>,
+    },
+    RegexNext {
+        regex: std::boxed::Box<RegexLiteral>,
+        text: BumpString<'a>,
+        offset: usize,
     },
 }
 
@@ -172,10 +178,19 @@ impl<'a> Value<'a> {
         func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
     ) -> &'a mut Value<'a> {
         arena.alloc(Value::NativeFn {
-            name: name.to_string(),
+            name: arena.alloc_str(name),
             arity,
             func,
         })
+    }
+
+    pub(crate) fn nativefn_static(
+        arena: &'a Bump,
+        name: &'static str,
+        arity: usize,
+        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
+    ) -> &'a mut Value<'a> {
+        arena.alloc(Value::NativeFn { name, arity, func })
     }
 
     pub fn transformer(
@@ -300,7 +315,11 @@ impl<'a> Value<'a> {
     pub fn is_function(&self) -> bool {
         matches!(
             *self,
-            Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. }
+            Value::Lambda { .. }
+                | Value::NativeFn { .. }
+                | Value::Transformer { .. }
+                | Value::Regex(..)
+                | Value::RegexNext { .. }
         )
     }
 
@@ -325,7 +344,10 @@ impl<'a> Value<'a> {
             },
             Value::Object(ref o) => !o.is_empty(),
             Value::Regex(_) => true, // Treat Regex as truthy if it exists
-            Value::Lambda { .. } | Value::NativeFn { .. } | Value::Transformer { .. } => false,
+            Value::Lambda { .. }
+            | Value::NativeFn { .. }
+            | Value::Transformer { .. }
+            | Value::RegexNext { .. } => false,
             Value::Range(ref r) => !r.is_empty() && !(r.len() == 1 && r.start() == 0),
         }
     }
@@ -364,7 +386,8 @@ impl<'a> Value<'a> {
                 }
             }
             Value::NativeFn { arity, .. } => arity,
-            Value::Transformer { .. } => 1,
+            Value::Transformer { .. } | Value::Regex(..) => 1,
+            Value::RegexNext { .. } => 0,
             _ => panic!("Not a function"),
         }
     }
@@ -534,7 +557,7 @@ impl<'a> Value<'a> {
             Self::String(s) => arena.alloc(Value::String(s.clone())),
             Self::Array(a, f) => Value::array_from(arena, a.clone(), *f),
             Self::Object(o) => Value::object_from(o, arena),
-            Self::Lambda { ast, input, frame } => Value::lambda(arena, ast, input, frame.clone()),
+            Self::Lambda { ast, input, frame } => Value::lambda(arena, ast, input, *frame),
             Self::NativeFn { name, arity, func } => Value::nativefn(arena, name, *arity, *func),
             Self::Transformer {
                 pattern,
@@ -543,6 +566,15 @@ impl<'a> Value<'a> {
             } => Value::transformer(arena, pattern, update, delete),
             Self::Range(range) => Value::range_from(arena, range),
             Self::Regex(regex) => arena.alloc(Value::Regex(regex.clone())),
+            Self::RegexNext {
+                regex,
+                text,
+                offset,
+            } => arena.alloc(Value::RegexNext {
+                regex: regex.clone(),
+                text: BumpString::from_str_in(text.as_str(), arena),
+                offset: *offset,
+            }),
         }
     }
 

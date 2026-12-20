@@ -39,3 +39,22 @@ In addition, (exactly) one of the following fields is specified for each test ca
 
 If the `code` field is present, an optional `token` field may also be present indicating which token token the exception
 should be associated with.
+
+## Sync upstream releases
+
+The [daily workflow](../../.github/workflows/sync-jsonata.yml) imports new tests into `automation/jsonata-upstream/<tag>` and preserves existing classifications.
+
+Reruns reuse the original release and any saved results. Start a new run to fetch the latest release.
+
+- `groups/` includes tests that pass on native Rust and WASI, plus failures for implemented functions. The workflow tracks these failures in one GitHub issue per function.
+- `skip/` contains other failures and unsupported assertions.
+
+Local imports require Wasmtime and never open issues.
+
+```sh
+rustup target add wasm32-wasip1
+git clone --depth 1 --branch v2.3.3 https://github.com/jsonata-js/jsonata.git /tmp/jsonata-upstream
+cargo xtask sync-jsonata /tmp/jsonata-upstream v2.3.3
+```
+
+Test the importer with `cargo test --locked --manifest-path xtask/Cargo.toml`.

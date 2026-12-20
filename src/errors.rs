@@ -70,6 +70,8 @@ pub enum Error {
     D3100InvalidRadix(usize, f64),
     D3120EvalSyntaxError(usize, String),
     D3121EvalDynamicError(usize, String),
+    D3130UnsupportedIntegerSequence(usize, String),
+    D3131MixedDecimalDigitGroups(usize),
     D3141Assert(String),
     D3137Error(String),
     D3138Error(String),
@@ -83,6 +85,7 @@ pub enum Error {
     D3133PictureStringNameModifierError(String),
     D3134TooManyTzDigits(String),
     D3135PictureStringNoClosingBracketError(String),
+    D3140MalformedUrl(usize, String, String),
 
     // Type errors
     T0410ArgumentNotValid(usize, usize, String),
@@ -113,6 +116,9 @@ pub enum Error {
 
     // Features of JSONata this implementation does not support
     U2000PartialApplicationUnsupported(usize),
+
+    // Input parsing errors
+    InvalidJson(String),
 }
 
 impl error::Error for Error {}
@@ -200,13 +206,16 @@ impl Error {
             Error::D3120EvalSyntaxError(..) => "D3120",
             Error::D3121EvalDynamicError(..) => "D3121",
             Error::D3130UnsupportedSequence(..) => "D3130",
+            Error::D3130UnsupportedIntegerSequence(..) => "D3130",
             Error::D3131MixedDigitFamilies => "D3131",
+            Error::D3131MixedDecimalDigitGroups(..) => "D3131",
             Error::D3132UnknownComponent(..) => "D3132",
             Error::D3136MissingDateComponents => "D3136",
             Error::D3142WidthExceeded(..) => "D3142",
             Error::D3133PictureStringNameModifierError(..) => "D3133",
             Error::D3134TooManyTzDigits(..) => "D3134",
             Error::D3135PictureStringNoClosingBracketError(..) => "D3135",
+            Error::D3140MalformedUrl(..) => "D3140",
             Error::D3141Assert(..) => "D3141",
             Error::D3137Error(..) => "D3137",
             Error::D3138Error(..) => "D3138",
@@ -240,6 +249,9 @@ impl Error {
             Error::U1001Timeout => "U1001",
 
             Error::U2000PartialApplicationUnsupported(..) => "U2000",
+
+            // Input parsing errors
+            Error::InvalidJson(..) => "InvalidJson",
         }
     }
 }
@@ -248,6 +260,10 @@ impl fmt::Display for Error {
     #[allow(clippy::many_single_char_names)]
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         use Error::*;
+
+        if let InvalidJson(ref msg) = *self {
+            return write!(f, "Invalid JSON input: {}", msg);
+        }
 
         write!(f, "{} @ ", self.code())?;
 
@@ -380,7 +396,11 @@ impl fmt::Display for Error {
             D3121EvalDynamicError(ref p, ref v) =>
                 write!(f, "{}: Dynamic error evaluating the expression passed to function eval: {}", p, v),
             D3130UnsupportedSequence(ref m) => write!(f, "Formatting or parsing an integer as a sequence starting with {} is not supported by this implementation", m),
+            D3130UnsupportedIntegerSequence(ref p, ref v) =>
+                write!(f, "{}: Formatting or parsing an integer as a sequence starting with {} is not supported by this implementation", p, v),
             D3131MixedDigitFamilies => write!(f, "In a decimal digit pattern, all digits must be from the same decimal group"),
+            D3131MixedDecimalDigitGroups(ref p) =>
+                write!(f, "{}: In a decimal digit pattern, all digits must be from the same decimal group", p),
             D3132UnknownComponent(ref m) => write!(f, "Unknown component specifier {} in date/time picture string", m),
             D3136MissingDateComponents => write!(f, "The date/time picture string is missing specifiers required to parse the timestamp"),
             D3142WidthExceeded(ref m) => write!(f, "A width modifier in a date/time picture string cannot be greater than 100: {}", m),
@@ -390,6 +410,8 @@ impl fmt::Display for Error {
                 write!(f, "{}: The timezone integer format specifier cannot have more than four digits", m),
             D3135PictureStringNoClosingBracketError(ref m) =>
                 write!(f, "{}: No matching closing bracket ']' in date/time picture string", m),
+            D3140MalformedUrl(ref p, ref func, ref v) =>
+                write!(f, "{}: Malformed URL passed to ${}(): \"{}\"", p, func, v),
             D3141Assert(ref m) =>
                 write!(f, "{}", m),
             D3137Error(ref m) =>
@@ -449,6 +471,7 @@ impl fmt::Display for Error {
 
             U2000PartialApplicationUnsupported(ref p) =>
                 write!(f, "{p}: Partial function application is not supported"),
+            InvalidJson(..) => unreachable!(),
         }
     }
 }
