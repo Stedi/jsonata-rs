@@ -104,24 +104,6 @@ There are several JSONata features which are not yet implemented:
 - Regular expressions
 - Partial function application
 
-## Differences from reference JSONata
-
-### Function signatures are not supported
-
-Function signatures have problems as described [here](docs/function-signatures.md), and are not supported by this implementation.
-
-Most of the JSONata functions, however, support being passed the context as the first argument as dictated by their signature, e.g:
-
-```
-["Hello", "world"].$substring(1, 2)
-
-/* Output: ["el", "or"] */
-```
-
-This is implemented in each built-in function itself. For example, if `$string` sees that it is called without arguments, it will use the current context.
-
-In addition, for all the built-in functions, type checking of arguments is also implemented directly in the functions themselves so that you get equivalent runtime errors for passing the wrong things to these functions as you would in reference JSONata.
-
 ## Tests
 
 Reference JSONata contains an extensive test suite with over 1,000 tests. Currently, this implementation passes almost 800 of these. You can run them like this:
