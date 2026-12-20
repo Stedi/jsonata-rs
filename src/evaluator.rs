@@ -893,11 +893,12 @@ impl<'a> Evaluator<'a> {
             let step_frame = Frame::from_tuple(frame, tuple);
             let mut binding_sequence = self.evaluate(step, &tuple["@"], &step_frame)?;
             if !binding_sequence.is_undefined() {
-                binding_sequence = Value::wrap_in_array_if_needed(
-                    self.arena,
-                    binding_sequence,
-                    ArrayFlags::empty(),
-                );
+                if !binding_sequence.is_array()
+                    || (binding_sequence.has_flags(ArrayFlags::CONS) && step.stages.is_none())
+                {
+                    binding_sequence =
+                        Value::wrap_in_array(self.arena, binding_sequence, ArrayFlags::empty());
+                }
                 for (binding_index, binding) in binding_sequence.members().enumerate() {
                     let output_tuple = Value::object(self.arena);
                     for (key, value) in tuple.entries() {
@@ -1814,6 +1815,17 @@ mod tests {
         ] {
             let expr = JsonAta::new(expr_src, &arena).unwrap();
             let out = expr.evaluate(Some(r#"{"a":{"b":1}}"#), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
+
+        for (expr_src, expected) in [
+            ("a#$i.[$i, k]", r#"[[0,"a1"],[1,"a2"]]"#),
+            ("a#$i.[$i, k][0]", "0"),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr
+                .evaluate(Some(r#"{"a":[{"k":"a1"},{"k":"a2"}]}"#), None)
+                .unwrap();
             assert_eq!(out.serialize(false), expected, "for {expr_src}");
         }
     }
