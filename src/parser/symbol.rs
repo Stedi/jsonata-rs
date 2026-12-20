@@ -440,7 +440,7 @@ fn invalid_param_token(kind: &AstKind) -> String {
         AstKind::Block(..) | AstKind::Function { .. } | AstKind::Lambda { .. } => "(".to_string(),
         AstKind::Wildcard => "*".to_string(),
         AstKind::Descendent => "**".to_string(),
-        AstKind::Parent => "%".to_string(),
+        AstKind::Parent(_) => "%".to_string(),
         AstKind::PartialArg | AstKind::Ternary { .. } => "?".to_string(),
         AstKind::Transform { .. } => "|".to_string(),
         AstKind::Empty
