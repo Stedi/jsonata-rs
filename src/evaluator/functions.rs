@@ -609,6 +609,10 @@ pub fn fn_uppercase<'a>(
     Ok(context.arena.alloc(Value::String(out)))
 }
 
+fn is_trim_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
 pub fn fn_trim<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
@@ -617,7 +621,9 @@ pub fn fn_trim<'a>(
         return Ok(Value::undefined());
     };
     if let Some(valid) = text.as_str() {
-        let mut words = valid.split_whitespace();
+        let mut words = valid
+            .split(is_trim_whitespace)
+            .filter(|word| !word.is_empty());
         let trimmed = match words.next() {
             None => String::new(),
             Some(first_word) => {
@@ -637,7 +643,7 @@ pub fn fn_trim<'a>(
     let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
     let mut pending_space = false;
     for cp in text.code_points() {
-        if cp.to_char().is_some_and(char::is_whitespace) {
+        if cp.to_char().is_some_and(is_trim_whitespace) {
             if !out.is_empty() {
                 pending_space = true;
             }
@@ -3046,5 +3052,86 @@ mod url_sift_clone_tests {
             f64::NEG_INFINITY
         );
         assert_eq!(eval("$min([1e308 * 10])").unwrap().as_f64(), f64::INFINITY);
+    }
+
+    #[test]
+    fn trim_uses_jsonata_whitespace_only() {
+        let arena = Bump::new();
+        let eval = |expr: &str, data: Option<&str>| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(data, None)
+                .unwrap()
+        };
+
+        for (input, expected) in [
+            (r#"" \t\n\rhello \t\n\r world \t\n\r""#, "hello world"),
+            (r#"" \t\n\r ""#, ""),
+            (r#""\ta\tb\t""#, "a b"),
+            (r#""\na\nb\n""#, "a b"),
+            (r#""\ra\rb\r""#, "a b"),
+            (
+                r#""\u00A0hello\u00A0\u00A0world\u00A0""#,
+                "\u{00A0}hello\u{00A0}\u{00A0}world\u{00A0}",
+            ),
+            (
+                r#""\fhello\f\fworld\f""#,
+                "\u{000C}hello\u{000C}\u{000C}world\u{000C}",
+            ),
+            (
+                r#""\u000Bhello\u000B\u000Bworld\u000B""#,
+                "\u{000B}hello\u{000B}\u{000B}world\u{000B}",
+            ),
+            (
+                r#""\u2003hello\u2003\u2003world\u2003""#,
+                "\u{2003}hello\u{2003}\u{2003}world\u{2003}",
+            ),
+            (
+                r#""\u2028hello\u2028\u2028world\u2028""#,
+                "\u{2028}hello\u{2028}\u{2028}world\u{2028}",
+            ),
+            (
+                r#"" \t\u00A0 \n hello \r\u000B\f  world \u2003 \t ""#,
+                "\u{00A0} hello \u{000B}\u{000C} world \u{2003}",
+            ),
+        ] {
+            assert_eq!(eval("$trim()", Some(input)).as_str(), expected);
+        }
+
+        for (expr, expected) in [
+            (
+                r#"$trim(' \t\uD800 \n\r\t \uDC00 \r\n')"#,
+                r#""\ud800 \udc00""#,
+            ),
+            (r#"$trim('\t\uD800\t\uD800\t')"#, r#""\ud800 \ud800""#),
+            (r#"$trim('\n\uD800\n\uD800\n')"#, r#""\ud800 \ud800""#),
+            (r#"$trim('\r\uD800\r\uD800\r')"#, r#""\ud800 \ud800""#),
+            (
+                r#"$trim('\u00A0\uD800\u00A0\u00A0\uDC00\u00A0')"#,
+                "\"\u{00A0}\\ud800\u{00A0}\u{00A0}\\udc00\u{00A0}\"",
+            ),
+            (
+                r#"$trim('\f\uD800\f\f\uDC00\f')"#,
+                r#""\f\ud800\f\f\udc00\f""#,
+            ),
+            (
+                r#"$trim('\u000B\uD800\u000B\u000B\uDC00\u000B')"#,
+                r#""\u000b\ud800\u000b\u000b\udc00\u000b""#,
+            ),
+            (
+                r#"$trim('\u2003\uD800\u2003\u2003\uDC00\u2003')"#,
+                "\"\u{2003}\\ud800\u{2003}\u{2003}\\udc00\u{2003}\"",
+            ),
+            (
+                r#"$trim('\u2028\uD800\u2028\u2028\uDC00\u2028')"#,
+                "\"\u{2028}\\ud800\u{2028}\u{2028}\\udc00\u{2028}\"",
+            ),
+            (
+                r#"$trim(' \t\u00A0\uD800\u00A0 \n\r \u000B\f\uDC00\u2003 \t')"#,
+                "\"\u{00A0}\\ud800\u{00A0} \\u000b\\f\\udc00\u{2003}\"",
+            ),
+        ] {
+            assert_eq!(eval(expr, None).serialize(false), expected, "{expr}");
+        }
     }
 }

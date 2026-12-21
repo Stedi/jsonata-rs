@@ -1,0 +1,16 @@
+[
+  { "expr": "$trim()", "data": " \t\n\rhello \t\n\r world \t\n\r", "result": "hello world" },
+  { "expr": "$trim()", "data": " \t\n\r ", "result": "" },
+  { "expr": "$trim()", "data": "\ta\tb\t", "result": "a b" },
+  { "expr": "$trim()", "data": "\na\nb\n", "result": "a b" },
+  { "expr": "$trim()", "data": "\ra\rb\r", "result": "a b" },
+  { "expr": "$trim()", "data": "\u00A0hello\u00A0\u00A0world\u00A0", "result": "\u00A0hello\u00A0\u00A0world\u00A0" },
+  { "expr": "$trim()", "data": "\fhello\f\fworld\f", "result": "\fhello\f\fworld\f" },
+  { "expr": "$trim()", "data": "\u000Bhello\u000B\u000Bworld\u000B", "result": "\u000Bhello\u000B\u000Bworld\u000B" },
+  { "expr": "$trim()", "data": "\u2003hello\u2003\u2003world\u2003", "result": "\u2003hello\u2003\u2003world\u2003" },
+  { "expr": "$trim()", "data": "\u2028hello\u2028\u2028world\u2028", "result": "\u2028hello\u2028\u2028world\u2028" },
+  { "expr": "$trim()", "data": "\u2029hello\u2029\u2029world\u2029", "result": "\u2029hello\u2029\u2029world\u2029" },
+  { "expr": "$trim()", "data": "\uFEFFhello\uFEFF\uFEFFworld\uFEFF", "result": "\uFEFFhello\uFEFF\uFEFFworld\uFEFF" },
+  { "expr": "$trim()", "data": "\u00A0", "result": "\u00A0" },
+  { "expr": "$trim()", "data": " \t\u00A0 \n hello \r\u000B\f  world \u2003 \t ", "result": "\u00A0 hello \u000B\f world \u2003" }
+]
