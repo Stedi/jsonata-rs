@@ -396,6 +396,32 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Evaluates JSONata truthiness while validating that numeric values are finite (`D1001`).
+    pub(crate) fn is_truthy_checked(&'a self) -> Result<bool> {
+        match *self {
+            Value::Undefined | Value::Null => Ok(false),
+            Value::Number(n) => Ok(self.is_valid_number()? && n != 0.0),
+            Value::Bool(b) => Ok(b),
+            Value::String(ref s) => Ok(!s.is_empty()),
+            Value::Array(..) => {
+                let mut truthy = false;
+                for item in self.members() {
+                    if item.is_truthy_checked()? {
+                        truthy = true;
+                    }
+                }
+                Ok(truthy)
+            }
+            Value::Object(ref o) => Ok(!o.is_empty()),
+            Value::Regex(_) => Ok(true),
+            Value::Lambda { .. }
+            | Value::NativeFn { .. }
+            | Value::Transformer { .. }
+            | Value::RegexNext { .. } => Ok(false),
+            Value::Range(ref r) => Ok(!r.is_empty() && !(r.len() == 1 && r.start() == 0)),
+        }
+    }
+
     pub fn get_member(&self, index: usize) -> &'a Value<'a> {
         match *self {
             Value::Array(ref array, _) => {

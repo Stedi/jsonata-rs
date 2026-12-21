@@ -267,32 +267,10 @@ pub fn fn_boolean<'a>(
         .first()
         .copied()
         .unwrap_or_else(|| context.input.unwrap_wrapped());
-    Ok(match arg {
-        Value::Undefined => Value::undefined(),
-        Value::Null => Value::bool(false),
-        Value::Bool(b) => Value::bool(*b),
-        Value::Number(n) => Value::bool(arg.is_valid_number()? && *n != 0.0),
-        Value::String(ref str) => Value::bool(!str.is_empty()),
-        Value::Object(ref obj) => Value::bool(!obj.is_empty()),
-        Value::Array { .. } => match arg.len() {
-            0 => Value::bool(false),
-            1 => fn_boolean(context.clone(), &[arg.get_member(0)])?,
-            _ => {
-                for item in arg.members() {
-                    if fn_boolean(context.clone(), &[item])?.is_truthy() {
-                        return Ok(Value::bool(true));
-                    }
-                }
-                Value::bool(false)
-            }
-        },
-        Value::Regex(_) => Value::bool(true),
-        Value::Lambda { .. }
-        | Value::NativeFn { .. }
-        | Value::Transformer { .. }
-        | Value::RegexNext { .. } => Value::bool(false),
-        Value::Range(ref range) => Value::bool(range.len() != 1 || range.start() != 0),
-    })
+    if arg.is_undefined() {
+        return Ok(Value::undefined());
+    }
+    Ok(Value::bool(arg.is_truthy_checked()?))
 }
 
 pub fn fn_map<'a>(
@@ -359,7 +337,7 @@ pub fn fn_filter<'a>(
             arr,
         )?;
 
-        if include.is_truthy() {
+        if include.is_truthy_checked()? {
             result.push(item);
         }
     }
@@ -1987,7 +1965,7 @@ pub fn fn_sift<'a>(
         let call_args = all_args.get(..max_params).unwrap_or(&all_args);
         let keep = context.evaluate_function(func, call_args)?;
         let keep = context.trampoline_evaluate_value(keep)?;
-        if keep.is_truthy() {
+        if keep.is_truthy_checked()? {
             result.insert(key, value);
             has_entries = true;
         }

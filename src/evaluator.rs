@@ -799,12 +799,28 @@ impl<'a> Evaluator<'a> {
                 let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
                 self.finish_concat_op(node.char_index, lhs, rhs, input, frame)
             }
-            BinaryOp::And => Ok(Value::bool(
-                lhs.is_truthy() && self.evaluate_inner(rhs_ast, input, frame)?.is_truthy(),
-            )),
-            BinaryOp::Or => Ok(Value::bool(
-                lhs.is_truthy() || self.evaluate_inner(rhs_ast, input, frame)?.is_truthy(),
-            )),
+            BinaryOp::And => {
+                let lhs_bool = lhs.is_truthy_checked().map_err(Box::new)?;
+                let result = if lhs_bool {
+                    self.evaluate_inner(rhs_ast, input, frame)?
+                        .is_truthy_checked()
+                        .map_err(Box::new)?
+                } else {
+                    false
+                };
+                Ok(Value::bool(result))
+            }
+            BinaryOp::Or => {
+                let lhs_bool = lhs.is_truthy_checked().map_err(Box::new)?;
+                let result = if lhs_bool {
+                    true
+                } else {
+                    self.evaluate_inner(rhs_ast, input, frame)?
+                        .is_truthy_checked()
+                        .map_err(Box::new)?
+                };
+                Ok(Value::bool(result))
+            }
             BinaryOp::Coalesce => {
                 if lhs.is_undefined() {
                     self.evaluate_inner(rhs_ast, input, frame)
@@ -813,7 +829,7 @@ impl<'a> Evaluator<'a> {
                 }
             }
             BinaryOp::Default => {
-                if lhs.is_truthy() {
+                if lhs.is_truthy_checked().map_err(Box::new)? {
                     Ok(lhs)
                 } else {
                     self.evaluate_inner(rhs_ast, input, frame)
@@ -1117,7 +1133,7 @@ impl<'a> Evaluator<'a> {
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
         let cond = self.evaluate_inner(cond, input, frame)?;
-        if cond.is_truthy() {
+        if cond.is_truthy_checked().map_err(Box::new)? {
             self.evaluate_inner(truthy, input, frame)
         } else if let Some(falsy) = falsy {
             self.evaluate_inner(falsy, input, frame)
@@ -1722,7 +1738,7 @@ impl<'a> Evaluator<'a> {
                         }
                     });
                 }
-            } else if val.is_truthy() {
+            } else if val.is_truthy_checked()? {
                 for item in input.members() {
                     result.push(item);
                 }
@@ -1749,12 +1765,12 @@ impl<'a> Evaluator<'a> {
                                 result.push(item);
                             }
                         });
-                    } else if index.is_truthy() {
+                    } else if index.is_truthy_checked()? {
                         result.push(item);
                     }
                 }
                 _ => {
-                    if index.is_truthy() {
+                    if index.is_truthy_checked()? {
                         result.push(item);
                     }
                 }
