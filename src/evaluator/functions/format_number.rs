@@ -560,61 +560,55 @@ pub fn fn_format_number<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 3);
-
-    let value_arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let (value_arg, (picture, opts)) =
+        super::arguments::number(&context, args, |a| Ok((a.text()?, a.optional_object()?)))?;
     if value_arg.is_undefined() {
         return Ok(Value::undefined());
     }
-    assert_arg!(value_arg.is_number(), context, 1);
-
-    let picture_arg = args.get(1).copied().unwrap_or_else(Value::undefined);
-    assert_arg!(picture_arg.is_string(), context, 2);
+    let Some(picture_str) = picture else {
+        bad_arg!(context, 2);
+    };
 
     let mut props = DecimalFormat::default();
-    if let Some(&opts) = args.get(2) {
-        if !opts.is_undefined() {
-            assert_arg!(opts.is_object(), context, 3);
-            for (k, v) in opts.entries() {
-                match k.as_str() {
-                    "decimal-separator" => props.decimal_separator = read_option_char(v, &context)?,
-                    "grouping-separator" => {
-                        props.grouping_separator = read_option_char(v, &context)?;
-                    }
-                    "exponent-separator" => {
-                        props.exponent_separator = read_option_char(v, &context)?;
-                    }
-                    "minus-sign" => {
-                        assert_arg!(v.is_string(), context, 3);
-                        props.minus_sign = v.as_str().into_owned();
-                    }
-                    "percent" => {
-                        assert_arg!(v.is_string(), context, 3);
-                        props.percent = v.as_str().into_owned();
-                    }
-                    "per-mille" => {
-                        assert_arg!(v.is_string(), context, 3);
-                        props.per_mille = v.as_str().into_owned();
-                    }
-                    "zero-digit" => props.zero_digit = read_option_char(v, &context)?,
-                    "digit" => props.digit = read_option_char(v, &context)?,
-                    "pattern-separator" => props.pattern_separator = read_option_char(v, &context)?,
-                    "infinity" => {
-                        assert_arg!(v.is_string(), context, 3);
-                        props.infinity = v.as_str().into_owned();
-                    }
-                    "NaN" => {
-                        assert_arg!(v.is_string(), context, 3);
-                        props.nan = v.as_str().into_owned();
-                    }
-                    _ => {}
+    if let Some(opts) = opts {
+        for (k, v) in opts.entries() {
+            match k.as_str() {
+                "decimal-separator" => props.decimal_separator = read_option_char(v, &context)?,
+                "grouping-separator" => {
+                    props.grouping_separator = read_option_char(v, &context)?;
                 }
+                "exponent-separator" => {
+                    props.exponent_separator = read_option_char(v, &context)?;
+                }
+                "minus-sign" => {
+                    assert_arg!(v.is_string(), context, 3);
+                    props.minus_sign = v.as_str().into_owned();
+                }
+                "percent" => {
+                    assert_arg!(v.is_string(), context, 3);
+                    props.percent = v.as_str().into_owned();
+                }
+                "per-mille" => {
+                    assert_arg!(v.is_string(), context, 3);
+                    props.per_mille = v.as_str().into_owned();
+                }
+                "zero-digit" => props.zero_digit = read_option_char(v, &context)?,
+                "digit" => props.digit = read_option_char(v, &context)?,
+                "pattern-separator" => props.pattern_separator = read_option_char(v, &context)?,
+                "infinity" => {
+                    assert_arg!(v.is_string(), context, 3);
+                    props.infinity = v.as_str().into_owned();
+                }
+                "NaN" => {
+                    assert_arg!(v.is_string(), context, 3);
+                    props.nan = v.as_str().into_owned();
+                }
+                _ => {}
             }
         }
     }
 
     let family = props.digit_family();
-    let picture_str = picture_arg.as_str();
     let subpictures: Vec<Vec<char>> = picture_str
         .split(props.pattern_separator)
         .map(|s| s.chars().collect())
@@ -804,5 +798,44 @@ mod tests {
             let out = expr.evaluate(Some("{}"), None).unwrap();
             assert_eq!(out.serialize(false), expected, "for picture {pic:?}");
         }
+    }
+
+    #[test]
+    fn format_number_applies_custom_decimal_format_options() {
+        let arena = Bump::new();
+        let eval_str = |expr: &str| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(Some("{}"), None)
+                .unwrap()
+                .as_str()
+                .into_owned()
+        };
+
+        assert_eq!(
+            eval_str(r#"$formatNumber(123, "0E0", {"exponent-separator": "E"})"#),
+            "1E2"
+        );
+        assert_eq!(
+            eval_str(r#"$formatNumber(-5, "0", {"minus-sign": "~"})"#),
+            "~5"
+        );
+        assert_eq!(
+            eval_str(r#"$formatNumber(0.5, "0P", {"percent": "P"})"#),
+            "50P"
+        );
+        assert_eq!(eval_str(r#"$formatNumber(5, "D0", {"digit": "D"})"#), "5");
+        assert_eq!(
+            eval_str(r#"$formatNumber(-5, "0|neg0", {"pattern-separator": "|"})"#),
+            "neg5"
+        );
+        assert_eq!(
+            eval_str(r#"$formatNumber(1 / 0, "0", {"infinity": "INF"})"#),
+            "INF"
+        );
+        assert_eq!(
+            eval_str(r#"$formatNumber(0 / 0, "0", {"NaN": "NOTNUM"})"#),
+            "NOTNUM"
+        );
     }
 }

@@ -92,9 +92,11 @@ fn has_modifiers(node: &Ast) -> bool {
 
 fn builtin_uses_implicit_ctx(name: &str, arg_count: usize) -> bool {
     match name {
-        "each" | "sift" => arg_count < 2,
-        "boolean" | "clone" | "keys" | "length" | "merge" | "not" | "number" | "round"
-        | "spread" | "string" => arg_count == 0,
+        "formatNumber" | "fromMillis" => arg_count < 3,
+        "each" | "formatInteger" | "lookup" | "parseInteger" | "power" | "sift" => arg_count < 2,
+        "abs" | "boolean" | "ceil" | "clone" | "decodeUrl" | "decodeUrlComponent" | "encodeUrl"
+        | "encodeUrlComponent" | "floor" | "formatBase" | "keys" | "length" | "merge" | "not"
+        | "number" | "round" | "spread" | "sqrt" | "string" | "toMillis" => arg_count == 0,
         _ => false,
     }
 }
@@ -637,6 +639,32 @@ mod tests {
         assert!(builtin_uses_implicit_ctx("sift", 0));
         assert!(builtin_uses_implicit_ctx("sift", 1));
         assert!(!builtin_uses_implicit_ctx("sift", 2));
+        for name in [
+            "abs",
+            "ceil",
+            "decodeUrl",
+            "decodeUrlComponent",
+            "encodeUrl",
+            "encodeUrlComponent",
+            "floor",
+            "formatBase",
+            "sqrt",
+            "toMillis",
+        ] {
+            assert!(builtin_uses_implicit_ctx(name, 0), "{name}(0)");
+            assert!(!builtin_uses_implicit_ctx(name, 1), "{name}(1)");
+        }
+        for name in ["formatInteger", "lookup", "parseInteger", "power"] {
+            assert!(builtin_uses_implicit_ctx(name, 0), "{name}(0)");
+            assert!(builtin_uses_implicit_ctx(name, 1), "{name}(1)");
+            assert!(!builtin_uses_implicit_ctx(name, 2), "{name}(2)");
+        }
+        for name in ["formatNumber", "fromMillis"] {
+            assert!(builtin_uses_implicit_ctx(name, 0), "{name}(0)");
+            assert!(builtin_uses_implicit_ctx(name, 1), "{name}(1)");
+            assert!(builtin_uses_implicit_ctx(name, 2), "{name}(2)");
+            assert!(!builtin_uses_implicit_ctx(name, 3), "{name}(3)");
+        }
 
         // Filter stage, root-var path, and block/ternary modifier propagation keep minimal masks.
         assert_eq!(
