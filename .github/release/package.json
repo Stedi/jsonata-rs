@@ -1,6 +1,9 @@
 {
   "name": "jsonata-rs-release",
   "private": true,
+  "engines": {
+    "npm": "11"
+  },
   "devDependencies": {
     "@semantic-release/exec": "7.1.0",
     "semantic-release": "26.0.2"

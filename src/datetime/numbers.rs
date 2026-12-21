@@ -73,6 +73,9 @@ pub(super) fn letters(mut n: u32) -> String {
 
 pub(super) fn parse_letters(text: &str) -> Option<i32> {
     text.bytes().try_fold(0i32, |n, b| {
+        if !b.is_ascii_lowercase() {
+            return None;
+        }
         n.checked_mul(26)?.checked_add(i32::from(b - b'a' + 1))
     })
 }
@@ -212,7 +215,20 @@ pub(super) fn parse_words(text: &str) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{digit_zero, parse_roman, words};
+    use super::{digit_zero, parse_letters, parse_roman, words};
+
+    #[test]
+    fn parse_letters_rejects_non_lowercase_ascii() {
+        assert_eq!(parse_letters("a"), Some(1));
+        assert_eq!(parse_letters("z"), Some(26));
+        assert_eq!(parse_letters("aa"), Some(27));
+        assert_eq!(parse_letters("A"), None);
+        assert_eq!(parse_letters("0"), None);
+        assert_eq!(parse_letters("`"), None);
+        assert_eq!(parse_letters("{"), None);
+        assert_eq!(parse_letters("aA"), None);
+        assert_eq!(parse_letters("é"), None);
+    }
 
     #[test]
     fn digit_zero_checks_upper_bound_of_unicode_digit_block() {

@@ -11,8 +11,9 @@ pub fn parse_timezone_offset(zone: &str) -> Option<i32> {
         return None;
     }
     let offset = zone.parse::<i32>().ok()?;
-    let minutes = offset / 100 * 60 + offset % 100;
-    (minutes.abs() < 24 * 60).then_some(minutes)
+    let hours = offset / 100;
+    let minutes = offset % 100;
+    (hours.abs() < 24 && minutes.abs() < 60).then_some(hours * 60 + minutes)
 }
 
 pub fn format_date(
@@ -247,7 +248,16 @@ mod tests {
         assert_eq!(parse_timezone_offset("+05"), None);
         assert_eq!(parse_timezone_offset("-12345"), None);
         assert_eq!(parse_timezone_offset("+12ab"), None);
-        assert!(parse_timezone_offset("+0530").is_some());
+        assert_eq!(parse_timezone_offset("+0530"), Some(330));
+        assert_eq!(parse_timezone_offset("-0530"), Some(-330));
+        assert_eq!(parse_timezone_offset("+2359"), Some(1439));
+        assert_eq!(parse_timezone_offset("-2359"), Some(-1439));
+        assert_eq!(parse_timezone_offset("+0060"), None);
+        assert_eq!(parse_timezone_offset("-0060"), None);
+        assert_eq!(parse_timezone_offset("+0099"), None);
+        assert_eq!(parse_timezone_offset("-0099"), None);
+        assert_eq!(parse_timezone_offset("+2400"), None);
+        assert_eq!(parse_timezone_offset("-2400"), None);
     }
 
     #[test]

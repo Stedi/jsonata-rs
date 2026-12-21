@@ -218,8 +218,22 @@ impl Symbol for Token {
             TokenKind::Or => binary!(Or),
             TokenKind::In => binary!(In),
             TokenKind::Apply => binary!(Apply),
-            TokenKind::Coalesce => binary!(Coalesce),
-            TokenKind::Default => binary!(Default),
+            TokenKind::Coalesce => Ok(Ast::new(
+                AstKind::Binary(
+                    BinaryOp::Coalesce,
+                    Box::new(left),
+                    Box::new(parser.expression(0)?),
+                ),
+                self.char_index,
+            )),
+            TokenKind::Default => Ok(Ast::new(
+                AstKind::Binary(
+                    BinaryOp::Default,
+                    Box::new(left),
+                    Box::new(parser.expression(0)?),
+                ),
+                self.char_index,
+            )),
 
             // Function calls or lambda definitions
             TokenKind::LeftParen => {
@@ -513,7 +527,10 @@ fn parse_object(parser: &mut Parser) -> Result<Object> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Error, Expression};
+    use bumpalo::Bump;
+
+    use super::{AstKind, BinaryOp};
+    use crate::{Error, Expression, JsonAta};
 
     #[test]
     fn unterminated_template_reports_expected_closing_delimiter() {
@@ -537,5 +554,102 @@ mod tests {
         assert_eq!(err.code(), "S0108");
         assert!(matches!(err, Error::S0108UnescapedTemplateBrace(_)));
         assert!(err.to_string().contains("`}`"), "got: {err}");
+    }
+
+    #[test]
+    fn coalesce_and_default_parse_rhs_with_binding_power_zero() {
+        type AstCheck = fn(&AstKind) -> bool;
+        let rhs_cases: [(&str, AstCheck); 9] = [
+            ("b and c", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::And, _, _))
+            }),
+            ("b or c", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::Or, _, _))
+            }),
+            ("b ?: c", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::Default, _, _))
+            }),
+            ("b ?? c", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::Coalesce, _, _))
+            }),
+            ("b ? c : d", |k| matches!(k, AstKind::Ternary { .. })),
+            ("b ~> $string()", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::Apply, _, _))
+            }),
+            ("b & c", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::Concat, _, _))
+            }),
+            ("b + c", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::Add, _, _))
+            }),
+            ("$x := c", |k| {
+                matches!(k, AstKind::Binary(BinaryOp::Bind, _, _))
+            }),
+        ];
+
+        for (op_str, expected_op) in [("??", BinaryOp::Coalesce), ("?:", BinaryOp::Default)] {
+            for (rhs_src, expected_rhs) in rhs_cases {
+                let expr = format!("a {op_str} {rhs_src}");
+                let parsed = Expression::parse(&expr).unwrap();
+                match &parsed.ast().kind {
+                    AstKind::Binary(op, _, rhs) => {
+                        assert_eq!(*op, expected_op, "unexpected root op for `{expr}`");
+                        assert!(
+                            expected_rhs(&rhs.kind),
+                            "expected `{rhs_src}` inside RHS for `{expr}`, got {:?}",
+                            rhs.kind
+                        );
+                    }
+                    other => panic!("expected binary {expected_op:?} for `{expr}`, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coalesce_and_default_rhs_precedence_evaluation() {
+        let data = r#"{"a":1,"b":2,"f":false,"z":0,"s":"hi"}"#;
+        let cases = [
+            ("a ?? b and false", "1"),
+            ("missing ?? f and true", "false"),
+            ("a ?? false or true", "1"),
+            ("f ?? a ?: b", "false"),
+            ("missing ?? f ?: b", "2"),
+            ("a ?? b ?? 99", "1"),
+            ("a ?? false ? 10 : 20", "1"),
+            ("missing ?? false ? 10 : 20", "20"),
+            ("a ?? b ~> $string()", "1"),
+            ("missing ?? b ~> $string()", "\"2\""),
+            ("a ?? s & \"!\"", "1"),
+            ("missing ?? s & \"!\"", "\"hi!\""),
+            ("a ?? b + 3", "1"),
+            ("missing ?? b + 3", "5"),
+            ("a ?: b and false", "1"),
+            ("f ?: true and false", "false"),
+            ("a ?: false or true", "1"),
+            ("a ?: f ?: b", "1"),
+            ("f ?: z ?: b", "2"),
+            ("a ?: f ?? b", "1"),
+            ("f ?: missing ?? b", "2"),
+            ("a ?: false ? 10 : 20", "1"),
+            ("f ?: true ? 10 : 20", "10"),
+            ("a ?: b ~> $string()", "1"),
+            ("f ?: b ~> $string()", "\"2\""),
+            ("a ?: s & \"!\"", "1"),
+            ("f ?: s & \"!\"", "\"hi!\""),
+            ("a ?: b + 3", "1"),
+            ("f ?: b + 3", "5"),
+            ("($x := 0; 1 ?? $x := 2; $x)", "0"),
+            ("($x := 0; 1 ?: $x := 2; $x)", "0"),
+            ("false and missing ?? true", "false"),
+            ("true or f ?: false", "true"),
+        ];
+
+        for (expr, expected) in cases {
+            let arena = Bump::new();
+            let compiled = JsonAta::new(expr, &arena).unwrap();
+            let result = compiled.evaluate(Some(data), None).unwrap();
+            assert_eq!(result.serialize(false), expected, "expr: `{expr}`");
+        }
     }
 }

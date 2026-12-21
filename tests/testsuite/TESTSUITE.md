@@ -42,17 +42,15 @@ should be associated with.
 
 ## Sync upstream releases
 
-The [daily workflow](../../.github/workflows/sync-jsonata.yml) imports new tests into `automation/jsonata-upstream/<tag>` and preserves existing classifications.
+The [daily workflow](../../.github/workflows/sync-jsonata.yml) compares the latest JSONata release with the tag and commit in `tests/testsuite/UPSTREAM` on `main`. Until the full import merges, each run regenerates a single PR on `automation/sync-jsonata` from the latest `main`. The run summary links to that PR.
 
-Reruns reuse the original release and any saved results. Start a new run to fetch the latest release.
+- New cases go in `groups/` so the PR's native Rust and WASI checks expose regressions. Fix failures in separate PRs, then rerun the workflow after those fixes merge. The workflow replaces edits made directly on the automation branch.
+- The importer puts a case in `skip/` only when the harness cannot check an assertion. It records the reason in `skipReason`. Existing cases keep their classification. Document any deliberate skip in the fixture.
+- If upstream changes an existing expectation, dataset or expression file, the import stops. Reconcile the difference on `main` before retrying.
 
-- `groups/` includes tests that pass on native Rust and WASI, plus failures for implemented functions. The workflow tracks these failures in one GitHub issue per function.
-- `skip/` contains other failures and unsupported assertions.
-
-Local imports require Wasmtime and never open issues.
+To reproduce the import locally, use a clean checkout and the desired upstream tag.
 
 ```sh
-rustup target add wasm32-wasip1
 git clone --depth 1 --branch v2.3.3 https://github.com/jsonata-js/jsonata.git /tmp/jsonata-upstream
 cargo xtask sync-jsonata /tmp/jsonata-upstream v2.3.3
 ```
