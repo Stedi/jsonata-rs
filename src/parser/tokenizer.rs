@@ -160,8 +160,12 @@ impl TokenKind {
                 | ForwardSlash
                 | Pipe
                 | Bind
+                | At
+                | Hash
+                | Caret
                 | And
                 | Or
+                | In
                 | Equal
                 | NotEqual
                 | LeftAngleBracket
@@ -849,7 +853,14 @@ impl<'a> Tokenizer<'a> {
             }
         };
 
-        self.previous_token_kind = kind.clone();
+        self.previous_token_kind =
+            if matches!(kind, Or | In | And) && self.previous_token_kind.can_precede_regex() {
+                // When `or`, `in`, or `and` appears in prefix position it acts as a field name,
+                // so a following `/` is division (e.g. `in / 2`), not a regex literal.
+                Name(String::new())
+            } else {
+                kind.clone()
+            };
 
         let token = Token {
             kind,
@@ -1371,6 +1382,85 @@ mod tests {
                 expr
             );
         }
+    }
+
+    #[test]
+    fn regex_and_division_after_in_and_binary_operators() {
+        for expr in [
+            "1 in /a/",
+            "1 in /a/i",
+            "in in /a/",
+            "a.in in /a/",
+            "* in /a/",
+            "«x» in /a/",
+            "or or /a/",
+            "and and /a/",
+            "a @ /a/",
+            "a # /a/",
+            "a ^ /a/",
+        ] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
+                panic!("Failed to tokenize {}: {:?}", expr, e);
+            });
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(&t.kind, TokenKind::Regex(r) if r.as_pattern() == "a")),
+                "Should contain /a/ regex token in: {}",
+                expr
+            );
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::ForwardSlash)),
+                "Should not contain ForwardSlash in: {}",
+                expr
+            );
+        }
+
+        // Keyword operators in prefix position are field names, so `/` stays division
+        for expr in [
+            "in / 2",
+            "or / 2",
+            "and / 2",
+            "a.in / 2",
+            "a.or / 2",
+            "a.and / 2",
+            "1 + in / 2",
+            "1 in in / 2",
+        ] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
+                panic!("Failed to tokenize {}: {:?}", expr, e);
+            });
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::ForwardSlash)),
+                "Should tokenize / as ForwardSlash in: {}",
+                expr
+            );
+            assert!(
+                !tokens.iter().any(|t| matches!(t.kind, TokenKind::Regex(_))),
+                "Should not tokenize / as Regex in: {}",
+                expr
+            );
+        }
+
+        // Prefix keyword field name followed by `<<` parses `<` then template `<<...>>`
+        for expr in ["in<<<b>>", "or<<<b>>", "and<<<b>>"] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap();
+            assert_eq!(tokens[1].kind, TokenKind::LeftAngleBracket, "expr: {expr}");
+            assert_eq!(
+                tokens[2].kind,
+                TokenKind::TemplateStart("<<"),
+                "expr: {expr}"
+            );
+        }
+
+        // Binary `in` followed by `<<` starts a template directly
+        let tokens = collect_tokens(Tokenizer::new(r#""b" in <<b>>"#)).unwrap();
+        assert_eq!(tokens[1].kind, TokenKind::In);
+        assert_eq!(tokens[2].kind, TokenKind::TemplateStart("<<"));
     }
 
     #[test]
