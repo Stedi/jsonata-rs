@@ -15,7 +15,7 @@
         "description": "$match with custom matcher respects limit",
         "expr": "($m := λ($s){{'match':'a','start':0,'end':1,'groups':['A'],'next':λ(){{'match':'b','start':1,'end':2,'groups':['B']}}}}; $match('ab', $m, 1))",
         "data": null,
-        "result": [{"match": "a", "index": 0, "groups": ["A"]}]
+        "result": {"match": "a", "index": 0, "groups": ["A"]}
     },
     {
         "description": "$split with custom matcher and limit",
@@ -118,5 +118,35 @@
         "expr": "($m := λ($s){{'match':'x','start':5,'end':2,'groups':[]}}; $replace('abc', $m, 'y'))",
         "data": null,
         "result": "abcy"
+    },
+    {
+        "description": "$match with custom matcher returning 0 matches evaluates to undefined",
+        "expr": "($m := λ($s){undefined}; $match('abc', $m))",
+        "data": null,
+        "undefinedResult": true
+    },
+    {
+        "description": "$match with custom matcher and limit 0 evaluates to undefined without invoking matcher",
+        "expr": "($m := λ($s){{'bad': true}}; $match('abc', $m, 0))",
+        "data": null,
+        "undefinedResult": true
+    },
+    {
+        "description": "$match with custom matcher returning 1 match unwraps to single object",
+        "expr": "($m := λ($s){{'match':'a','start':0,'end':1,'groups':['A'],'next':λ(){undefined}}}; $match('ab', $m))",
+        "data": null,
+        "result": {"match": "a", "index": 0, "groups": ["A"]}
+    },
+    {
+        "description": "$match with custom matcher returning multiple matches evaluates to array",
+        "expr": "($m := λ($s){{'match':'a','start':0,'end':1,'groups':['A'],'next':λ(){{'match':'b','start':1,'end':2,'groups':['B'],'next':λ(){undefined}}}}}; $match('ab', $m))",
+        "data": null,
+        "result": [{"match": "a", "index": 0, "groups": ["A"]}, {"match": "b", "index": 1, "groups": ["B"]}]
+    },
+    {
+        "description": "[$match(...)] with custom matcher always produces an array",
+        "expr": "($m0 := λ($s){undefined}; $m1 := λ($s){{'match':'a','start':0,'end':1,'groups':['A'],'next':λ(){undefined}}}; $m2 := λ($s){{'match':'a','start':0,'end':1,'groups':['A'],'next':λ(){{'match':'b','start':1,'end':2,'groups':['B'],'next':λ(){undefined}}}}}; [[$match('ab', $m0)], [$match('ab', $m1)], [$match('ab', $m2)]])",
+        "data": null,
+        "result": [[], [{"match": "a", "index": 0, "groups": ["A"]}], [{"match": "a", "index": 0, "groups": ["A"]}, {"match": "b", "index": 1, "groups": ["B"]}]]
     }
 ]
