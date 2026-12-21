@@ -1,11 +1,91 @@
 #![cfg(test)]
 
 use bumpalo::Bump;
-use jsonata_rs::{ArrayFlags, JsonAta, Value};
+use jsonata_rs::{ArrayFlags, Error, JsonAta, Value};
 use std::fs;
 use std::path;
 
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
+
+fn assert_error(case: &Value<'_>, error: &Error, expr: &str) {
+    let expected_code = if case["error"]["code"].is_undefined() {
+        &case["code"]
+    } else {
+        &case["error"]["code"]
+    };
+    assert_eq!(
+        *expected_code,
+        error.code(),
+        "Unexpected error code for {expr}: {error}"
+    );
+
+    if !case["token"].is_undefined() {
+        assert_eq!(
+            Some(case["token"].as_str().as_ref()),
+            error.token(),
+            "Unexpected error token for {expr}: {error:?}"
+        );
+    }
+
+    if case["error"].is_object() {
+        for (key, expected) in case["error"].entries() {
+            match key.as_str() {
+                "code" => {
+                    assert_eq!(
+                        expected.as_str().as_ref(),
+                        error.code(),
+                        "Unexpected error.code for {expr}: {error:?}"
+                    );
+                }
+                "token" => {
+                    assert_eq!(
+                        Some(expected.as_str().as_ref()),
+                        error.token(),
+                        "Unexpected error.token for {expr}: {error:?}"
+                    );
+                }
+                "position" => {
+                    assert_eq!(
+                        Some(expected.as_usize()),
+                        error.position(),
+                        "Unexpected error.position for {expr}: {error:?}"
+                    );
+                }
+                "message" => {
+                    assert_eq!(
+                        expected.as_str().as_ref(),
+                        error.message(),
+                        "Unexpected error.message for {expr}: {error:?}"
+                    );
+                }
+                "index" => {
+                    assert_eq!(
+                        Some(expected.as_usize()),
+                        error.index(),
+                        "Unexpected error.index for {expr}: {error:?}"
+                    );
+                }
+                "functionName" => {
+                    assert_eq!(
+                        Some(expected.as_str().as_ref()),
+                        error.function_name(),
+                        "Unexpected error.functionName for {expr}: {error:?}"
+                    );
+                }
+                "value" => {
+                    assert_eq!(
+                        Some(expected.serialize(false)),
+                        error.value_json(),
+                        "Unexpected error.value for {expr}: {error:?}"
+                    );
+                }
+                other => {
+                    panic!("Unsupported error assertion field `{other}` in test case for {expr}");
+                }
+            }
+        }
+    }
+}
 
 fn test_case(resource: &str) {
     let arena = Bump::new();
@@ -132,13 +212,13 @@ fn test_case(resource: &str) {
                     }
                     Err(error) => {
                         eprintln!("ERROR: {}", error);
-                        assert_eq!(*expected_code, error.code());
+                        assert_error(case, &error, &expr);
                     }
                 }
             }
             Err(error) => {
                 eprintln!("{}", error);
-                assert_eq!(*expected_code, error.code());
+                assert_error(case, &error, &expr);
             }
         }
     }

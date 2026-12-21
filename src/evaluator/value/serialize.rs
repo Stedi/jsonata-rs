@@ -43,6 +43,12 @@ static ESCAPED: [u8; 256] = [
     __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, __, // F
 ];
 
+pub(crate) fn serialize_wtf8_json(bytes: &[u8]) -> String {
+    let mut serializer = Serializer::new(DumpFormatter, false);
+    serializer.write_wtf8(bytes);
+    String::from_utf8(serializer.output).unwrap_or_default()
+}
+
 pub trait Formatter {
     fn write_min(&self, output: &mut Vec<u8>, slice: &[u8], min: u8);
     fn new_line(&self, output: &mut Vec<u8>);
@@ -581,14 +587,14 @@ mod tests {
         arr_inf.push(Value::number(&arena, f64::INFINITY));
         assert!(matches!(
             Serializer::new(DumpFormatter, true).serialize(arr_inf),
-            Err(crate::Error::D1001NumberOfOutRange(_))
+            Err(crate::Error::D1001NumberOfOutRange(..))
         ));
 
         let obj_neg_inf = Value::object(&arena);
         obj_neg_inf.insert("a", Value::number(&arena, f64::NEG_INFINITY));
         assert!(matches!(
             Serializer::new(DumpFormatter, true).serialize(obj_neg_inf),
-            Err(crate::Error::D1001NumberOfOutRange(_))
+            Err(crate::Error::D1001NumberOfOutRange(..))
         ));
     }
 }

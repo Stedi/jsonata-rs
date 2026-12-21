@@ -237,11 +237,20 @@ impl<'a> Evaluator<'a> {
             AstKind::Name(ref name) => fn_lookup_internal(self.arena, input, name),
             AstKind::Lambda { .. } => Value::lambda(self.arena, node, input, frame),
             AstKind::Function {
+                ref name,
                 ref proc,
                 ref args,
                 is_partial,
-                ..
-            } => self.evaluate_function(input, proc, args, is_partial, frame, None)?,
+            } => self.evaluate_function(
+                node.char_index,
+                name,
+                input,
+                proc,
+                args,
+                is_partial,
+                frame,
+                None,
+            )?,
             AstKind::Wildcard => self.evaluate_wildcard_boxed(input)?,
             AstKind::Descendent => self.evaluate_descendants_boxed(input)?,
             AstKind::Parent(ref ancestor) => ancestor
@@ -800,24 +809,28 @@ impl<'a> Evaluator<'a> {
                 self.finish_concat_op(node.char_index, lhs, rhs, input, frame)
             }
             BinaryOp::And => {
-                let lhs_bool = lhs.is_truthy_checked().map_err(Box::new)?;
+                let lhs_bool = lhs
+                    .is_truthy_checked()
+                    .map_err(|err| Box::new(err.with_location(node.char_index, "and")))?;
                 let result = if lhs_bool {
                     self.evaluate_inner(rhs_ast, input, frame)?
                         .is_truthy_checked()
-                        .map_err(Box::new)?
+                        .map_err(|err| Box::new(err.with_location(node.char_index, "and")))?
                 } else {
                     false
                 };
                 Ok(Value::bool(result))
             }
             BinaryOp::Or => {
-                let lhs_bool = lhs.is_truthy_checked().map_err(Box::new)?;
+                let lhs_bool = lhs
+                    .is_truthy_checked()
+                    .map_err(|err| Box::new(err.with_location(node.char_index, "or")))?;
                 let result = if lhs_bool {
                     true
                 } else {
                     self.evaluate_inner(rhs_ast, input, frame)?
                         .is_truthy_checked()
-                        .map_err(Box::new)?
+                        .map_err(|err| Box::new(err.with_location(node.char_index, "or")))?
                 };
                 Ok(Value::bool(result))
             }
@@ -983,10 +996,8 @@ impl<'a> Evaluator<'a> {
             )));
         }
 
-        let lhs = isize::try_from(lhs_f as i128)
-            .map_err(|_| Box::new(Error::D1001NumberOfOutRange(lhs_f)))?;
-        let rhs = isize::try_from(rhs_f as i128)
-            .map_err(|_| Box::new(Error::D1001NumberOfOutRange(rhs_f)))?;
+        let lhs = isize::try_from(lhs_f as i128).map_err(|_| Box::new(Error::d1001(lhs_f)))?;
+        let rhs = isize::try_from(rhs_f as i128).map_err(|_| Box::new(Error::d1001(rhs_f)))?;
 
         Ok(Value::range(self.arena, lhs, rhs))
     }
@@ -1053,14 +1064,23 @@ impl<'a> Evaluator<'a> {
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
         if let AstKind::Function {
+            ref name,
             ref proc,
             ref args,
             is_partial: false,
-            ..
         } = rhs_ast.kind
         {
             // Function invocation with lhs as the first argument
-            self.evaluate_function(input, proc, args, false, frame, Some(lhs))
+            self.evaluate_function(
+                rhs_ast.char_index,
+                name,
+                input,
+                proc,
+                args,
+                false,
+                frame,
+                Some(lhs),
+            )
         } else {
             let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
 
@@ -1077,6 +1097,7 @@ impl<'a> Evaluator<'a> {
 
                 self.apply_function_inner(
                     lhs_ast.char_index,
+                    "",
                     Value::undefined(),
                     chain,
                     &[lhs, rhs],
@@ -1085,6 +1106,7 @@ impl<'a> Evaluator<'a> {
             } else {
                 let result = self.apply_function_inner(
                     rhs_ast.char_index,
+                    "",
                     Value::undefined(),
                     rhs,
                     &[lhs],
@@ -1958,8 +1980,11 @@ impl<'a> Evaluator<'a> {
         Ok(Value::lambda(self.arena, &lambda_ast, input, partial_frame))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_function(
         &self,
+        char_index: usize,
+        name: &str,
         input: &'a Value<'a>,
         proc: &Ast,
         args: &[Ast],
@@ -1994,7 +2019,7 @@ impl<'a> Evaluator<'a> {
                 *slot = self.evaluate_inner(arg, input, frame)?;
             }
 
-            self.apply_function_inner(proc.char_index, input, evaluated_proc, arg_slice, frame)?
+            self.apply_function_inner(char_index, name, input, evaluated_proc, arg_slice, frame)?
         } else {
             let mut evaluated_args = BumpVec::with_capacity_in(total_args, self.arena);
 
@@ -2007,7 +2032,8 @@ impl<'a> Evaluator<'a> {
             }
 
             self.apply_function_inner(
-                proc.char_index,
+                char_index,
+                name,
                 input,
                 evaluated_proc,
                 &evaluated_args,
@@ -2072,7 +2098,10 @@ impl<'a> Evaluator<'a> {
             } = ast.kind
             {
                 if let AstKind::Function {
-                    ref proc, ref args, ..
+                    ref name,
+                    ref proc,
+                    ref args,
+                    ..
                 } = body.kind
                 {
                     let next = self.evaluate_inner(proc, lambda_input, *lambda_frame)?;
@@ -2083,6 +2112,7 @@ impl<'a> Evaluator<'a> {
                         }
                         result = self.apply_function_inner(
                             proc.char_index,
+                            name,
                             lambda_input,
                             next,
                             arg_slice,
@@ -2099,6 +2129,7 @@ impl<'a> Evaluator<'a> {
                         }
                         result = self.apply_function_inner(
                             proc.char_index,
+                            name,
                             lambda_input,
                             next,
                             &evaluated_args,
@@ -2124,13 +2155,21 @@ impl<'a> Evaluator<'a> {
         evaluated_args: &[&'a Value<'a>],
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
-        self.apply_function_inner(char_index, input, evaluated_proc, evaluated_args, *frame)
-            .map_err(|e| *e)
+        self.apply_function_inner(
+            char_index,
+            "",
+            input,
+            evaluated_proc,
+            evaluated_args,
+            *frame,
+        )
+        .map_err(|e| *e)
     }
 
     fn apply_function_inner(
         &self,
         char_index: usize,
+        token: &str,
         input: &'a Value<'a>,
         evaluated_proc: &'a Value<'a>,
         evaluated_args: &[&'a Value<'a>],
@@ -2183,7 +2222,10 @@ impl<'a> Evaluator<'a> {
                 ref text,
                 offset,
             } => self.build_regex_match_boxed(char_index, regex, text.as_str(), *offset, true),
-            _ => Err(Box::new(Error::T1006InvokedNonFunction(char_index))),
+            _ => Err(Box::new(Error::T1006InvokedNonFunction(
+                char_index,
+                token.to_string(),
+            ))),
         }
     }
 
@@ -2264,14 +2306,17 @@ impl<'a> Evaluator<'a> {
                     char_index,
                     1,
                     "transform".to_string(),
+                    None,
                 )));
             }
             [input] => input,
-            _ => {
+            [_, second, ..] => {
+                let value = (!second.is_undefined()).then(|| second.serialize(false));
                 return Err(Box::new(Error::T0410ArgumentNotValid(
                     char_index,
                     2,
                     "transform".to_string(),
+                    value,
                 )));
             }
         };
@@ -2379,6 +2424,7 @@ impl<'a> Evaluator<'a> {
                 pattern_ast.char_index,
                 1,
                 "undefined".to_string(),
+                Some(input.serialize(false)),
             ));
         }
 
@@ -2747,7 +2793,7 @@ mod tests {
             .evaluate(None, None)
             .unwrap_err();
         assert!(
-            matches!(no_args, Error::T0410ArgumentNotValid(_, 1, _)),
+            matches!(no_args, Error::T0410ArgumentNotValid(_, 1, _, _)),
             "expected T0410 arg 1, got {no_args}"
         );
         let too_many_args = JsonAta::new(r#"(|$|{"b": 2}|)({}, {})"#, &arena)
@@ -2755,7 +2801,7 @@ mod tests {
             .evaluate(None, None)
             .unwrap_err();
         assert!(
-            matches!(too_many_args, Error::T0410ArgumentNotValid(_, 2, _)),
+            matches!(too_many_args, Error::T0410ArgumentNotValid(_, 2, _, _)),
             "expected T0410 arg 2, got {too_many_args}"
         );
 

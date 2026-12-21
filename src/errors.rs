@@ -1,5 +1,8 @@
 use std::{char, error, fmt};
 
+use crate::evaluator::value::serialize::serialize_wtf8_json;
+use crate::Wtf8Buf;
+
 /// User-facing error codes and messages. These codes are defined in the Javascript implementation here:
 /// <https://github.com/jsonata-js/jsonata/blob/9e6b8e6d081e34fbd72fe24ccd703afa9248fec5/src/jsonata.js#L1941>
 #[derive(Debug, PartialEq)]
@@ -37,7 +40,7 @@ pub enum Error {
     S0402ChoiceWithParameterizedType(usize, String),
 
     // Runtime errors
-    D1001NumberOfOutRange(f64),
+    D1001NumberOfOutRange(f64, Option<usize>, Option<String>),
     D1002NegatingNonNumeric(usize, String),
     D1004ZeroLengthMatch(usize),
     D1009MultipleKeys(usize, String),
@@ -74,8 +77,8 @@ pub enum Error {
     D3121EvalDynamicError(usize, String),
     D3130UnsupportedIntegerSequence(usize, String),
     D3131MixedDecimalDigitGroups(usize),
-    D3141Assert(String),
-    D3137Error(String),
+    D3141Assert(usize, String),
+    D3137Error(usize, String),
     D3138Error(String),
     D3139Error(String),
     D3110InvalidTimestamp(String),
@@ -87,15 +90,15 @@ pub enum Error {
     D3133PictureStringNameModifierError(String),
     D3134TooManyTzDigits(String),
     D3135PictureStringNoClosingBracketError(String),
-    D3140MalformedUrl(usize, String, String),
+    D3140MalformedUrl(usize, String, Wtf8Buf),
 
     // Type errors
-    T0410ArgumentNotValid(usize, usize, String),
+    T0410ArgumentNotValid(usize, usize, String, Option<String>),
     T0411IncompatibleContext(usize, usize, String),
     T0412ArgumentMustBeArrayOfType(usize, usize, String, String),
     T1003NonStringKey(usize, String),
     T1005InvokedNonFunctionSuggest(usize, String),
-    T1006InvokedNonFunction(usize),
+    T1006InvokedNonFunction(usize, String),
     T1007PartialNonFunctionSuggest(usize, String),
     T1008PartialNonFunction(usize),
     T1010InvalidMatcher(usize, String),
@@ -258,229 +261,532 @@ impl Error {
             Error::InvalidJson(..) => "InvalidJson",
         }
     }
-}
 
-impl fmt::Display for Error {
-    #[allow(clippy::many_single_char_names)]
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        use Error::*;
+    pub(crate) fn d1001(value: f64) -> Self {
+        Self::D1001NumberOfOutRange(value, None, None)
+    }
 
-        if let InvalidJson(ref msg) = *self {
-            return write!(f, "Invalid JSON input: {}", msg);
+    pub(crate) fn with_location(self, position: usize, token: &str) -> Self {
+        match self {
+            Self::D1001NumberOfOutRange(value, pos, tok) => Self::D1001NumberOfOutRange(
+                value,
+                pos.or(Some(position)),
+                tok.or_else(|| Some(token.to_string())),
+            ),
+            other => other,
         }
+    }
 
-        write!(f, "{} @ ", self.code())?;
+    /// 1-based character position in the expression, matching JSONata JS `error.position`.
+    pub fn position(&self) -> Option<usize> {
+        use Error::*;
+        match *self {
+            S0101UnterminatedStringLiteral(p)
+            | S0102LexedNumberOutOfRange(p, _)
+            | S0103UnsupportedEscape(p, _)
+            | S0104InvalidUnicodeEscape(p)
+            | S0105UnterminatedQuoteProp(p)
+            | S0106UnterminatedComment(p)
+            | S0107UnterminatedTemplate(p, _)
+            | S0108UnescapedTemplateBrace(p)
+            | S0201SyntaxError(p, _)
+            | S0202UnexpectedToken(p, _, _)
+            | S0203ExpectedTokenBeforeEnd(p, _)
+            | S0204UnknownOperator(p, _)
+            | S0207UnexpectedEnd(p)
+            | S0208InvalidFunctionParam(p, _)
+            | S0209InvalidPredicate(p)
+            | S0210MultipleGroupBy(p)
+            | S0211InvalidUnary(p, _)
+            | S0212ExpectedVarLeft(p)
+            | S0213InvalidStep(p, _)
+            | S0214ExpectedVarRight(p, _)
+            | S0215BindingAfterPredicates(p)
+            | S0216BindingAfterSort(p)
+            | S0217InvalidParent(p)
+            | S0301EmptyRegex(p)
+            | S0302UnterminatedRegex(p)
+            | S0303InvalidRegex(p, _)
+            | S0401InvalidTypeParameter(p, _)
+            | S0402ChoiceWithParameterizedType(p, _)
+            | D1002NegatingNonNumeric(p, _)
+            | D1004ZeroLengthMatch(p)
+            | D1009MultipleKeys(p, _)
+            | D1014TransformOutsideCopy(p)
+            | D2014RangeOutOfBounds(p, _)
+            | D2016PaddingTooLong(p, _)
+            | D3001StringNotFinite(p)
+            | D3010EmptyPattern(p)
+            | D3011NegativeLimit(p)
+            | D3012InvalidReplacementType(p)
+            | D3020NegativeLimit(p)
+            | D3030NonNumericCast(p, _)
+            | D3040NegativeLimit(p)
+            | D3060SqrtNegative(p, _)
+            | D3061PowUnrepresentable(p, _, _)
+            | D3070InvalidDefaultSort(p)
+            | D3080PictureTooManySubpictures(p)
+            | D3081MultipleDecimalSeparators(p)
+            | D3082MultiplePercent(p)
+            | D3083MultiplePerMille(p)
+            | D3084PercentAndPerMille(p)
+            | D3085NoMantissaDigits(p)
+            | D3086PassiveBetweenActive(p)
+            | D3087GroupingAdjacentDecimal(p)
+            | D3088GroupingAtEndOfInteger(p)
+            | D3089AdjacentGroupingSeparators(p)
+            | D3090IntegerDigitFollowedByOptional(p)
+            | D3091FractionOptionalFollowedByDigit(p)
+            | D3092PercentWithExponent(p)
+            | D3093InvalidExponentDigits(p)
+            | D3100InvalidRadix(p, _)
+            | D3120EvalSyntaxError(p, _)
+            | D3121EvalDynamicError(p, _)
+            | D3130UnsupportedIntegerSequence(p, _)
+            | D3131MixedDecimalDigitGroups(p)
+            | D3137Error(p, _)
+            | D3140MalformedUrl(p, _, _)
+            | D3141Assert(p, _)
+            | T0410ArgumentNotValid(p, _, _, _)
+            | T0411IncompatibleContext(p, _, _)
+            | T0412ArgumentMustBeArrayOfType(p, _, _, _)
+            | T1003NonStringKey(p, _)
+            | T1005InvokedNonFunctionSuggest(p, _)
+            | T1006InvokedNonFunction(p, _)
+            | T1007PartialNonFunctionSuggest(p, _)
+            | T1008PartialNonFunction(p)
+            | T1010InvalidMatcher(p, _)
+            | T2001LeftSideNotNumber(p, _)
+            | T2002RightSideNotNumber(p, _)
+            | T2003LeftSideNotInteger(p)
+            | T2004RightSideNotInteger(p)
+            | T2006RightSideNotFunction(p)
+            | T2007CompareTypeMismatch(p, _, _)
+            | T2008InvalidOrderBy(p)
+            | T2009BinaryOpMismatch(p, _, _, _)
+            | T2010BinaryOpTypes(p, _)
+            | T2011UpdateNotObject(p, _)
+            | T2012DeleteNotStrings(p, _)
+            | T2013BadClone(p)
+            | U2000PartialApplicationUnsupported(p) => Some(p),
+            D1001NumberOfOutRange(_, p, _) => p,
+            _ => None,
+        }
+    }
+
+    /// The token associated with this error, matching JSONata JS `error.token`.
+    pub fn token(&self) -> Option<&str> {
+        use Error::*;
+        match *self {
+            S0201SyntaxError(_, ref t)
+            | S0203ExpectedTokenBeforeEnd(_, ref t)
+            | S0204UnknownOperator(_, ref t)
+            | S0208InvalidFunctionParam(_, ref t)
+            | S0211InvalidUnary(_, ref t)
+            | S0213InvalidStep(_, ref t)
+            | S0214ExpectedVarRight(_, ref t)
+            | T0410ArgumentNotValid(_, _, ref t, _)
+            | T0411IncompatibleContext(_, _, ref t)
+            | T0412ArgumentMustBeArrayOfType(_, _, ref t, _)
+            | T1005InvokedNonFunctionSuggest(_, ref t)
+            | T1007PartialNonFunctionSuggest(_, ref t)
+            | T1010InvalidMatcher(_, ref t)
+            | T2001LeftSideNotNumber(_, ref t)
+            | T2002RightSideNotNumber(_, ref t)
+            | T2009BinaryOpMismatch(_, _, _, ref t)
+            | T2010BinaryOpTypes(_, ref t) => Some(t.as_str()),
+            S0202UnexpectedToken(_, _, ref actual) => Some(actual.as_str()),
+            D1001NumberOfOutRange(_, _, ref t) => t.as_deref(),
+            D3137Error(..) => Some("error"),
+            D3140MalformedUrl(_, ref func, _) => Some(func.as_str()),
+            D3141Assert(..) => Some("assert"),
+            T1006InvokedNonFunction(_, ref t) if !t.is_empty() => Some(t.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 1-based argument index for signature/argument errors (`T0410`, `T0411`, `T0412`).
+    pub fn index(&self) -> Option<usize> {
+        match *self {
+            Error::T0410ArgumentNotValid(_, i, _, _)
+            | Error::T0411IncompatibleContext(_, i, _)
+            | Error::T0412ArgumentMustBeArrayOfType(_, i, _, _) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Function name for URL errors (`D3140`).
+    pub fn function_name(&self) -> Option<&str> {
+        match *self {
+            Error::D3140MalformedUrl(_, ref func, _) => Some(func.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Canonical JSON encoding of the offending value, matching JSONata JS `error.value`.
+    pub fn value_json(&self) -> Option<String> {
+        match *self {
+            Error::T0410ArgumentNotValid(_, _, _, ref v) => v.clone(),
+            Error::D3140MalformedUrl(_, _, ref v) => {
+                Some(serialize_wtf8_json(v.as_wtf8().as_bytes()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Human-readable error message without the `CODE @ POS: ` prefix, matching JSONata JS `error.message`.
+    pub fn message(&self) -> String {
+        struct Message<'a>(&'a Error);
+        impl fmt::Display for Message<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt_message(f)
+            }
+        }
+        Message(self).to_string()
+    }
+
+    #[allow(clippy::many_single_char_names)]
+    fn fmt_message(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Error::*;
 
         // These messages come from the Javascript implementation:
         // <https://github.com/jsonata-js/jsonata/blob/9e6b8e6d081e34fbd72fe24ccd703afa9248fec5/src/jsonata.js#L1941>
         match *self {
             // Compile time errors
-            S0101UnterminatedStringLiteral(ref p) =>
-                write!(f, "{}: String literal must be terminated by a matching quote", p),
-            S0102LexedNumberOutOfRange(ref p, ref n) =>
-                write!(f, "{}: Number out of range: {}", p, n),
-            S0103UnsupportedEscape(ref p, ref c) =>
-                write!(f, "{}: Unsupported escape sequence: \\{}", p, c),
-            S0104InvalidUnicodeEscape(ref p) =>
-                write!(f, "{}: The escape sequence \\u must be followed by 4 hex digits", p),
-            S0105UnterminatedQuoteProp(ref p) =>
-                write!(f, "{}: Quoted property name must be terminated with a backquote (`)", p),
-            S0106UnterminatedComment(ref p) =>
-                write!(f, "{}: Comment has no closing tag", p),
-            S0107UnterminatedTemplate(ref p, ref d) =>
-                write!(f, "{}: Template literal must be terminated by `{}`", p, d),
-            S0108UnescapedTemplateBrace(ref p) =>
-                write!(f, "{}: Unescaped `}}` in template literal", p),
-            S0201SyntaxError(ref p, ref t) =>
-                write!(f, "{}: Syntax error `{}`", p, t),
-            S0202UnexpectedToken(ref p, ref e, ref a) =>
-                write!(f, "{}: Expected `{}`, got `{}`", p, e, a),
-            S0203ExpectedTokenBeforeEnd(ref p, ref t) =>
-                write!(f, "{}: Expected `{}` before end of expression", p, t),
-            S0204UnknownOperator(ref p, ref t) =>
-                write!(f, "{}: Unknown operator: `{}`", p, t),
-            S0207UnexpectedEnd(ref p) =>
-                write!(f, "{}: Unexpected end of expression", p),
-            S0208InvalidFunctionParam(ref p, ref k) =>
-                write!(f, "{}: Parameter `{}` of function definition must be a variable name (start with $)", p, k),
-            S0209InvalidPredicate(ref p) =>
-                write!(f, "{}: A predicate cannot follow a grouping expression in a step", p),
-            S0210MultipleGroupBy(ref p) =>
-                write!(f, "{}: Each step can only have one grouping expression", p),
-            S0211InvalidUnary(ref p, ref k) =>
-                write!(f, "{}: The symbol `{}` cannot be used as a unary operator", p, k),
-            S0212ExpectedVarLeft(ref p) =>
-                write!(f, "{}: The left side of `:=` must be a variable name (start with $)", p),
-            S0213InvalidStep(ref p, ref k) =>
-                write!(f, "{}: The literal value `{}` cannot be used as a step within a path expression", p, k),
-            S0214ExpectedVarRight(ref p, ref k) =>
-                write!(f, "{}: The right side of `{}` must be a variable name (start with $)", p, k),
-            S0215BindingAfterPredicates(ref p) =>
-                write!(f, "{}: A context variable binding must precede any predicates on a step", p),
-            S0216BindingAfterSort(ref p) =>
-                write!(f, "{}: A context variable binding must precede the 'order-by' clause on a step", p),
-            S0217InvalidParent(ref p) =>
-                write!(f, "{}: The object representing the 'parent' cannot be derived from this expression", p),
-            S0301EmptyRegex(ref p) =>
-                write!(f, "{}: Empty regular expressions are not allowed", p),
-            S0302UnterminatedRegex(ref p) =>
-                write!(f, "{}: No terminating / in regular expression", p),
-            S0303InvalidRegex(ref p, ref message) =>
-                // The error message from `regress::Regex` a "regex parse error: " prefix, so don't be redundant here.
-                write!(f, "{}: {}", p, message),
-            S0401InvalidTypeParameter(ref p, _) =>
-                write!(f, "{}: Type parameters can only be applied to functions and arrays", p),
-            S0402ChoiceWithParameterizedType(ref p, _) =>
-                write!(f, "{}: Choice groups containing parameterized types are not supported", p),
+            S0101UnterminatedStringLiteral(_) =>
+                write!(f, "String literal must be terminated by a matching quote"),
+            S0102LexedNumberOutOfRange(_, ref n) =>
+                write!(f, "Number out of range: {n}"),
+            S0103UnsupportedEscape(_, ref c) =>
+                write!(f, "Unsupported escape sequence: \\{c}"),
+            S0104InvalidUnicodeEscape(_) =>
+                write!(f, "The escape sequence \\u must be followed by 4 hex digits"),
+            S0105UnterminatedQuoteProp(_) =>
+                write!(f, "Quoted property name must be terminated with a backquote (`)"),
+            S0106UnterminatedComment(_) =>
+                write!(f, "Comment has no closing tag"),
+            S0107UnterminatedTemplate(_, ref d) =>
+                write!(f, "Template literal must be terminated by `{d}`"),
+            S0108UnescapedTemplateBrace(_) =>
+                write!(f, "Unescaped `}}` in template literal"),
+            S0201SyntaxError(_, ref t) =>
+                write!(f, "Syntax error `{t}`"),
+            S0202UnexpectedToken(_, ref e, ref a) =>
+                write!(f, "Expected `{e}`, got `{a}`"),
+            S0203ExpectedTokenBeforeEnd(_, ref t) =>
+                write!(f, "Expected `{t}` before end of expression"),
+            S0204UnknownOperator(_, ref t) =>
+                write!(f, "Unknown operator: `{t}`"),
+            S0207UnexpectedEnd(_) =>
+                write!(f, "Unexpected end of expression"),
+            S0208InvalidFunctionParam(_, ref k) =>
+                write!(f, "Parameter `{k}` of function definition must be a variable name (start with $)"),
+            S0209InvalidPredicate(_) =>
+                write!(f, "A predicate cannot follow a grouping expression in a step"),
+            S0210MultipleGroupBy(_) =>
+                write!(f, "Each step can only have one grouping expression"),
+            S0211InvalidUnary(_, ref k) =>
+                write!(f, "The symbol `{k}` cannot be used as a unary operator"),
+            S0212ExpectedVarLeft(_) =>
+                write!(f, "The left side of `:=` must be a variable name (start with $)"),
+            S0213InvalidStep(_, ref k) =>
+                write!(f, "The literal value `{k}` cannot be used as a step within a path expression"),
+            S0214ExpectedVarRight(_, ref k) =>
+                write!(f, "The right side of `{k}` must be a variable name (start with $)"),
+            S0215BindingAfterPredicates(_) =>
+                write!(f, "A context variable binding must precede any predicates on a step"),
+            S0216BindingAfterSort(_) =>
+                write!(f, "A context variable binding must precede the 'order-by' clause on a step"),
+            S0217InvalidParent(_) =>
+                write!(f, "The object representing the 'parent' cannot be derived from this expression"),
+            S0301EmptyRegex(_) =>
+                write!(f, "Empty regular expressions are not allowed"),
+            S0302UnterminatedRegex(_) =>
+                write!(f, "No terminating / in regular expression"),
+            S0303InvalidRegex(_, ref message) =>
+                write!(f, "{message}"),
+            S0401InvalidTypeParameter(_, _) =>
+                write!(f, "Type parameters can only be applied to functions and arrays"),
+            S0402ChoiceWithParameterizedType(_, _) =>
+                write!(f, "Choice groups containing parameterized types are not supported"),
 
             // Runtime errors
-            D1001NumberOfOutRange(ref n) => write!(f, "Number out of range: {}", n),
-            D1002NegatingNonNumeric(ref p, ref v) =>
-                write!(f, "{}: Cannot negate a non-numeric value `{}`", p, v),
-            D1004ZeroLengthMatch(ref p) =>
-                write!(f, "{}: Regular expression matches zero length string", p),
-            D1009MultipleKeys(ref p, ref k) =>
-                write!(f, "{}: Multiple key definitions evaluate to same key: {}", p, k),
-            D1014TransformOutsideCopy(ref p) =>
-                write!(f, "{}: The location in a transform expression can only match objects in the copy that is being transformed", p),
-            D2014RangeOutOfBounds(ref p, ref s) =>
-                write!(f, "{}: The size of the sequence allocated by the range operator (..) must not exceed 1e7.  Attempted to allocate {}", p, s),
-            D2016PaddingTooLong(ref p, ref s) =>
-                write!(f, "{}: The size of the string requested by the $pad function must not exceed 1e7.  Attempted to allocate {}.", p, s),
-            D3001StringNotFinite(ref p) =>
-                write!(f, "{}: Attempting to invoke string function on Infinity or NaN", p),
-            D3010EmptyPattern(ref p) =>
-                write!(f, "{}: Second argument of replace function cannot be an empty string", p),
-            D3011NegativeLimit(ref p) =>
-                write!(f, "{}: Fourth argument of replace function must evaluate to a positive number", p),
-            D3012InvalidReplacementType(ref p) => write!(f, "{}: Attempted to replace a matched string with a non-string value", p),
-            D3020NegativeLimit(ref p) =>
-                write!(f, "{}: Third argument of split function must evaluate to a positive number", p),
-            D3030NonNumericCast(ref p, ref n) =>
-                write!(f, "{}: Unable to cast value to a number: {}", p, n),
-            D3040NegativeLimit(p) =>
-                write!(f, "{p}: Third argument of match function must evaluate to a positive number"),
-            D3050SecondArguement(ref p) =>
-                write!(f, "{}: The second argument of reduce function must be a function with at least two arguments", p),
-            D3060SqrtNegative(ref p, ref n) =>
-                write!(f, "{}: The sqrt function cannot be applied to a negative number: {}", p, n),
-            D3061PowUnrepresentable(ref p, ref b, ref e) =>
-                write!(f, "{}: The power function has resulted in a value that cannot be represented as a JSON number: base={}, exponent={}", p, b, e),
-            D3070InvalidDefaultSort(ref p) =>
-                write!(f, "{}: The single argument form of the sort function can only be applied to an array of strings or an array of numbers.  Use the second argument to specify a comparison function", p),
-            D3080PictureTooManySubpictures(ref p) =>
-                write!(f, "{}: The picture string must only contain a maximum of two sub-pictures", p),
-            D3081MultipleDecimalSeparators(ref p) =>
-                write!(f, "{}: The sub-picture must not contain more than one instance of the 'decimal-separator' character", p),
-            D3082MultiplePercent(ref p) =>
-                write!(f, "{}: The sub-picture must not contain more than one instance of the 'percent' character", p),
-            D3083MultiplePerMille(ref p) =>
-                write!(f, "{}: The sub-picture must not contain more than one instance of the 'per-mille' character", p),
-            D3084PercentAndPerMille(ref p) =>
-                write!(f, "{}: The sub-picture must not contain both a 'percent' and a 'per-mille' character", p),
-            D3085NoMantissaDigits(ref p) =>
-                write!(f, "{}: The mantissa part of a sub-picture must contain at least one character that is either an 'optional digit character' or a member of the 'decimal digit family'", p),
-            D3086PassiveBetweenActive(ref p) =>
-                write!(f, "{}: The sub-picture must not contain a passive character that is preceded by an active character and that is followed by another active character", p),
-            D3087GroupingAdjacentDecimal(ref p) =>
-                write!(f, "{}: The sub-picture must not contain a 'grouping-separator' character that appears adjacent to a 'decimal-separator' character", p),
-            D3088GroupingAtEndOfInteger(ref p) =>
-                write!(f, "{}: The sub-picture must not contain a 'grouping-separator' at the end of the integer part", p),
-            D3089AdjacentGroupingSeparators(ref p) =>
-                write!(f, "{}: The sub-picture must not contain two adjacent instances of the 'grouping-separator' character", p),
-            D3090IntegerDigitFollowedByOptional(ref p) =>
-                write!(f, "{}: The integer part of the sub-picture must not contain a member of the 'decimal digit family' that is followed by an instance of the 'optional digit character'", p),
-            D3091FractionOptionalFollowedByDigit(ref p) =>
-                write!(f, "{}: The fractional part of the sub-picture must not contain an instance of the 'optional digit character' that is followed by a member of the 'decimal digit family'", p),
-            D3092PercentWithExponent(ref p) =>
-                write!(f, "{}: A sub-picture that contains a 'percent' or 'per-mille' character must not contain a character treated as an 'exponent-separator'", p),
-            D3093InvalidExponentDigits(ref p) =>
-                write!(f, "{}: The exponent part of the sub-picture must comprise only of one or more characters that are members of the 'decimal digit family'", p),
-            D3100InvalidRadix(ref p, ref v) =>
-                write!(f, "{}: The radix of the formatBase function must be between 2 and 36.  It was given {}", p, v),
-            D3110InvalidTimestamp(ref m) => write!(f, "The argument of the toMillis function must be an ISO 8601 formatted timestamp. Given {}", m),
-            D3120EvalSyntaxError(ref p, ref v) =>
-                write!(f, "{}: Syntax error in expression passed to function eval: {}", p, v),
-            D3121EvalDynamicError(ref p, ref v) =>
-                write!(f, "{}: Dynamic error evaluating the expression passed to function eval: {}", p, v),
-            D3130UnsupportedSequence(ref m) => write!(f, "Formatting or parsing an integer as a sequence starting with {} is not supported by this implementation", m),
-            D3130UnsupportedIntegerSequence(ref p, ref v) =>
-                write!(f, "{}: Formatting or parsing an integer as a sequence starting with {} is not supported by this implementation", p, v),
-            D3131MixedDigitFamilies => write!(f, "In a decimal digit pattern, all digits must be from the same decimal group"),
-            D3131MixedDecimalDigitGroups(ref p) =>
-                write!(f, "{}: In a decimal digit pattern, all digits must be from the same decimal group", p),
-            D3132UnknownComponent(ref m) => write!(f, "Unknown component specifier {} in date/time picture string", m),
-            D3136MissingDateComponents => write!(f, "The date/time picture string is missing specifiers required to parse the timestamp"),
-            D3142WidthExceeded(ref m) => write!(f, "A width modifier in a date/time picture string cannot be greater than 100: {}", m),
+            D1001NumberOfOutRange(ref n, _, _) => write!(f, "Number out of range: {n}"),
+            D1002NegatingNonNumeric(_, ref v) =>
+                write!(f, "Cannot negate a non-numeric value `{v}`"),
+            D1004ZeroLengthMatch(_) =>
+                write!(f, "Regular expression matches zero length string"),
+            D1009MultipleKeys(_, ref k) =>
+                write!(f, "Multiple key definitions evaluate to same key: {k}"),
+            D1014TransformOutsideCopy(_) =>
+                write!(f, "The location in a transform expression can only match objects in the copy that is being transformed"),
+            D2014RangeOutOfBounds(_, ref s) =>
+                write!(f, "The size of the sequence allocated by the range operator (..) must not exceed 1e7.  Attempted to allocate {s}"),
+            D2016PaddingTooLong(_, ref s) =>
+                write!(f, "The size of the string requested by the $pad function must not exceed 1e7.  Attempted to allocate {s}."),
+            D3001StringNotFinite(_) =>
+                write!(f, "Attempting to invoke string function on Infinity or NaN"),
+            D3010EmptyPattern(_) =>
+                write!(f, "Second argument of replace function cannot be an empty string"),
+            D3011NegativeLimit(_) =>
+                write!(f, "Fourth argument of replace function must evaluate to a positive number"),
+            D3012InvalidReplacementType(_) =>
+                write!(f, "Attempted to replace a matched string with a non-string value"),
+            D3020NegativeLimit(_) =>
+                write!(f, "Third argument of split function must evaluate to a positive number"),
+            D3030NonNumericCast(_, ref n) =>
+                write!(f, "Unable to cast value to a number: {n}"),
+            D3040NegativeLimit(_) =>
+                write!(f, "Third argument of match function must evaluate to a positive number"),
+            D3050SecondArguement(_) =>
+                write!(f, "The second argument of reduce function must be a function with at least two arguments"),
+            D3060SqrtNegative(_, ref n) =>
+                write!(f, "The sqrt function cannot be applied to a negative number: {n}"),
+            D3061PowUnrepresentable(_, ref b, ref e) =>
+                write!(f, "The power function has resulted in a value that cannot be represented as a JSON number: base={b}, exponent={e}"),
+            D3070InvalidDefaultSort(_) =>
+                write!(f, "The single argument form of the sort function can only be applied to an array of strings or an array of numbers.  Use the second argument to specify a comparison function"),
+            D3080PictureTooManySubpictures(_) =>
+                write!(f, "The picture string must only contain a maximum of two sub-pictures"),
+            D3081MultipleDecimalSeparators(_) =>
+                write!(f, "The sub-picture must not contain more than one instance of the 'decimal-separator' character"),
+            D3082MultiplePercent(_) =>
+                write!(f, "The sub-picture must not contain more than one instance of the 'percent' character"),
+            D3083MultiplePerMille(_) =>
+                write!(f, "The sub-picture must not contain more than one instance of the 'per-mille' character"),
+            D3084PercentAndPerMille(_) =>
+                write!(f, "The sub-picture must not contain both a 'percent' and a 'per-mille' character"),
+            D3085NoMantissaDigits(_) =>
+                write!(f, "The mantissa part of a sub-picture must contain at least one character that is either an 'optional digit character' or a member of the 'decimal digit family'"),
+            D3086PassiveBetweenActive(_) =>
+                write!(f, "The sub-picture must not contain a passive character that is preceded by an active character and that is followed by another active character"),
+            D3087GroupingAdjacentDecimal(_) =>
+                write!(f, "The sub-picture must not contain a 'grouping-separator' character that appears adjacent to a 'decimal-separator' character"),
+            D3088GroupingAtEndOfInteger(_) =>
+                write!(f, "The sub-picture must not contain a 'grouping-separator' at the end of the integer part"),
+            D3089AdjacentGroupingSeparators(_) =>
+                write!(f, "The sub-picture must not contain two adjacent instances of the 'grouping-separator' character"),
+            D3090IntegerDigitFollowedByOptional(_) =>
+                write!(f, "The integer part of the sub-picture must not contain a member of the 'decimal digit family' that is followed by an instance of the 'optional digit character'"),
+            D3091FractionOptionalFollowedByDigit(_) =>
+                write!(f, "The fractional part of the sub-picture must not contain an instance of the 'optional digit character' that is followed by a member of the 'decimal digit family'"),
+            D3092PercentWithExponent(_) =>
+                write!(f, "A sub-picture that contains a 'percent' or 'per-mille' character must not contain a character treated as an 'exponent-separator'"),
+            D3093InvalidExponentDigits(_) =>
+                write!(f, "The exponent part of the sub-picture must comprise only of one or more characters that are members of the 'decimal digit family'"),
+            D3100InvalidRadix(_, ref v) =>
+                write!(f, "The radix of the formatBase function must be between 2 and 36.  It was given {v}"),
+            D3110InvalidTimestamp(ref m) =>
+                write!(f, "The argument of the toMillis function must be an ISO 8601 formatted timestamp. Given {m}"),
+            D3120EvalSyntaxError(_, ref v) =>
+                write!(f, "Syntax error in expression passed to function eval: {v}"),
+            D3121EvalDynamicError(_, ref v) =>
+                write!(f, "Dynamic error evaluating the expression passed to function eval: {v}"),
+            D3130UnsupportedSequence(ref m) =>
+                write!(f, "Formatting or parsing an integer as a sequence starting with {m} is not supported by this implementation"),
+            D3130UnsupportedIntegerSequence(_, ref v) =>
+                write!(f, "Formatting or parsing an integer as a sequence starting with {v} is not supported by this implementation"),
+            D3131MixedDigitFamilies | D3131MixedDecimalDigitGroups(_) =>
+                write!(f, "In a decimal digit pattern, all digits must be from the same decimal group"),
+            D3132UnknownComponent(ref m) =>
+                write!(f, "Unknown component specifier {m} in date/time picture string"),
+            D3136MissingDateComponents =>
+                write!(f, "The date/time picture string is missing specifiers required to parse the timestamp"),
+            D3142WidthExceeded(ref m) =>
+                write!(f, "A width modifier in a date/time picture string cannot be greater than 100: {m}"),
             D3133PictureStringNameModifierError(ref m) =>
-                write!(f, "The 'name' modifier can only be applied to months and days in the date/time picture string, not {}", m),
-            D3134TooManyTzDigits(ref m) =>
-                write!(f, "{}: The timezone integer format specifier cannot have more than four digits", m),
-            D3135PictureStringNoClosingBracketError(ref m) =>
-                write!(f, "{}: No matching closing bracket ']' in date/time picture string", m),
-            D3140MalformedUrl(ref p, ref func, ref v) =>
-                write!(f, "{}: Malformed URL passed to ${}(): \"{}\"", p, func, v),
-            D3141Assert(ref m) =>
-                write!(f, "{}", m),
-            D3137Error(ref m) =>
-                write!(f, "{}", m),
-            D3138Error(ref m) =>
-                write!(f, "{}: The $single() function expected exactly 1 matching result.  Instead it matched more.", m),
-            D3139Error(ref m) =>
-                write!(f, "{}: The $single() function expected exactly 1 matching result.  Instead it matched 0.", m),
+                write!(f, "The 'name' modifier can only be applied to months and days in the date/time picture string, not {m}"),
+            D3134TooManyTzDigits(_) =>
+                write!(f, "The timezone integer format specifier cannot have more than four digits"),
+            D3135PictureStringNoClosingBracketError(_) =>
+                write!(f, "No matching closing bracket ']' in date/time picture string"),
+            D3140MalformedUrl(_, ref func, ref v) =>
+                write!(f, "Malformed URL passed to ${func}(): {}", serialize_wtf8_json(v.as_wtf8().as_bytes())),
+            D3141Assert(_, ref m) | D3137Error(_, ref m) =>
+                write!(f, "{m}"),
+            D3138Error(_) =>
+                write!(f, "The $single() function expected exactly 1 matching result.  Instead it matched more."),
+            D3139Error(_) =>
+                write!(f, "The $single() function expected exactly 1 matching result.  Instead it matched 0."),
             // Type errors
-            T0410ArgumentNotValid(ref p, ref i, ref t) =>
-                write!(f, "{}: Argument {} of function {} does not match function signature", p, i, t),
-            T0411IncompatibleContext(ref p, ref i, ref t) =>
-                write!(f, "{p}: Context value is not a compatible type with argument {i} of function {t}"),
-            T0412ArgumentMustBeArrayOfType(ref p, ref i, ref t, ref ty) =>
-                write!(f, "{}: Argument {} of function {} must be an array of {}", p, i, t, ty),
-            T1003NonStringKey(ref p, ref v) =>
-                write!( f, "{}: Key in object structure must evaluate to a string; got: {}", p, v),
-            T1005InvokedNonFunctionSuggest(ref p, ref t) =>
-                write!(f, "{}: Attempted to invoke a non-function. Did you mean ${}?", p, t),
-            T1006InvokedNonFunction(ref p) =>
-                write!(f, "{}: Attempted to invoke a non-function", p),
-            T1007PartialNonFunctionSuggest(ref p, ref t) =>
-                write!(f, "{}: Attempted to partially apply a non-function. Did you mean ${}?", p, t),
-            T1008PartialNonFunction(ref p) =>
-                write!(f, "{}: Attempted to partially apply a non-function", p),
-            T1010InvalidMatcher(ref p, ref t) =>
-                write!(f, "{}: The matcher function argument passed to function {} does not return the correct object structure", p, t),
-            T2001LeftSideNotNumber(ref p, ref o) =>
-                write!( f, "{}: The left side of the `{}` operator must evaluate to a number", p, o),
-            T2002RightSideNotNumber(ref p, ref o) =>
-                write!( f, "{}: The right side of the `{}` operator must evaluate to a number", p, o),
-            T2003LeftSideNotInteger(ref p) =>
-                write!(f, "{}: The left side of the range operator (..) must evaluate to an integer", p),
-            T2004RightSideNotInteger(ref p) =>
-                write!(f, "{}: The right side of the range operator (..) must evaluate to an integer", p),
-            T2006RightSideNotFunction(ref p) =>
-                write!(f, "{p} The right side of the function application operator ~> must be a function"),
-            T2007CompareTypeMismatch(ref p, ref a, ref b) =>
-                write!(f, "{p}: Type mismatch when comparing values {a} and {b} in order-by clause"),
-            T2008InvalidOrderBy(ref p) =>
-                write!(f, "{}: The expressions within an order-by clause must evaluate to numeric or string values", p),
-            T2009BinaryOpMismatch(ref p,ref l ,ref r ,ref o ) =>
-                write!(f, "{}: The values {} and {} either side of operator {} must be of the same data type", p, l, r, o),
-            T2010BinaryOpTypes(ref p, ref o) =>
-                write!(f, "{}: The expressions either side of operator `{}` must evaluate to numeric or string values", p, o),
-            T2011UpdateNotObject(ref p, ref v) =>
-                write!(f, "{p}: The insert/update clause of the transform expression must evaluate to an object: {v}"),
-            T2012DeleteNotStrings(ref p, ref v) =>
-                write!(f, "{p}: The delete clause of the transform expression must evaluate to a string or array of strings: {v}"),
-            T2013BadClone(ref p) =>
-                write!(f, "{p}: The transform expression clones the input object using the $clone() function.  This has been overridden in the current scope by a non-function."),
+            T0410ArgumentNotValid(_, ref i, ref t, _) =>
+                write!(f, "Argument {i} of function \"{t}\" does not match function signature"),
+            T0411IncompatibleContext(_, ref i, ref t) =>
+                write!(f, "Context value is not a compatible type with argument {i} of function {t}"),
+            T0412ArgumentMustBeArrayOfType(_, ref i, ref t, ref ty) =>
+                write!(f, "Argument {i} of function {t} must be an array of {ty}"),
+            T1003NonStringKey(_, ref v) =>
+                write!(f, "Key in object structure must evaluate to a string; got: {v}"),
+            T1005InvokedNonFunctionSuggest(_, ref t) =>
+                write!(f, "Attempted to invoke a non-function. Did you mean ${t}?"),
+            T1006InvokedNonFunction(..) =>
+                write!(f, "Attempted to invoke a non-function"),
+            T1007PartialNonFunctionSuggest(_, ref t) =>
+                write!(f, "Attempted to partially apply a non-function. Did you mean ${t}?"),
+            T1008PartialNonFunction(_) =>
+                write!(f, "Attempted to partially apply a non-function"),
+            T1010InvalidMatcher(_, ref t) =>
+                write!(f, "The matcher function argument passed to function {t} does not return the correct object structure"),
+            T2001LeftSideNotNumber(_, ref o) =>
+                write!(f, "The left side of the \"{o}\" operator must evaluate to a number"),
+            T2002RightSideNotNumber(_, ref o) =>
+                write!(f, "The right side of the \"{o}\" operator must evaluate to a number"),
+            T2003LeftSideNotInteger(_) =>
+                write!(f, "The left side of the range operator (..) must evaluate to an integer"),
+            T2004RightSideNotInteger(_) =>
+                write!(f, "The right side of the range operator (..) must evaluate to an integer"),
+            T2006RightSideNotFunction(_) =>
+                write!(f, "The right side of the function application operator ~> must be a function"),
+            T2007CompareTypeMismatch(_, ref a, ref b) =>
+                write!(f, "Type mismatch when comparing values {a} and {b} in order-by clause"),
+            T2008InvalidOrderBy(_) =>
+                write!(f, "The expressions within an order-by clause must evaluate to numeric or string values"),
+            T2009BinaryOpMismatch(_, ref l, ref r, ref o) =>
+                write!(f, "The values {l} and {r} either side of operator {o} must be of the same data type"),
+            T2010BinaryOpTypes(_, ref o) =>
+                write!(f, "The expressions either side of operator `{o}` must evaluate to numeric or string values"),
+            T2011UpdateNotObject(_, ref v) =>
+                write!(f, "The insert/update clause of the transform expression must evaluate to an object: {v}"),
+            T2012DeleteNotStrings(_, ref v) =>
+                write!(f, "The delete clause of the transform expression must evaluate to a string or array of strings: {v}"),
+            T2013BadClone(_) =>
+                write!(f, "The transform expression clones the input object using the $clone() function.  This has been overridden in the current scope by a non-function."),
             // Expression timebox/depth errors
             U1001StackOverflow =>
                 write!(f, "Stack overflow error: Check for non-terminating recursive function.  Consider rewriting as tail-recursive."),
             U1001Timeout =>
                 write!(f, "Expression evaluation timeout: Check for infinite loop"),
-
-            U2000PartialApplicationUnsupported(ref p) =>
-                write!(f, "{p}: Partial function application is not supported"),
-            InvalidJson(..) => unreachable!(),
+            U2000PartialApplicationUnsupported(_) =>
+                write!(f, "Partial function application is not supported"),
+            InvalidJson(ref msg) =>
+                write!(f, "Invalid JSON input: {msg}"),
         }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::InvalidJson(ref msg) = *self {
+            return write!(f, "Invalid JSON input: {msg}");
+        }
+
+        write!(f, "{} @ ", self.code())?;
+        if let Some(pos) = self.position() {
+            write!(f, "{pos}: ")?;
+        }
+        self.fmt_message(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use super::Error;
+    use crate::JsonAta;
+
+    #[test]
+    fn error_accessors_cover_location_token_message_index_function_and_value() {
+        let arena = Bump::new();
+        let eval_err = |expr: &str| {
+            JsonAta::new(expr, &arena)
+                .and_then(|e| e.evaluate(None, None))
+                .unwrap_err()
+        };
+
+        let d1001_and = eval_err("(1e308 * 10) and true");
+        assert_eq!(d1001_and.code(), "D1001");
+        assert_eq!(d1001_and.position(), Some(16));
+        assert_eq!(d1001_and.token(), Some("and"));
+        assert_eq!(d1001_and.index(), None);
+        assert_eq!(d1001_and.function_name(), None);
+        assert_eq!(d1001_and.value_json(), None);
+        assert!(d1001_and.message().contains("Number out of range"));
+
+        let d1001_bare = Error::d1001(f64::INFINITY);
+        assert_eq!(d1001_bare.position(), None);
+        assert_eq!(d1001_bare.token(), None);
+
+        let t0410_sig = eval_err("(function($a, $b)<n+s:a>{[$a, $b]})(1, 2, true)");
+        assert_eq!(t0410_sig.code(), "T0410");
+        assert_eq!(t0410_sig.index(), Some(3));
+        assert_eq!(t0410_sig.value_json().as_deref(), Some("true"));
+        assert_eq!(t0410_sig.token(), Some("function"));
+
+        let t0410_sig_undef = eval_err("(function($a)<s:s>{$a})('x', missing)");
+        assert_eq!(t0410_sig_undef.index(), Some(2));
+        assert_eq!(t0410_sig_undef.value_json(), None);
+
+        let t0410_builtin = eval_err("1=1 and $contains([''], '')");
+        assert_eq!(t0410_builtin.position(), Some(18));
+        assert_eq!(t0410_builtin.token(), Some("contains"));
+        assert_eq!(t0410_builtin.index(), Some(1));
+        assert_eq!(t0410_builtin.value_json().as_deref(), Some("[\"\"]"));
+        assert_eq!(
+            t0410_builtin.message(),
+            "Argument 1 of function \"contains\" does not match function signature"
+        );
+
+        let t0410_builtin_undef = eval_err("$contains(missing, 1)");
+        assert_eq!(t0410_builtin_undef.index(), Some(2));
+        assert_eq!(t0410_builtin_undef.value_json().as_deref(), Some("1"));
+        let t0410_builtin_missing_second = eval_err("$uppercase('a', missing)");
+        assert_eq!(t0410_builtin_missing_second.index(), Some(2));
+        assert_eq!(t0410_builtin_missing_second.value_json(), None);
+
+        let t0410_now = eval_err("$now('[Y0001]', 'badtz')");
+        assert_eq!(t0410_now.value_json().as_deref(), Some("\"badtz\""));
+
+        let t0410_transform_extra = eval_err("(|$|{'b': 2}|)({}, 1)");
+        assert_eq!(t0410_transform_extra.value_json().as_deref(), Some("1"));
+        let t0410_transform_undef = eval_err("(|$|{'b': 2}|)({}, missing)");
+        assert_eq!(t0410_transform_undef.value_json(), None);
+
+        let t0410_fmt_opt = eval_err("$formatNumber(1, '0', {'decimal-separator': 1})");
+        assert_eq!(t0410_fmt_opt.value_json().as_deref(), Some("1"));
+
+        let t1006_named = eval_err("false or $missing()");
+        assert_eq!(t1006_named.code(), "T1006");
+        assert_eq!(t1006_named.position(), Some(18));
+        assert_eq!(t1006_named.token(), Some("missing"));
+
+        let t1006_anon = eval_err("(1)()");
+        assert_eq!(t1006_anon.code(), "T1006");
+        assert_eq!(t1006_anon.token(), None);
+
+        let d3137 = eval_err("true and $error('boom')");
+        assert_eq!(d3137.code(), "D3137");
+        assert_eq!(d3137.position(), Some(16));
+        assert_eq!(d3137.token(), Some("error"));
+        assert_eq!(d3137.message(), "boom");
+
+        let d3141 = eval_err("$assert(false, 'bad')");
+        assert_eq!(d3141.code(), "D3141");
+        assert_eq!(d3141.token(), Some("assert"));
+        assert_eq!(d3141.message(), "bad");
+
+        let d3140_decode = eval_err("$decodeUrl('%E0%A4%A')");
+        assert_eq!(d3140_decode.code(), "D3140");
+        assert_eq!(d3140_decode.token(), Some("decodeUrl"));
+        assert_eq!(d3140_decode.function_name(), Some("decodeUrl"));
+        assert_eq!(d3140_decode.value_json().as_deref(), Some("\"%E0%A4%A\""));
+        assert_eq!(
+            d3140_decode.message(),
+            "Malformed URL passed to $decodeUrl(): \"%E0%A4%A\""
+        );
+
+        let d3140_encode = eval_err(r#"$encodeUrl("\ud800")"#);
+        assert_eq!(d3140_encode.token(), Some("encodeUrl"));
+        assert_eq!(d3140_encode.function_name(), Some("encodeUrl"));
+        assert_eq!(d3140_encode.value_json().as_deref(), Some("\"\\ud800\""));
+
+        let s0202 = eval_err("(1 + 2]");
+        assert_eq!(s0202.code(), "S0202");
+        assert_eq!(s0202.token(), Some("]"));
+
+        let s0214 = eval_err("Account.Order@o.Product");
+        assert_eq!(s0214.code(), "S0214");
+        assert_eq!(s0214.token(), Some("@"));
     }
 }
 

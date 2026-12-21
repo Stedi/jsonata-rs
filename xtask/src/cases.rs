@@ -14,6 +14,15 @@ const METADATA: &[&str] = &[
     "skipReason",
 ];
 const OUTCOMES: &[&str] = &["code", "error", "result", "result_re", "undefinedResult"];
+const ERROR_FIELDS: &[&str] = &[
+    "code",
+    "token",
+    "position",
+    "message",
+    "index",
+    "functionName",
+    "value",
+];
 const INPUTS: &[&str] = &[
     "expr",
     "expr-file",
@@ -22,6 +31,7 @@ const INPUTS: &[&str] = &[
     "bindings",
     "depth",
     "timelimit",
+    "token",
     "unordered",
 ];
 
@@ -114,9 +124,19 @@ impl Case {
             ));
         }
         if let Some(error) = self.0.get("error") {
-            if !matches!(error, Field::Json(Value::Object(e)) if e.len() == 1 && e.contains_key("code"))
-            {
-                return Some("the Rust harness only checks error codes".into());
+            let Field::Json(Value::Object(e)) = error else {
+                return Some("the Rust harness expects an error object".into());
+            };
+            let unsupported_error: Vec<_> = e
+                .keys()
+                .map(String::as_str)
+                .filter(|k| !ERROR_FIELDS.contains(k))
+                .collect();
+            if !unsupported_error.is_empty() {
+                return Some(format!(
+                    "the Rust harness does not check error.{}",
+                    unsupported_error.join(", error.")
+                ));
             }
         }
         None

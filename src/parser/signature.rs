@@ -338,7 +338,7 @@ impl Signature {
         };
 
         let Some(matched) = match_atoms(&self.params, supplied, true) else {
-            return Err(self.validation_error(char_index, fn_name, supplied));
+            return Err(self.validation_error(char_index, fn_name, supplied, args));
         };
 
         let unwrapped_context = if context.has_flags(ArrayFlags::WRAPPED) {
@@ -407,7 +407,13 @@ impl Signature {
         Ok(validated)
     }
 
-    fn validation_error(&self, char_index: usize, fn_name: &str, supplied: &[u8]) -> Error {
+    fn validation_error<'a>(
+        &self,
+        char_index: usize,
+        fn_name: &str,
+        supplied: &[u8],
+        args: &[&'a Value<'a>],
+    ) -> Error {
         let mut good_to = 0usize;
         for len in 1..=self.params.len() {
             let prefix = self.params.get(..len).unwrap_or(&[]);
@@ -418,7 +424,12 @@ impl Signature {
                 good_to = end;
             }
         }
-        Error::T0410ArgumentNotValid(char_index, good_to + 1, fn_name.to_string())
+        let value = args
+            .get(good_to)
+            .copied()
+            .filter(|v| !v.is_undefined())
+            .map(|v| v.serialize(false));
+        Error::T0410ArgumentNotValid(char_index, good_to + 1, fn_name.to_string(), value)
     }
 }
 
@@ -611,7 +622,9 @@ mod tests {
             let parsed = JsonAta::new(expr, &arena).expect("valid expression");
             let err = parsed.evaluate(None, None).expect_err("should fail");
             match err {
-                Error::T0410ArgumentNotValid(_, idx, _) => assert_eq!(idx, expected_idx, "{expr}"),
+                Error::T0410ArgumentNotValid(_, idx, _, _) => {
+                    assert_eq!(idx, expected_idx, "{expr}")
+                }
                 other => panic!("expected T0410 for {expr}, got {other:?}"),
             }
         }
@@ -645,12 +658,12 @@ mod tests {
         let arena = Bump::new();
         assert!(matches!(
             JsonAta::new("λ($a)<n<n>>{$a}", &arena),
-            Err(Error::S0401InvalidTypeParameter(7, ref label)) if label == "n"
+            Err(Error::S0401InvalidTypeParameter(8, ref label)) if label == "n"
         ));
 
         assert!(matches!(
             JsonAta::new("λ($a)<n(sa<n>)>{$a}", &arena),
-            Err(Error::S0402ChoiceWithParameterizedType(7, ref choice)) if choice == "sa<n>"
+            Err(Error::S0402ChoiceWithParameterizedType(8, ref choice)) if choice == "sa<n>"
         ));
 
         let parsed = JsonAta::new("λ($f,$b)<f<a<n>s:n>b>{$b}(λ($x){$x}, true)", &arena)
@@ -681,7 +694,7 @@ mod tests {
         let parsed = JsonAta::new("λ($a)<n+?>{$a}()", &arena).expect("valid");
         assert!(matches!(
             parsed.evaluate(None, None),
-            Err(Error::T0410ArgumentNotValid(_, 1, _))
+            Err(Error::T0410ArgumentNotValid(_, 1, _, _))
         ));
 
         let parsed = JsonAta::new("λ($a,$b)<a<a<n>>s>{$b}([[1]], 'hi')", &arena).expect("valid");

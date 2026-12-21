@@ -9,7 +9,7 @@ use crate::datetime;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
-use crate::{CodePoint, Error, Result, Wtf8Slice, Wtf8String};
+use crate::{CodePoint, Error, Result, Wtf8Buf, Wtf8Slice, Wtf8String};
 
 use super::frame::Frame;
 use super::value::serialize::{DumpFormatter, PrettyFormatter, Serializer};
@@ -27,6 +27,7 @@ macro_rules! min_args {
                 $context.char_index,
                 $min,
                 $context.name.to_string(),
+                None,
             ));
         }
     };
@@ -35,10 +36,16 @@ macro_rules! min_args {
 macro_rules! max_args {
     ($context:ident, $args:ident, $max:literal) => {
         if $args.len() > $max {
+            let value = $args
+                .get($max)
+                .copied()
+                .filter(|v| !v.is_undefined())
+                .map(|v| v.serialize(false));
             return Err(Error::T0410ArgumentNotValid(
                 $context.char_index,
-                $max,
+                $max + 1,
                 $context.name.to_string(),
+                value,
             ));
         }
     };
@@ -50,6 +57,7 @@ macro_rules! bad_arg {
             $context.char_index,
             $index,
             $context.name.to_string(),
+            None,
         ))
     };
 }
@@ -1048,7 +1056,12 @@ pub fn fn_now<'a>(
     let timezone = optional_string_arg!(context, args, 2);
     let offset = match timezone.as_deref() {
         Some(zone) => datetime::parse_timezone_offset(zone).ok_or_else(|| {
-            Error::T0410ArgumentNotValid(context.char_index, 2, context.name.to_string())
+            Error::T0410ArgumentNotValid(
+                context.char_index,
+                2,
+                context.name.to_string(),
+                args.get(1).map(|v| v.serialize(false)),
+            )
         })?,
         None => 0,
     };
@@ -1249,6 +1262,7 @@ pub fn fn_assert<'a>(
         Ok(Value::undefined())
     } else {
         Err(Error::D3141Assert(
+            context.char_index,
             message
                 .as_deref()
                 .unwrap_or("$assert() statement failed")
@@ -1267,6 +1281,7 @@ pub fn fn_error<'a>(
     let message = optional_string_arg!(context, args, 1);
 
     Err(Error::D3137Error(
+        context.char_index,
         message
             .as_deref()
             .unwrap_or("$error() function evaluated")
@@ -1552,8 +1567,9 @@ pub fn fn_base64_decode<'a>(
     let base64 = base64::engine::general_purpose::STANDARD;
 
     let decoded = base64.decode(text.as_bytes());
-    let data = decoded.map_err(|e| Error::D3137Error(e.to_string()))?;
-    let decoded = String::from_utf8(data).map_err(|e| Error::D3137Error(e.to_string()))?;
+    let data = decoded.map_err(|e| Error::D3137Error(context.char_index, e.to_string()))?;
+    let decoded = String::from_utf8(data)
+        .map_err(|e| Error::D3137Error(context.char_index, e.to_string()))?;
 
     Ok(Value::string(context.arena, &decoded))
 }
@@ -2040,10 +2056,12 @@ fn encode_uri_impl(
     func_name: &str,
 ) -> Result<String> {
     let Some(valid_utf8) = input.as_str() else {
+        let mut raw = Wtf8Buf::with_capacity(input.len());
+        raw.push_wtf8(input);
         return Err(Error::D3140MalformedUrl(
             char_index,
             func_name.to_string(),
-            input.to_string_lossy().into_owned(),
+            raw,
         ));
     };
 
@@ -2085,11 +2103,9 @@ fn decode_uri_impl<'a>(
     func_name: &str,
 ) -> Result<Wtf8String<'a>> {
     let malformed = || {
-        Error::D3140MalformedUrl(
-            char_index,
-            func_name.to_string(),
-            input.to_string_lossy().into_owned(),
-        )
+        let mut raw = Wtf8Buf::with_capacity(input.len());
+        raw.push_wtf8(input);
+        Error::D3140MalformedUrl(char_index, func_name.to_string(), raw)
     };
     let mut out = Wtf8String::with_capacity_in(input.len(), arena);
     let mut code_points = input.code_points();
@@ -2426,15 +2442,15 @@ mod tests {
 
         assert!(matches!(
             eval_err("$append()", Some("{}")),
-            Error::T0410ArgumentNotValid(_, 1, _)
+            Error::T0410ArgumentNotValid(_, 1, _, _)
         ));
         assert!(matches!(
             eval_err("$append(1)", Some("{}")),
-            Error::T0410ArgumentNotValid(_, 2, _)
+            Error::T0410ArgumentNotValid(_, 2, _, _)
         ));
         assert!(matches!(
             eval_err("$append(1, 2, 3)", Some("{}")),
-            Error::T0410ArgumentNotValid(_, 2, _)
+            Error::T0410ArgumentNotValid(_, 2, _, _)
         ));
     }
 
@@ -2469,19 +2485,19 @@ mod tests {
 
         assert!(matches!(
             eval_err("$lookup()", Some("{}")),
-            Error::T0410ArgumentNotValid(_, 1, _)
+            Error::T0410ArgumentNotValid(_, 1, _, _)
         ));
         assert!(matches!(
             eval_err(r#"$lookup({"a": 1})"#, Some("{}")),
-            Error::T0410ArgumentNotValid(_, 2, _)
+            Error::T0410ArgumentNotValid(_, 2, _, _)
         ));
         assert!(matches!(
             eval_err(r#"$lookup({"a": 1}, "a", "extra")"#, Some("{}")),
-            Error::T0410ArgumentNotValid(_, 3, _)
+            Error::T0410ArgumentNotValid(_, 3, _, _)
         ));
         assert!(matches!(
             eval_err("$lookup(missing, 123)", Some("{}")),
-            Error::T0410ArgumentNotValid(_, 2, _)
+            Error::T0410ArgumentNotValid(_, 2, _, _)
         ));
     }
 
@@ -2509,7 +2525,7 @@ mod tests {
             assert!(
                 matches!(
                     eval_err(expr, Some("{}")),
-                    Error::T0410ArgumentNotValid(_, 1, _)
+                    Error::T0410ArgumentNotValid(_, 1, _, _)
                 ),
                 "expected T0410 arg 1 for {expr}"
             );
@@ -2736,11 +2752,11 @@ mod url_sift_clone_tests {
         );
         assert!(matches!(
             eval(r#"$round(missing, "bad")"#, Some("{}")),
-            Err(Error::T0410ArgumentNotValid(_, 2, _))
+            Err(Error::T0410ArgumentNotValid(_, 2, _, _))
         ));
         assert!(matches!(
             eval("$round(1.23, 1, 2)", Some("{}")),
-            Err(Error::T0410ArgumentNotValid(_, 3, _))
+            Err(Error::T0410ArgumentNotValid(_, 3, _, _))
         ));
 
         // Non-negative zero normalization (no -0.0)
@@ -2875,7 +2891,7 @@ mod url_sift_clone_tests {
         ));
         assert!(matches!(
             eval("$clone(42)", Some("{}")),
-            Err(Error::T0410ArgumentNotValid(_, 1, _))
+            Err(Error::T0410ArgumentNotValid(_, 1, _, _))
         ));
 
         // $sift optional predicate & context behavior
@@ -2887,11 +2903,11 @@ mod url_sift_clone_tests {
         ));
         assert!(matches!(
             eval("$sift()", Some(r#"{"a": 1}"#)),
-            Err(Error::T0410ArgumentNotValid(_, 2, _))
+            Err(Error::T0410ArgumentNotValid(_, 2, _, _))
         ));
         assert!(matches!(
             eval("$sift(missing, missing)", Some("{}")),
-            Err(Error::T0410ArgumentNotValid(_, 2, _))
+            Err(Error::T0410ArgumentNotValid(_, 2, _, _))
         ));
 
         // $assert, $error, $eval, $distinct, $keys, $map, $filter arity & undefined handling
@@ -2902,15 +2918,15 @@ mod url_sift_clone_tests {
             ("$error(missing, missing)", 2),
             ("$eval()", 1),
             ("$distinct()", 1),
-            ("$keys(missing, missing)", 1),
+            ("$keys(missing, missing)", 2),
             ("$map()", 1),
             ("$map(missing)", 2),
             ("$map(missing, missing)", 2),
-            ("$map([1], function($x){$x}, 1)", 2),
+            ("$map([1], function($x){$x}, 1)", 3),
             ("$filter()", 1),
             ("$filter(missing)", 2),
             ("$filter(missing, missing)", 2),
-            ("$filter([1], function($x){true}, 1)", 2),
+            ("$filter([1], function($x){true}, 1)", 3),
             ("$abs(missing, missing)", 2),
             ("$ceil(missing, missing)", 2),
             ("$floor(missing, missing)", 2),
@@ -2926,7 +2942,7 @@ mod url_sift_clone_tests {
             assert!(
                 matches!(
                     eval(expr, Some("{}")),
-                    Err(Error::T0410ArgumentNotValid(_, actual, _)) if actual == expected_idx
+                    Err(Error::T0410ArgumentNotValid(_, actual, _, _)) if actual == expected_idx
                 ),
                 "{expr} expected T0410 at arg {expected_idx}, got {:?}",
                 eval(expr, Some("{}"))
@@ -2936,11 +2952,11 @@ mod url_sift_clone_tests {
         // $assert(missing) triggers D3141 with default or custom message
         assert!(matches!(
             eval("$assert(missing)", Some("{}")),
-            Err(Error::D3141Assert(ref msg)) if msg == "$assert() statement failed"
+            Err(Error::D3141Assert(_, ref msg)) if msg == "$assert() statement failed"
         ));
         assert!(matches!(
             eval("$assert(missing, 'custom')", Some("{}")),
-            Err(Error::D3141Assert(ref msg)) if msg == "custom"
+            Err(Error::D3141Assert(_, ref msg)) if msg == "custom"
         ));
         assert!(eval("$assert(true, missing)", Some("{}"))
             .unwrap()

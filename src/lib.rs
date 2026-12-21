@@ -531,7 +531,7 @@ mod tests {
             // We expect a T0410ArgumentNotValid error
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 0: Argument 2 of function now does not match function signature"
+                "T0410 @ 5: Argument 2 of function \"now\" does not match function signature"
             );
         }
     }
@@ -642,7 +642,7 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "T0410 @ 0: Argument 2 of function now does not match function signature"
+            "T0410 @ 5: Argument 2 of function \"now\" does not match function signature"
         );
     }
 
@@ -659,7 +659,7 @@ mod tests {
         if let Err(err) = result {
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 0: Argument 2 of function now does not match function signature"
+                "T0410 @ 5: Argument 2 of function \"now\" does not match function signature"
             );
         }
     }
@@ -677,7 +677,7 @@ mod tests {
         if let Err(err) = result {
             assert_eq!(
                 err.to_string(),
-                "T0410 @ 0: Argument 2 of function now does not match function signature"
+                "T0410 @ 5: Argument 2 of function \"now\" does not match function signature"
             );
         }
     }
@@ -698,7 +698,7 @@ mod tests {
                 .evaluate(Some("{}"), None)
                 .unwrap_err();
             assert!(
-                matches!(err, Error::T0410ArgumentNotValid(_, idx, ref name) if idx == arg_index && name == "now"),
+                matches!(err, Error::T0410ArgumentNotValid(_, idx, ref name, _) if idx == arg_index && name == "now"),
                 "Expected T0410 for arg {arg_index} on {expr}, got: {err:?}"
             );
         }
@@ -813,7 +813,7 @@ mod tests {
         for expr in ["$sum()", "$join()"] {
             let result = JsonAta::new(expr, &arena)?.evaluate(None, None);
             assert!(
-                matches!(result, Err(Error::T0410ArgumentNotValid(_, 1, _))),
+                matches!(result, Err(Error::T0410ArgumentNotValid(_, 1, _, _))),
                 "{expr}"
             );
         }
@@ -971,7 +971,7 @@ mod tests {
         let explicit = JsonAta::new("$length(23)", &arena)?;
         assert!(matches!(
             explicit.evaluate(Some("\"abc\""), None),
-            Err(Error::T0410ArgumentNotValid(_, 1, _))
+            Err(Error::T0410ArgumentNotValid(_, 1, _, _))
         ));
         Ok(())
     }
@@ -1007,8 +1007,8 @@ mod tests {
         let bad_tz = JsonAta::new("$now('[Y0001]', 'badtz')", &arena).unwrap();
         let err = bad_tz.evaluate(None, None).unwrap_err();
         assert!(
-            matches!(err, Error::T0410ArgumentNotValid(0, 2, ref name) if name == "now"),
-            "Expected T0410 arg 2 at pos 0 for $now bad timezone, got {err:?}"
+            matches!(err, Error::T0410ArgumentNotValid(5, 2, ref name, _) if name == "now"),
+            "Expected T0410 arg 2 at pos 5 for $now bad timezone, got {err:?}"
         );
 
         let zero_hour = JsonAta::new(
