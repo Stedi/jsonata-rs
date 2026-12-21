@@ -19,7 +19,7 @@ impl Symbol for Token {
             Or => 25,
             And => 30,
             NotEqual | GreaterEqual | LessEqual | Apply | In | Equal | RightAngleBracket
-            | LeftAngleBracket | Caret => 40,
+            | LeftAngleBracket | Caret | Coalesce | Default => 40,
             Ampersand | Plus | Minus => 50,
             Asterisk | Descendent | ForwardSlash | PercentSign => 60,
             LeftBrace => 70,
@@ -180,6 +180,8 @@ impl Symbol for Token {
             TokenKind::Or => binary!(Or),
             TokenKind::In => binary!(In),
             TokenKind::Apply => binary!(Apply),
+            TokenKind::Coalesce => binary!(Coalesce),
+            TokenKind::Default => binary!(Default),
 
             // Function calls or lambda definitions
             TokenKind::LeftParen => {
