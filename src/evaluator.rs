@@ -472,6 +472,8 @@ impl<'a> Evaluator<'a> {
 
         let mut groups: ArenaHashMap<&'a str, Group<'a, '_>, DefaultHashBuilder, &'a Bump> =
             ArenaHashMap::with_capacity_in(object.len(), self.arena);
+        let mut group_order: BumpVec<'a, &'a str> =
+            BumpVec::with_capacity_in(object.len(), self.arena);
 
         let input = if input.is_array() && input.is_empty() && !reduce {
             let input = Value::array_with_capacity(self.arena, 1, input.get_flags());
@@ -539,6 +541,7 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                     HashEntry::Vacant(entry) => {
+                        group_order.push(key_str);
                         entry.insert(Group {
                             data: GroupData::Single(item),
                             index,
@@ -551,7 +554,10 @@ impl<'a> Evaluator<'a> {
 
         let result = Value::object_with_capacity(self.arena, groups.len());
 
-        for (key, group) in groups {
+        for key in group_order {
+            let Some(group) = groups.remove(key) else {
+                continue;
+            };
             let group_value = match group.data {
                 GroupData::Single(v) => v,
                 GroupData::Many(vec, flags) => Value::array_from(self.arena, vec, flags),

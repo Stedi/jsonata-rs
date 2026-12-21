@@ -5,8 +5,6 @@ use bumpalo::boxed::Box;
 use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
-use hashbrown::DefaultHashBuilder;
-use hashbrown::HashMap;
 
 use super::frame::Frame;
 use super::functions::FunctionContext;
@@ -16,12 +14,14 @@ use crate::{Error, Result};
 pub mod impls;
 pub mod iterator;
 mod json;
+pub mod object;
 mod range;
 pub mod serialize;
 
 use self::range::Range;
 use self::serialize::{DumpFormatter, PrettyFormatter, Serializer};
 pub use iterator::MemberIterator;
+pub use object::{ObjectIter, ObjectKeys, ObjectMap, ObjectValues};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
@@ -94,7 +94,7 @@ pub enum Value<'a> {
     String(BumpString<'a>),
     Regex(std::boxed::Box<RegexLiteral>),
     Array(BumpVec<'a, &'a Value<'a>>, ArrayFlags),
-    Object(HashMap<BumpString<'a>, &'a Value<'a>, DefaultHashBuilder, &'a Bump>),
+    Object(ObjectMap<'a>),
     Range(Range<'a>),
     Lambda {
         ast: Box<'a, Ast>,
@@ -180,22 +180,22 @@ impl<'a> Value<'a> {
     }
 
     pub fn object(arena: &'a Bump) -> &'a mut Value<'a> {
-        arena.alloc(Value::Object(HashMap::new_in(arena)))
+        arena.alloc(Value::Object(ObjectMap::new_in(arena)))
     }
 
-    pub fn object_from<H>(
-        hash: &HashMap<BumpString<'a>, &'a Value<'a>, H, &'a Bump>,
-        arena: &'a Bump,
-    ) -> &'a mut Value<'a> {
-        let result = Value::object_with_capacity(arena, hash.len());
+    pub fn object_from(map: &ObjectMap<'a>, arena: &'a Bump) -> &'a mut Value<'a> {
+        let result = Value::object_with_capacity(arena, map.len());
         if let Value::Object(o) = result {
-            o.extend(hash.iter().map(|(k, v)| (k.clone(), *v)));
+            o.extend(
+                map.iter()
+                    .map(|(k, v)| (BumpString::from_str_in(k.as_str(), arena), *v)),
+            );
         }
         result
     }
 
     pub fn object_with_capacity(arena: &'a Bump, capacity: usize) -> &'a mut Value<'a> {
-        arena.alloc(Value::Object(HashMap::with_capacity_in(capacity, arena)))
+        arena.alloc(Value::Object(ObjectMap::with_capacity_in(capacity, arena)))
     }
 
     pub fn lambda(
@@ -409,7 +409,12 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn entries(&self) -> hashbrown::hash_map::Iter<'_, BumpString<'a>, &'a Value<'a>> {
+    /// Returns an iterator over key-value entries in insertion order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not a [`Value::Object`].
+    pub fn entries(&self) -> ObjectIter<'_, 'a> {
         match self {
             Value::Object(map) => map.iter(),
             _ => panic!("Not an object"),
