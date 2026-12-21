@@ -59,6 +59,17 @@ impl<'a> Arguments<'_, 'a> {
         }
     }
 
+    pub(super) fn optional_object(&mut self) -> Parsed<Option<&'a Value<'a>>> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        match self.next()? {
+            value if value.is_object() => Ok(Some(value)),
+            Value::Undefined => Ok(None),
+            _ => Err(self.index),
+        }
+    }
+
     pub(super) fn pattern(&mut self) -> Parsed<Pattern<'a>> {
         match self.next()? {
             Value::String(text) => Ok(Pattern::Text(text.as_wtf8())),
@@ -148,6 +159,14 @@ pub(super) fn string<'a, T>(
     with_context(context, args, Value::is_string, read)
 }
 
+pub(super) fn number<'a, T>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+    read: impl Fn(&mut Arguments<'_, 'a>) -> Parsed<T>,
+) -> Result<(&'a Value<'a>, T)> {
+    with_context(context, args, Value::is_number, read)
+}
+
 pub(super) fn each<'a>(
     context: &FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
@@ -171,6 +190,49 @@ pub(super) fn unary<'a>(
         Value::String(text) => Some(text.as_wtf8()),
         _ => None,
     })
+}
+
+pub(super) fn unary_number<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<Option<f64>> {
+    let (input, ()) = number(context, args, |_| Ok(()))?;
+    Ok(match input {
+        Value::Number(n) => Some(*n),
+        _ => None,
+    })
+}
+
+pub(super) fn lookup<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<(&'a Value<'a>, Option<Wtf8Slice<'a>>)> {
+    with_context(context, args, |_| true, |a| a.text())
+}
+
+pub(super) fn sift<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<(&'a Value<'a>, Option<&'a Value<'a>>)> {
+    with_context(context, args, Value::is_object, |args| {
+        if args.rest.is_empty() {
+            return Ok(None);
+        }
+        let func = args.next()?;
+        if func.is_function() {
+            Ok(Some(func))
+        } else {
+            Err(args.index)
+        }
+    })
+}
+
+pub(super) fn clone<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    let (input, ()) = with_context(context, args, |v| v.is_object() || v.is_array(), |_| Ok(()))?;
+    Ok(input)
 }
 
 pub(super) fn join<'a>(

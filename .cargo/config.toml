@@ -3,3 +3,6 @@ runner = "wasmtime --dir=."
 
 [alias]
 xtask = "run --locked --manifest-path xtask/Cargo.toml --"
+
+[registry]
+global-min-publish-age = "7 days"

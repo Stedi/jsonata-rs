@@ -1,0 +1,74 @@
+[
+    {
+        "description": "$round() raises T0411 when context is incompatible",
+        "expr": "$round()",
+        "data": {},
+        "code": "T0411"
+    },
+    {
+        "description": "$round() rounds numeric context items via path step",
+        "expr": "[1.4, 2.5, 3.7].$round()",
+        "data": null,
+        "result": [1, 2, 4]
+    },
+    {
+        "description": "$round() returns undefined when context is missing",
+        "expr": "missing.$round()",
+        "data": {},
+        "undefinedResult": true
+    },
+    {
+        "description": "$round() with undefined precision defaults to 0",
+        "expr": "$round(1.2345, missing)",
+        "data": {},
+        "result": 1
+    },
+    {
+        "description": "$round() validates precision type even when first argument is undefined",
+        "expr": "$round(missing, 'bad')",
+        "data": {},
+        "code": "T0410"
+    },
+    {
+        "description": "$round() with large negative precision rounds to 0",
+        "expr": "$round(1.23, -500)",
+        "data": {},
+        "result": 0
+    },
+    {
+        "description": "$round() with huge negative precision does not overflow",
+        "expr": "$round(1.23, -9223372036854775808)",
+        "data": {},
+        "result": 0
+    },
+    {
+        "description": "$round() with zero and large positive precision returns 0",
+        "expr": "$round(0, 500)",
+        "data": {},
+        "result": 0
+    },
+    {
+        "description": "$round() with overflowed intermediate produces NaN (D3001 on $string)",
+        "expr": "$string($round(1.23, 500))",
+        "data": {},
+        "code": "D3001"
+    },
+    {
+        "description": "$round() with overflowed huge number and positive precision produces NaN",
+        "expr": "$round(1e300, 10) = $round(1e300, 10)",
+        "data": {},
+        "result": false
+    },
+    {
+        "description": "$round() with fractional precision produces NaN",
+        "expr": "$round(1.2345, 2.9) = $round(1.2345, 2.9)",
+        "data": {},
+        "result": false
+    },
+    {
+        "description": "$round() normalizes negative zero to zero",
+        "expr": "$round(-0.1, 0)",
+        "data": {},
+        "result": 0
+    }
+]

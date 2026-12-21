@@ -40,6 +40,19 @@ pub fn to_millis(text: &str, pattern: Option<&str>) -> Result<Option<i64>> {
     timestamp(fields)
 }
 
+fn timestamp_millis_with_offset(
+    days: i64,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    millis: u32,
+    offset_minutes: i64,
+) -> Option<i64> {
+    let ts = timestamp_millis(days, hour, minute, second, millis)?
+        .checked_sub(offset_minutes.checked_mul(60_000)?)?;
+    (-MAX_MILLIS..=MAX_MILLIS).contains(&ts).then_some(ts)
+}
+
 fn parse_digits<T: std::str::FromStr>(bytes: &[u8]) -> Option<T> {
     if !bytes.iter().all(u8::is_ascii_digit) {
         return None;
@@ -111,7 +124,7 @@ fn iso(text: &str) -> Option<i64> {
         }
         _ => return None,
     };
-    timestamp_millis(days, hour, minute, second, millis)?.checked_sub(offset_minutes * 60_000)
+    timestamp_millis_with_offset(days, hour, minute, second, millis, offset_minutes)
 }
 
 // Match case-insensitively without expanding a character (ß) or folding
@@ -495,15 +508,48 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
     ) else {
         return Ok(None);
     };
-    Ok(timestamp_millis(days, hour, minute, second, millis)
-        .and_then(|ts| ts.checked_sub(i64::from(offset) * 60_000))
-        .filter(|ts| ts.abs() <= MAX_MILLIS))
+    Ok(timestamp_millis_with_offset(
+        days,
+        hour,
+        minute,
+        second,
+        millis,
+        i64::from(offset),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::to_millis;
+    use super::{timestamp_millis_with_offset, to_millis, MAX_MILLIS};
     use crate::Error;
+
+    #[test]
+    fn timestamp_millis_with_offset_enforces_max_millis_bounds() {
+        let max_days = 100_000_000;
+        assert_eq!(
+            timestamp_millis_with_offset(max_days, 0, 0, 0, 0, 0),
+            Some(MAX_MILLIS)
+        );
+        assert_eq!(timestamp_millis_with_offset(max_days, 0, 0, 0, 0, -1), None);
+        assert_eq!(
+            timestamp_millis_with_offset(max_days, 0, 1, 0, 0, 1),
+            Some(MAX_MILLIS)
+        );
+        assert_eq!(
+            timestamp_millis_with_offset(-max_days, 0, 0, 0, 0, 0),
+            Some(-MAX_MILLIS)
+        );
+        assert_eq!(timestamp_millis_with_offset(-max_days, 0, 0, 0, 0, 1), None);
+        assert_eq!(
+            timestamp_millis_with_offset(-max_days - 1, 23, 59, 0, 0, -1),
+            Some(-MAX_MILLIS)
+        );
+        assert_eq!(
+            timestamp_millis_with_offset(0, 0, 0, 0, 0, 60),
+            Some(-3_600_000)
+        );
+        assert_eq!(timestamp_millis_with_offset(0, 0, 0, 0, 0, i64::MAX), None);
+    }
 
     #[test]
     fn iso_rejects_non_four_digit_numeric_strings() {
