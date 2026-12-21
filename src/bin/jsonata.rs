@@ -236,6 +236,13 @@ mod tests {
                 ..Opt::default()
             }))
         );
+        assert_eq!(
+            parse(&["-"]),
+            Ok(Action::Run(Opt {
+                expr: Some("-".to_string()),
+                ..Opt::default()
+            }))
+        );
     }
 
     #[test]
