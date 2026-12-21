@@ -12,6 +12,8 @@ pub enum Error {
     S0104InvalidUnicodeEscape(usize),
     S0105UnterminatedQuoteProp(usize),
     S0106UnterminatedComment(usize),
+    S0107UnterminatedTemplate(usize, String),
+    S0108UnescapedTemplateBrace(usize),
     S0201SyntaxError(usize, String),
     S0202UnexpectedToken(usize, String, String),
     S0204UnknownOperator(usize, String),
@@ -147,6 +149,8 @@ impl Error {
             Error::S0104InvalidUnicodeEscape(..) => "S0104",
             Error::S0105UnterminatedQuoteProp(..) => "S0105",
             Error::S0106UnterminatedComment(..) => "S0106",
+            Error::S0107UnterminatedTemplate(..) => "S0107",
+            Error::S0108UnescapedTemplateBrace(..) => "S0108",
             Error::S0201SyntaxError(..) => "S0201",
             Error::S0202UnexpectedToken(..) => "S0202",
             Error::S0203ExpectedTokenBeforeEnd(..) => "S0203",
@@ -283,6 +287,10 @@ impl fmt::Display for Error {
                 write!(f, "{}: Quoted property name must be terminated with a backquote (`)", p),
             S0106UnterminatedComment(ref p) =>
                 write!(f, "{}: Comment has no closing tag", p),
+            S0107UnterminatedTemplate(ref p, ref d) =>
+                write!(f, "{}: Template literal must be terminated by `{}`", p, d),
+            S0108UnescapedTemplateBrace(ref p) =>
+                write!(f, "{}: Unescaped `}}` in template literal", p),
             S0201SyntaxError(ref p, ref t) =>
                 write!(f, "{}: Syntax error `{}`", p, t),
             S0202UnexpectedToken(ref p, ref e, ref a) =>
