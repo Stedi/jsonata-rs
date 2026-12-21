@@ -18,6 +18,7 @@ use std::ops::Range;
 
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
+use memchr::memmem;
 
 /// A Unicode code point (`U+0000`..=`U+10FFFF`), including lone UTF-16 surrogates.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -126,13 +127,6 @@ fn decode_first(bytes: &[u8]) -> Option<(CodePoint, usize)> {
     Some((CodePoint(cp), 4))
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
 fn fmt_wtf8_debug(bytes: &[u8], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str("\"")?;
     for cp in Wtf8Slice(bytes).code_points() {
@@ -223,11 +217,11 @@ impl<'a> Wtf8Slice<'a> {
     }
 
     pub fn contains_wtf8(&self, needle: Wtf8Slice<'_>) -> bool {
-        find_subslice(self.0, needle.0).is_some()
+        memmem::find(self.0, needle.0).is_some()
     }
 
     pub fn split_once_wtf8(&self, needle: Wtf8Slice<'_>) -> Option<(Self, Self)> {
-        let pos = find_subslice(self.0, needle.0)?;
+        let pos = memmem::find(self.0, needle.0)?;
         let before = self.0.get(..pos)?;
         let after = self.0.get(pos + needle.len()..)?;
         Some((Self(before), Self(after)))
@@ -247,7 +241,7 @@ impl<'a> Wtf8Slice<'a> {
         let mut remaining = self.0;
         let mut count = 0usize;
         while limit.is_none_or(|max| count < max) {
-            let Some(pos) = find_subslice(remaining, pattern.0) else {
+            let Some(pos) = memmem::find(remaining, pattern.0) else {
                 break;
             };
             if let Some(prefix) = remaining.get(..pos) {
@@ -283,7 +277,7 @@ impl<'a> Wtf8Slice<'a> {
         let mut parts = Vec::new();
         let mut rest = self.0;
         while parts.len() < max {
-            let Some(pos) = find_subslice(rest, separator.0) else {
+            let Some(pos) = memmem::find(rest, separator.0) else {
                 parts.push(Self(rest));
                 return parts;
             };
