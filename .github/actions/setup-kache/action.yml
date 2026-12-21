@@ -5,6 +5,14 @@ inputs:
   key-prefix:
     description: Job-specific prefix for the GitHub Actions cache key
     required: true
+  mise-tools:
+    description: Additional mise tools to install alongside kache
+    required: false
+    default: ""
+  key-suffix:
+    description: Optional extra suffix for the GitHub Actions cache key
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -12,11 +20,11 @@ runs:
     - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       with:
         version: 2026.12.13
-        install_args: github:kunobi-ninja/kache
+        install_args: ${{ inputs.mise-tools != '' && format('github:kunobi-ninja/kache {0}', inputs.mise-tools) || 'github:kunobi-ninja/kache' }}
         add_shims_to_path: false
     - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/kache
-        key: kache-${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'mise.lock') }}
+        key: kache-${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'mise.lock') }}${{ inputs.key-suffix }}
         restore-keys: |
           kache-${{ inputs.key-prefix }}-${{ runner.os }}-${{ runner.arch }}-

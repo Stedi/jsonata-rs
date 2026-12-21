@@ -26,9 +26,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-kache
-        with:
-          key-prefix: tests
+      - parallel:
+          - name: Install Rust toolchain
+            run: rustc --version
+          - uses: ./.github/actions/setup-kache
+            with:
+              key-prefix: tests
       - env:
           RUSTC_WRAPPER: kache
           KACHE_CACHE_DIR: ${{ runner.temp }}/kache
@@ -41,15 +44,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup target add wasm32-wasip1
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          version: 2026.12.12
-          install_args: wasmtime
-          add_shims_to_path: false
-      - uses: ./.github/actions/setup-kache
-        with:
-          key-prefix: wasm
+      - parallel:
+          - name: Install Rust toolchain and WASI target
+            run: rustup target add wasm32-wasip1
+          - uses: ./.github/actions/setup-kache
+            with:
+              key-prefix: wasm
+              mise-tools: wasmtime
       - env:
           RUSTC_WRAPPER: kache
           KACHE_CACHE_DIR: ${{ runner.temp }}/kache
@@ -68,37 +69,48 @@ jobs:
           # The first parent includes the preceding layer for native stacks.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          version: 2026.12.12
-          install_args: github:Boshen/cargo-shear github:jdx/arbitre shellcheck
-          add_shims_to_path: false
-      - name: Lint changed workflow lines
-        run: mise exec -- arbitre --no-online --no-hints --shellcheck=shellcheck --pyflakes= --changed-since "$BASE_REF" --strict-exit --format=github
-      - uses: ./.github/actions/setup-kache
-        with:
-          key-prefix: lint
-      - name: Cargo fmt
-        run: cargo fmt --all --check
-      - run: cargo fmt --manifest-path ci/Cargo.toml --check
-      - run: cargo clippy --manifest-path ci/Cargo.toml --locked --all-targets -- -D warnings
-      - run: cargo test --manifest-path ci/Cargo.toml --locked
-      - name: Check additional Rust lints on changed lines
-        run: cargo run --manifest-path ci/Cargo.toml --locked -- "$BASE_REF"
-      - name: Cargo clippy
-        env:
-          RUSTC_WRAPPER: kache
-          KACHE_CACHE_DIR: ${{ runner.temp }}/kache
-          KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
-        run: mise exec -- cargo clippy --all-targets --all-features -- -D warnings
-      - name: Check the upstream fixture importer
-        working-directory: xtask
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
-      - name: Cargo shear
-        run: mise exec -- cargo shear
+      - parallel:
+          - name: Install Rust toolchain
+            run: rustc --version
+          - uses: ./.github/actions/setup-kache
+            with:
+              key-prefix: lint
+              mise-tools: github:Boshen/cargo-shear github:jdx/arbitre shellcheck
+              key-suffix: -${{ hashFiles('ci/Cargo.lock', 'xtask/Cargo.lock') }}
+      - parallel:
+          - name: Lint changed workflow lines
+            run: mise exec -- arbitre --no-online --no-hints --shellcheck=shellcheck --pyflakes= --changed-since "$BASE_REF" --strict-exit --format=github
+          - name: Cargo fmt and shear
+            run: |
+              cargo fmt --all --check
+              cargo fmt --manifest-path ci/Cargo.toml --check
+              cargo fmt --manifest-path xtask/Cargo.toml --check
+              mise exec -- cargo shear
+          - name: Cargo clippy
+            env:
+              RUSTC_WRAPPER: kache
+              KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+              KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+            run: mise exec -- cargo clippy --all-targets --all-features -- -D warnings
+          - name: Check additional Rust lints on changed lines
+            env:
+              RUSTC_WRAPPER: kache
+              KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+              KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+              CARGO_TARGET_DIR: ${{ runner.temp }}/target-lint-changes
+            run: |
+              mise exec -- cargo clippy --manifest-path ci/Cargo.toml --locked --all-targets -- -D warnings
+              mise exec -- cargo test --manifest-path ci/Cargo.toml --locked
+              mise exec -- cargo run --manifest-path ci/Cargo.toml --locked -- "$BASE_REF"
+          - name: Check the upstream fixture importer
+            working-directory: xtask
+            env:
+              RUSTC_WRAPPER: kache
+              KACHE_CACHE_DIR: ${{ runner.temp }}/kache
+              KACHE_RUNTIME_DIR: ${{ runner.temp }}/kache-runtime
+            run: |
+              mise exec -- cargo clippy --locked --all-targets -- -D warnings
+              mise exec -- cargo test --locked
       - name: Check for diffs
         run: git diff --ignore-space-at-eol --exit-code
 
@@ -108,11 +120,16 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install nightly --profile minimal
-      - run: cargo +nightly update -Z direct-minimal-versions
-      - uses: ./.github/actions/setup-kache
-        with:
-          key-prefix: minimal
+      - name: Update Cargo.lock to direct minimal versions
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly update -Z direct-minimal-versions
+      - parallel:
+          - name: Install Rust toolchain
+            run: rustc --version
+          - uses: ./.github/actions/setup-kache
+            with:
+              key-prefix: minimal
       - env:
           RUSTC_WRAPPER: kache
           KACHE_CACHE_DIR: ${{ runner.temp }}/kache
@@ -131,17 +148,16 @@ jobs:
           # The first parent includes the preceding layer for native stacks.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          version: 2026.12.13
-          install_args: github:sourcefrog/cargo-mutants
-          add_shims_to_path: false
-      - uses: ./.github/actions/setup-kache
-        with:
-          key-prefix: mutants
-      - name: Generate diff
-        run: git diff "${BASE_REF}..HEAD" > "${RUNNER_TEMP}/pr.diff"
-        shell: bash
+      - parallel:
+          - name: Install Rust toolchain
+            run: rustc --version
+          - uses: ./.github/actions/setup-kache
+            with:
+              key-prefix: mutants
+              mise-tools: github:sourcefrog/cargo-mutants
+          - name: Generate diff
+            run: git diff "${BASE_REF}..HEAD" > "${RUNNER_TEMP}/pr.diff"
+            shell: bash
       - name: Run cargo-mutants on diff
         env:
           RUSTC_WRAPPER: kache
