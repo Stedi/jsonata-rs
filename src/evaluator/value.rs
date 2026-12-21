@@ -413,8 +413,8 @@ impl<'a> Value<'a> {
                 Ok(truthy)
             }
             Value::Object(ref o) => Ok(!o.is_empty()),
-            Value::Regex(_) => Ok(true),
-            Value::Lambda { .. }
+            Value::Regex(_)
+            | Value::Lambda { .. }
             | Value::NativeFn { .. }
             | Value::Transformer { .. }
             | Value::RegexNext { .. } => Ok(false),
@@ -722,6 +722,10 @@ mod tests {
         assert!(Value::range(&arena, -1, -1).is_truthy());
         assert!(Value::range(&arena, 0, 1).is_truthy());
         assert!(Value::range(&arena, -1, 0).is_truthy());
+        let regex = arena.alloc(Value::Regex(Box::new(
+            crate::parser::expressions::RegexLiteral::new("abc", false, false).unwrap(),
+        )));
+        assert!(!regex.is_truthy_checked().unwrap());
     }
 
     #[test]
