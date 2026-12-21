@@ -19,21 +19,22 @@ fn only_unsupported_assertions_are_skipped() -> Result<()> {
             {"expr":"$arr[$i][$j]","result":5},
             {"expr":"$unknown()","result":1},
             {"expr":"1","error":{"code":"T0001"}},
-            {"expr":"2","error":{"code":"T0001","message":"bad input"}},
-            {"expr":"3","result":0,"futureAssertion":true}
+            {"expr":"2","error":{"code":"T0001","message":"bad input","position":1,"token":"x"}},
+            {"expr":"3","error":{"code":"T0001","unknownErrorField":true}},
+            {"expr":"4","result":0,"futureAssertion":true}
         ]"#,
         )?,
     )?;
     let summary = import(&suite, Plan::discover(&upstream, &suite)?)?;
-    assert_eq!((summary.active, summary.skipped), (3, 2));
+    assert_eq!((summary.active, summary.skipped), (4, 2));
     let active = Case::read(&suite.join("groups").join(path))?;
-    assert_eq!(active.len(), 3);
+    assert_eq!(active.len(), 4);
     assert_eq!(active[0].text("expr"), Some("$arr[$i][$j]"));
     let skipped = Case::read(&suite.join("skip").join(path))?;
     assert_eq!(skipped.len(), 2);
     assert_eq!(
         skipped[0].text("skipReason"),
-        Some("the Rust harness only checks error codes")
+        Some("the Rust harness does not check error.unknownErrorField")
     );
     assert_eq!(
         skipped[1].text("skipReason"),

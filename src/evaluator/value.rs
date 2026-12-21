@@ -146,7 +146,7 @@ impl<'a> Value<'a> {
         let value_f64 = value as f64;
         if value_f64 as u128 != value {
             // number is too large to retain precision
-            return Err(Error::D1001NumberOfOutRange(value_f64));
+            return Err(Error::d1001(value_f64));
         };
         Ok(arena.alloc(Value::Number(value_f64)))
     }
@@ -324,7 +324,7 @@ impl<'a> Value<'a> {
                 if n.is_nan() {
                     Ok(false)
                 } else if n.is_infinite() {
-                    Err(Error::D1001NumberOfOutRange(*n))
+                    Err(Error::d1001(*n))
                 } else {
                     Ok(true)
                 }

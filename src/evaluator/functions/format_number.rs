@@ -525,12 +525,13 @@ fn map_digits(s: &str, props: &DecimalFormat, family: &[char; 10]) -> Vec<char> 
         .collect()
 }
 
-fn read_option_char(val: &Value<'_>, context: &FunctionContext<'_, '_>) -> Result<char> {
+fn read_option_char<'a>(val: &'a Value<'a>, context: &FunctionContext<'_, '_>) -> Result<char> {
     if !val.is_string() {
         return Err(Error::T0410ArgumentNotValid(
             context.char_index,
             3,
             context.name.to_string(),
+            Some(val.serialize(false)),
         ));
     }
     let s = val.as_str();
@@ -540,6 +541,7 @@ fn read_option_char(val: &Value<'_>, context: &FunctionContext<'_, '_>) -> Resul
             context.char_index,
             3,
             context.name.to_string(),
+            Some(val.serialize(false)),
         ));
     };
     if chars.next().is_some() {
@@ -547,6 +549,7 @@ fn read_option_char(val: &Value<'_>, context: &FunctionContext<'_, '_>) -> Resul
             context.char_index,
             3,
             context.name.to_string(),
+            Some(val.serialize(false)),
         ));
     }
     Ok(ch)

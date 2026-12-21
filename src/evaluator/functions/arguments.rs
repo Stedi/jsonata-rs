@@ -113,8 +113,13 @@ fn parse<'a, T>(
     Ok(result)
 }
 
-fn invalid(context: &FunctionContext<'_, '_>, index: usize) -> Error {
-    Error::T0410ArgumentNotValid(context.char_index, index, context.name.to_string())
+fn invalid<'a>(context: &FunctionContext<'a, '_>, args: &[&'a Value<'a>], index: usize) -> Error {
+    let value = args
+        .get(index.saturating_sub(1))
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.serialize(false));
+    Error::T0410ArgumentNotValid(context.char_index, index, context.name.to_string(), value)
 }
 
 fn with_context<'a, T>(
@@ -135,7 +140,8 @@ fn with_context<'a, T>(
         }
     }
     // Report the first argument that neither form could consume.
-    let tail = parse(args, 0, read).map_err(|index| invalid(context, failed_at.max(index)))?;
+    let tail =
+        parse(args, 0, read).map_err(|index| invalid(context, args, failed_at.max(index)))?;
     let input = if context.input.has_flags(ArrayFlags::WRAPPED) {
         context.input.get_member(0)
     } else {
@@ -245,7 +251,7 @@ pub(super) fn join<'a>(
             args.optional_text()?.unwrap_or(Wtf8Slice::from_str("")),
         ))
     })
-    .map_err(|index| invalid(context, index))
+    .map_err(|index| invalid(context, args, index))
 }
 
 pub(super) fn stringify<'a>(
@@ -290,7 +296,7 @@ mod tests {
                 .unwrap()
                 .evaluate(Some("\"abc\""), None);
             assert!(
-                matches!(result, Err(Error::T0410ArgumentNotValid(_, actual, _)) if actual == expected),
+                matches!(result, Err(Error::T0410ArgumentNotValid(_, actual, _, _)) if actual == expected),
                 "{expr} expected T0410 at argument {expected}, got {result:?}"
             );
         }
