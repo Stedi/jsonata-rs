@@ -1,0 +1,14 @@
+[
+    {
+        "description": "$number() raises T0411 when context is incompatible",
+        "expr": "$number()",
+        "data": {},
+        "code": "T0411"
+    },
+    {
+        "description": "$number() converts string context items via path step",
+        "expr": "['1', '2'].$number()",
+        "data": null,
+        "result": [1, 2]
+    }
+]

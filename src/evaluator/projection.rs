@@ -93,9 +93,8 @@ fn has_modifiers(node: &Ast) -> bool {
 fn builtin_uses_implicit_ctx(name: &str, arg_count: usize) -> bool {
     match name {
         "each" | "sift" => arg_count < 2,
-        "boolean" | "clone" | "keys" | "length" | "merge" | "not" | "spread" | "string" => {
-            arg_count == 0
-        }
+        "boolean" | "clone" | "keys" | "length" | "merge" | "not" | "number" | "spread"
+        | "string" => arg_count == 0,
         _ => false,
     }
 }
@@ -592,6 +591,7 @@ mod tests {
             "**.price",
             "$boolean()",
             "$not()",
+            "$number()",
             "$keys()",
             "$keys($)",
             "$string()",
@@ -617,6 +617,8 @@ mod tests {
         // (#266 spread, #268 clone/sift) so adding them to lookup_builtin keeps full context.
         assert!(builtin_uses_implicit_ctx("clone", 0));
         assert!(!builtin_uses_implicit_ctx("clone", 1));
+        assert!(builtin_uses_implicit_ctx("number", 0));
+        assert!(!builtin_uses_implicit_ctx("number", 1));
         assert!(builtin_uses_implicit_ctx("spread", 0));
         assert!(!builtin_uses_implicit_ctx("spread", 1));
         assert!(builtin_uses_implicit_ctx("length", 0));
