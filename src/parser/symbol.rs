@@ -19,7 +19,7 @@ impl Symbol for Token {
             Or => 25,
             And => 30,
             NotEqual | GreaterEqual | LessEqual | Apply | In | Equal | RightAngleBracket
-            | LeftAngleBracket | Caret => 40,
+            | LeftAngleBracket | Caret | Coalesce | Default => 40,
             Ampersand | Plus | Minus => 50,
             Asterisk | Descendent | ForwardSlash | PercentSign => 60,
             LeftBrace => 70,
@@ -35,6 +35,44 @@ impl Symbol for Token {
             TokenKind::Null => Ok(Ast::new(AstKind::Null, self.char_index)),
             TokenKind::Bool(ref v) => Ok(Ast::new(AstKind::Bool(*v), self.char_index)),
             TokenKind::Str(ref v) => Ok(Ast::new(AstKind::String(v.clone()), self.char_index)),
+            TokenKind::TemplateStart(open) => {
+                let close = if open == "«" { "»" } else { ">>" };
+                let mut parts = Vec::new();
+                loop {
+                    match parser.token().kind {
+                        TokenKind::TemplateText(ref text) => {
+                            parts.push(TemplatePart::Text(text.clone()));
+                            parser.next_token()?;
+                        }
+                        TokenKind::LeftBrace => {
+                            let brace_pos = parser.token().char_index;
+                            parser.next_token()?;
+                            if parser.token().kind != TokenKind::RightBrace {
+                                let mut expr = parser.expression(0)?;
+                                expr.char_index = brace_pos;
+                                parts.push(TemplatePart::Expr(Box::new(expr)));
+                            }
+                            parser.expect(TokenKind::RightBrace)?;
+                        }
+                        TokenKind::TemplateEnd(_) => {
+                            parser.next_token()?;
+                            return Ok(Ast::new(AstKind::Template(parts), self.char_index));
+                        }
+                        TokenKind::End => {
+                            return Err(Error::S0107UnterminatedTemplate(
+                                parser.token().char_index,
+                                close.to_string(),
+                            ));
+                        }
+                        _ => {
+                            return Err(Error::S0201SyntaxError(
+                                parser.token().char_index,
+                                parser.tokenizer.string_from_token(parser.token()),
+                            ));
+                        }
+                    }
+                }
+            }
             TokenKind::Number(v) => Ok(Ast::new(AstKind::Number(v), self.char_index)),
             TokenKind::Regex(ref v) => Ok(Ast::new(AstKind::Regex(v.clone()), self.char_index)),
             TokenKind::Name(ref v) => Ok(Ast::new(AstKind::Name(v.clone()), self.char_index)),
@@ -180,6 +218,8 @@ impl Symbol for Token {
             TokenKind::Or => binary!(Or),
             TokenKind::In => binary!(In),
             TokenKind::Apply => binary!(Apply),
+            TokenKind::Coalesce => binary!(Coalesce),
+            TokenKind::Default => binary!(Default),
 
             // Function calls or lambda definitions
             TokenKind::LeftParen => {
@@ -444,6 +484,7 @@ fn invalid_param_token(kind: &AstKind) -> String {
         AstKind::PartialArg | AstKind::Ternary { .. } => "?".to_string(),
         AstKind::Transform { .. } => "|".to_string(),
         AstKind::Empty
+        | AstKind::Template(_)
         | AstKind::Path(_)
         | AstKind::Filter(_)
         | AstKind::Sort(_)
@@ -468,4 +509,33 @@ fn parse_object(parser: &mut Parser) -> Result<Object> {
     }
     parser.expect(TokenKind::RightBrace)?;
     Ok(object)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Error, Expression};
+
+    #[test]
+    fn unterminated_template_reports_expected_closing_delimiter() {
+        let err = Expression::parse("«unterminated").unwrap_err();
+        assert_eq!(err.code(), "S0107");
+        assert!(
+            matches!(&err, Error::S0107UnterminatedTemplate(_, close) if close == "»"),
+            "expected closing delimiter `»`, got {err:?}"
+        );
+        assert!(err.to_string().contains("`»`"), "got: {err}");
+
+        let err = Expression::parse("<<unterminated").unwrap_err();
+        assert_eq!(err.code(), "S0107");
+        assert!(
+            matches!(&err, Error::S0107UnterminatedTemplate(_, close) if close == ">>"),
+            "expected closing delimiter `>>`, got {err:?}"
+        );
+        assert!(err.to_string().contains("`>>`"), "got: {err}");
+
+        let err = Expression::parse("«bad } brace»").unwrap_err();
+        assert_eq!(err.code(), "S0108");
+        assert!(matches!(err, Error::S0108UnescapedTemplateBrace(_)));
+        assert!(err.to_string().contains("`}`"), "got: {err}");
+    }
 }

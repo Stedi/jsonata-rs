@@ -936,7 +936,11 @@ pub fn fn_number<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
+    let (arg, from_context) = if let Some(&arg) = args.first() {
+        (arg, false)
+    } else {
+        (context.input.unwrap_wrapped(), true)
+    };
 
     match arg {
         Value::Undefined => Ok(Value::undefined()),
@@ -950,6 +954,11 @@ pub fn fn_number<'a>(
                 arg.to_string(),
             )),
         },
+        _ if from_context => Err(Error::T0411IncompatibleContext(
+            context.char_index,
+            1,
+            context.name.to_string(),
+        )),
         _ => bad_arg!(context, 1),
     }
 }

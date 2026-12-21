@@ -1,0 +1,50 @@
+[
+    {
+        "description": "guillemet and ASCII template literals with interpolation and undefined omission",
+        "expr": "[«Hello {name}!», <<Count: {1 + 2}>>, «Empty: {missing} {}»]",
+        "data": {"name": "World"},
+        "result": ["Hello World!", "Count: 3", "Empty:  "]
+    },
+    {
+        "description": "nested templates, object literals, and brace strings inside interpolation",
+        "expr": "[«outer {«inner {x}»}», «{\"}\"} and {\"{\"}», «{ ({'a': 1}).a }», «héllo {\"wörld\"} ✓»]",
+        "data": {"x": 42},
+        "result": ["outer inner 42", "} and {", "1", "héllo wörld ✓"]
+    },
+    {
+        "description": "template escape sequences including unicode surrogate pairs and delimiter escapes",
+        "expr": "[«\\{\\}\\«\\»\\n\\t\\\"\\\\\\/\\u0041\\uD83D\\uDE02», <<\\<\\<a\\>\\>>>]",
+        "data": null,
+        "result": ["{}«»\n\t\"\\/A😂", "<<a\u003e\u003e"]
+    },
+    {
+        "description": "template strings support parent operator (%) inside interpolation",
+        "expr": "Order.Product.«{%.OrderID}:{name}»",
+        "data": {"Order": [{"OrderID": "o1", "Product": [{"name": "Hat"}, {"name": "Coat"}]}]},
+        "result": ["o1:Hat", "o1:Coat"]
+    },
+    {
+        "description": "unterminated guillemet template raises S0107",
+        "expr": "«unterminated",
+        "data": null,
+        "code": "S0107"
+    },
+    {
+        "description": "unterminated ASCII template raises S0107",
+        "expr": "<<unterminated",
+        "data": null,
+        "code": "S0107"
+    },
+    {
+        "description": "unescaped closing brace in template raises S0108",
+        "expr": "«bad } brace»",
+        "data": null,
+        "code": "S0108"
+    },
+    {
+        "description": "unsupported escape sequence in template raises S0103",
+        "expr": "«\\z»",
+        "data": null,
+        "code": "S0103"
+    }
+]

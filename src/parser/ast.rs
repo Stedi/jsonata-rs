@@ -39,6 +39,8 @@ pub enum BinaryOp {
     Predicate,
     Apply,
     Bind,
+    Coalesce,
+    Default,
 }
 
 impl std::fmt::Display for BinaryOp {
@@ -66,8 +68,16 @@ impl std::fmt::Display for BinaryOp {
             BinaryOp::Predicate => "[]",
             BinaryOp::Apply => "~>",
             BinaryOp::Bind => ":=",
+            BinaryOp::Coalesce => "??",
+            BinaryOp::Default => "?:",
         })
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum TemplatePart {
+    Text(String),
+    Expr(Box<Ast>),
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +86,7 @@ pub enum AstKind {
     Null,
     Bool(bool),
     String(String),
+    Template(Vec<TemplatePart>),
     Number(f64),
     Regex(Box<RegexLiteral>),
     Name(String),

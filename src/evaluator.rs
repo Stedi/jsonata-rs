@@ -220,6 +220,7 @@ impl<'a> Evaluator<'a> {
             AstKind::Null => Value::null(self.arena),
             AstKind::Bool(b) => Value::bool(b),
             AstKind::String(ref s) => Value::string(self.arena, s),
+            AstKind::Template(ref parts) => self.evaluate_template(parts, input, frame)?,
             AstKind::Number(n) => Value::number(self.arena, n),
             AstKind::Block(ref exprs) => self.evaluate_block(exprs, input, frame)?,
             AstKind::Unary(ref op) => self.evaluate_unary_op_boxed(node, op, input, frame)?,
@@ -381,6 +382,32 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 
+    #[inline(never)]
+    fn evaluate_template(
+        &self,
+        parts: &[TemplatePart],
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                TemplatePart::Text(text) => out.push_str(text),
+                TemplatePart::Expr(expr) => {
+                    let val = self.evaluate_inner(expr, input, frame)?;
+                    if !val.is_undefined() {
+                        let s = fn_string(
+                            self.fn_context("string", expr.char_index, input, &frame),
+                            &[val],
+                        )?;
+                        out.push_str(&s.as_str());
+                    }
+                }
+            }
+        }
+        Ok(Value::string(self.arena, &out))
+    }
+
     fn evaluate_block(
         &self,
         exprs: &[Ast],
@@ -533,6 +560,8 @@ impl<'a> Evaluator<'a> {
 
         let mut groups: ArenaHashMap<&'a str, Group<'a, '_>, DefaultHashBuilder, &'a Bump> =
             ArenaHashMap::with_capacity_in(object.len(), self.arena);
+        let mut group_order: BumpVec<'a, &'a str> =
+            BumpVec::with_capacity_in(object.len(), self.arena);
 
         let input = if input.is_array() && input.is_empty() && !reduce {
             let input = Value::array_with_capacity(self.arena, 1, input.get_flags());
@@ -600,6 +629,7 @@ impl<'a> Evaluator<'a> {
                         }
                     }
                     HashEntry::Vacant(entry) => {
+                        group_order.push(key_str);
                         entry.insert(Group {
                             data: GroupData::Single(item),
                             index,
@@ -612,7 +642,10 @@ impl<'a> Evaluator<'a> {
 
         let result = Value::object_with_capacity(self.arena, groups.len());
 
-        for (key, group) in groups {
+        for key in group_order {
+            let Some(group) = groups.remove(key) else {
+                continue;
+            };
             let group_value = match group.data {
                 GroupData::Single(v) => v,
                 GroupData::Many(vec, flags) => Value::array_from(self.arena, vec, flags),
@@ -764,6 +797,20 @@ impl<'a> Evaluator<'a> {
             BinaryOp::Or => Ok(Value::bool(
                 lhs.is_truthy() || self.evaluate_inner(rhs_ast, input, frame)?.is_truthy(),
             )),
+            BinaryOp::Coalesce => {
+                if lhs.is_undefined() {
+                    self.evaluate_inner(rhs_ast, input, frame)
+                } else {
+                    Ok(lhs)
+                }
+            }
+            BinaryOp::Default => {
+                if lhs.is_truthy() {
+                    Ok(lhs)
+                } else {
+                    self.evaluate_inner(rhs_ast, input, frame)
+                }
+            }
             BinaryOp::Apply => self.evaluate_apply_op(lhs_ast, rhs_ast, lhs, input, frame),
             BinaryOp::In => {
                 let rhs = self.evaluate_inner(rhs_ast, input, frame)?;

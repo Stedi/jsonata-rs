@@ -352,7 +352,6 @@ name = "jsonata-rs"
 version = "0.3.5"
 dependencies = [
  "base64",
- "bitflags",
  "bumpalo",
  "clap",
  "glob",

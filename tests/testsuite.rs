@@ -74,10 +74,10 @@ fn test_case(resource: &str) {
             data.serialize(false)
         };
 
-        let expected_code = if !case["error"].is_undefined() {
-            &case["error"]["code"]
-        } else {
+        let expected_code = if case["error"]["code"].is_undefined() {
             &case["code"]
+        } else {
+            &case["error"]["code"]
         };
         let jsonata = JsonAta::new(&expr, &arena);
 
@@ -102,7 +102,7 @@ fn test_case(resource: &str) {
                         // A case that expects an error must not pass by evaluating to undefined.
                         assert!(
                             expected_code.is_undefined(),
-                            "Expected error {expected_code}, but evaluation succeeded with {result}",
+                            "Expected error {expected_code} for {expr}, got {result:?}",
                         );
                         let expected_result = &case["result"];
 
