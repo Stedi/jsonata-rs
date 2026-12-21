@@ -963,76 +963,49 @@ pub fn fn_number<'a>(
     }
 }
 
-/// Casts a string the way jsonata-js `$number` does: a JSON-style decimal number
-/// (leading zeros allowed) or an integer with a `0x`, `0o` or `0b` prefix, as long
-/// as it is finite. Anything else, including `+1`, `.5`, `inf`, `1e500` or a
-/// prefixed integer that rounds to 2^1024 or more, is `None`. (jsonata-js gives
-/// `Infinity` for such a prefixed integer, as it checks only decimals are finite.)
 fn parse_number_string(s: &str) -> Option<f64> {
-    if is_decimal_number(s) {
-        return s.parse::<f64>().ok().filter(|n| n.is_finite());
-    }
-
-    let (radix, bits): (u32, i32) = match s.get(..2)? {
-        "0x" | "0X" => (16, 4),
-        "0o" | "0O" => (8, 3),
-        "0b" | "0B" => (2, 1),
-        _ => return None,
+    let number = match s.split_at_checked(2) {
+        Some(("0x" | "0X", digits)) => parse_prefixed_integer(digits, 16)?,
+        Some(("0o" | "0O", digits)) => parse_prefixed_integer(digits, 8)?,
+        Some(("0b" | "0B", digits)) => parse_prefixed_integer(digits, 2)?,
+        _ => {
+            // Rust also accepts a leading plus and missing digits on either
+            // side of a decimal point. Let it validate the rest, including exponents.
+            let starts_with_digit =
+                |part: &str| part.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            if !starts_with_digit(s.strip_prefix('-').unwrap_or(s))
+                || s.split_once('.')
+                    .is_some_and(|(_, fraction)| !starts_with_digit(fraction))
+            {
+                return None;
+            }
+            s.parse().ok()?
+        }
     };
-    let digits = &s[2..];
+    number.is_finite().then_some(number)
+}
+
+fn parse_prefixed_integer(digits: &str, radix: u32) -> Option<f64> {
     if digits.is_empty() {
         return None;
     }
 
-    // Keep the leading bits that fit in a u128 and remember whether any digit after
-    // them is non-zero, so the result is correctly rounded however long the string is.
-    let (mut n, mut scale, mut sticky) = (0u128, 0i32, false);
+    let bits = radix.ilog2() as i32;
+    let (mut n, mut scale) = (0u128, 0i32);
     for c in digits.chars() {
         let digit = u128::from(c.to_digit(radix)?);
         if n >> (128 - bits) == 0 {
-            n = (n << bits) | digit;
+            n = (n << bits) + digit;
         } else {
+            // Keep a sticky low bit so the cast can distinguish an exact
+            // halfway value from one with nonzero digits beyond the u128.
             scale = scale.saturating_add(bits);
-            sticky |= digit != 0;
+            if digit != 0 {
+                n |= 1;
+            }
         }
     }
-    Some((n | u128::from(sticky)) as f64 * 2f64.powi(scale)).filter(|v| v.is_finite())
-}
-
-/// Matches `-?[0-9]+(\.[0-9]+)?([Ee][-+]?[0-9]+)?`, the grammar jsonata-js accepts.
-fn is_decimal_number(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    let digits = |i: &mut usize| {
-        let start = *i;
-        while bytes.get(*i).is_some_and(u8::is_ascii_digit) {
-            *i += 1;
-        }
-        *i > start
-    };
-
-    if bytes.first() == Some(&b'-') {
-        i += 1;
-    }
-    if !digits(&mut i) {
-        return false;
-    }
-    if bytes.get(i) == Some(&b'.') {
-        i += 1;
-        if !digits(&mut i) {
-            return false;
-        }
-    }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(bytes.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        if !digits(&mut i) {
-            return false;
-        }
-    }
-    i == bytes.len()
+    Some(n as f64 * 2f64.powi(scale))
 }
 
 pub fn fn_random<'a>(

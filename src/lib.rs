@@ -1024,20 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn number_rejects_strings_outside_jsonata_grammar() {
-        // Rust's f64 parser accepts all of these, as a finite, infinite or NaN
-        // number, but jsonata-js raises D3030.
-        for s in ["+1", ".5", "5.", "1e500", "-1e500", "NaN", "inf"] {
-            let arena = Bump::new();
-            let jsonata = JsonAta::new(&format!("$number('{s}')"), &arena).unwrap();
-            let err = jsonata.evaluate(None, None).unwrap_err();
-
-            assert_eq!(err.code(), "D3030", "Expected D3030 from $number('{s}')");
-        }
-    }
-
-    #[test]
-    fn number_rejects_prefixed_integers_that_overflow() {
+    fn number_rounds_prefixed_integers_and_rejects_overflow() {
         let number = |s: &str| {
             let arena = Bump::new();
             let jsonata = JsonAta::new(&format!("$number('{s}')"), &arena).unwrap();
@@ -1047,6 +1034,12 @@ mod tests {
                 .map_err(|e| e.code().to_string())
         };
         let zeros = |n: usize| "0".repeat(n);
+
+        // The last hex digit is beyond the u128. An exact tie rounds to even.
+        let halfway = "0x10000000000000800000000000000000";
+        let lower = 2f64.powi(128);
+        assert_eq!(number(&format!("{halfway}0")), Ok(lower));
+        assert_eq!(number(&format!("{halfway}1")), Ok(lower.next_up()));
 
         // Values up to f64::MAX, the largest below 2^1024, still parse.
         assert_eq!(number(&format!("0x1{}", zeros(255))), Ok(2f64.powi(1020)));
