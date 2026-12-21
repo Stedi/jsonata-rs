@@ -1,0 +1,222 @@
+[
+  {
+    "description": "NaN filter index yields undefined",
+    "expr": "[10, 20, 30][0/0]",
+    "undefinedResult": true
+  },
+  {
+    "description": "Singleton NaN array filter yields undefined",
+    "expr": "[10, 20, 30][[0/0]]",
+    "undefinedResult": true
+  },
+  {
+    "description": "Mixed NaN and truthy array filter selects all items",
+    "expr": "[10, 20, 30][[0/0, 1]]",
+    "result": [10, 20, 30]
+  },
+  {
+    "description": "Variable holding NaN filter index yields undefined",
+    "expr": "($i := 0/0; [10, 20, 30][$i])",
+    "undefinedResult": true
+  },
+  {
+    "description": "Out-of-bounds negative index yields undefined",
+    "expr": "[10, 20, 30][-4]",
+    "undefinedResult": true
+  },
+  {
+    "description": "Variable holding out-of-bounds negative index yields undefined",
+    "expr": "($i := -4; [10, 20, 30][$i])",
+    "undefinedResult": true
+  },
+  {
+    "description": "Positive infinity filter index raises D1001",
+    "expr": "[10, 20, 30][1e308*10]",
+    "code": "D1001"
+  },
+  {
+    "description": "Negative infinity filter index raises D1001",
+    "expr": "[10, 20, 30][-1e308*10]",
+    "code": "D1001"
+  },
+  {
+    "description": "Infinity inside array filter index raises D1001",
+    "expr": "[10, 20, 30][[1e308*10, 0]]",
+    "code": "D1001"
+  },
+  {
+    "description": "$substring with NaN start returns empty string",
+    "expr": "$substring('hello', 0/0)",
+    "result": ""
+  },
+  {
+    "description": "$substring with NaN start and positive length returns empty string",
+    "expr": "$substring('hello', 0/0, 2)",
+    "result": ""
+  },
+  {
+    "description": "$substring with zero start and NaN length returns empty string",
+    "expr": "$substring('hello', 0, 0/0)",
+    "result": ""
+  },
+  {
+    "description": "$substring with positive start and NaN length returns empty string",
+    "expr": "$substring('hello', 1, 0/0)",
+    "result": ""
+  },
+  {
+    "description": "$substring with positive infinity start returns empty string",
+    "expr": "$substring('hello', 1e308*10)",
+    "result": ""
+  },
+  {
+    "description": "$substring with negative infinity start returns whole string",
+    "expr": "$substring('hello', -1e308*10)",
+    "result": "hello"
+  },
+  {
+    "description": "$substring with positive infinity length returns suffix",
+    "expr": "$substring('hello', 1, 1e308*10)",
+    "result": "ello"
+  },
+  {
+    "description": "$substring with negative infinity length returns empty string",
+    "expr": "$substring('hello', 1, -1e308*10)",
+    "result": ""
+  },
+  {
+    "description": "$round with NaN precision rounds to integer",
+    "expr": "$round(1.5, 0/0)",
+    "result": 2
+  },
+  {
+    "description": "$round with NaN precision uses ties-to-even",
+    "expr": "$round(2.5, 0/0)",
+    "result": 2
+  },
+  {
+    "description": "$round with positive infinity precision produces NaN",
+    "expr": "$round(1.5, 1e308*10) = $round(1.5, 1e308*10)",
+    "result": false
+  },
+  {
+    "description": "$round with negative infinity precision produces NaN",
+    "expr": "$round(1.5, -1e308*10) = $round(1.5, -1e308*10)",
+    "result": false
+  },
+  {
+    "description": "$round of infinity with zero precision preserves infinity",
+    "expr": "$round(1e308*10, 0) = 1e308*10",
+    "result": true
+  },
+  {
+    "description": "$round of infinity with NaN precision preserves infinity",
+    "expr": "$round(1e308*10, 0/0) = 1e308*10",
+    "result": true
+  },
+  {
+    "description": "$power(1, Infinity) raises D3061",
+    "expr": "$power(1, 1e308*10)",
+    "code": "D3061"
+  },
+  {
+    "description": "$power(1, -Infinity) raises D3061",
+    "expr": "$power(1, -1e308*10)",
+    "code": "D3061"
+  },
+  {
+    "description": "$power(-1, Infinity) raises D3061",
+    "expr": "$power(-1, 1e308*10)",
+    "code": "D3061"
+  },
+  {
+    "description": "$power(-1, -Infinity) raises D3061",
+    "expr": "$power(-1, -1e308*10)",
+    "code": "D3061"
+  },
+  {
+    "description": "$power(1, NaN) raises D3061",
+    "expr": "$power(1, 0/0)",
+    "code": "D3061"
+  },
+  {
+    "description": "$power(0, NaN) raises D3061",
+    "expr": "$power(0, 0/0)",
+    "code": "D3061"
+  },
+  {
+    "description": "$power(NaN, 0) returns 1",
+    "expr": "$power(0/0, 0)",
+    "result": 1
+  },
+  {
+    "description": "$power(0.5, Infinity) returns 0",
+    "expr": "$power(0.5, 1e308*10)",
+    "result": 0
+  },
+  {
+    "description": "$power(2, -Infinity) returns 0",
+    "expr": "$power(2, -1e308*10)",
+    "result": 0
+  },
+  {
+    "description": "$max propagates NaN in middle of array",
+    "expr": "$max([1, 0/0, 2]) = $max([1, 0/0, 2])",
+    "result": false
+  },
+  {
+    "description": "$min propagates NaN in middle of array",
+    "expr": "$min([1, 0/0, 2]) = $min([1, 0/0, 2])",
+    "result": false
+  },
+  {
+    "description": "$max of singleton NaN returns NaN",
+    "expr": "$max([0/0]) = $max([0/0])",
+    "result": false
+  },
+  {
+    "description": "$min of singleton NaN returns NaN",
+    "expr": "$min([0/0]) = $min([0/0])",
+    "result": false
+  },
+  {
+    "description": "$max propagates leading NaN",
+    "expr": "$max([0/0, 2]) = $max([0/0, 2])",
+    "result": false
+  },
+  {
+    "description": "$min propagates leading NaN",
+    "expr": "$min([0/0, 2]) = $min([0/0, 2])",
+    "result": false
+  },
+  {
+    "description": "$max ignores -Infinity when finite values exist",
+    "expr": "$max([-1e308 * 10, 1])",
+    "result": 1
+  },
+  {
+    "description": "$min ignores +Infinity when finite values exist",
+    "expr": "$min([1e308 * 10, 1])",
+    "result": 1
+  },
+  {
+    "description": "$max of -Infinity returns -Infinity",
+    "expr": "$max([-1e308 * 10]) = -1e308 * 10",
+    "result": true
+  },
+  {
+    "description": "$min of +Infinity returns +Infinity",
+    "expr": "$min([1e308 * 10]) = 1e308 * 10",
+    "result": true
+  },
+  {
+    "description": "$max still validates non-number elements after NaN",
+    "expr": "$max([0/0, 'a'])",
+    "code": "T0412"
+  },
+  {
+    "description": "$min still validates non-number elements after NaN",
+    "expr": "$min([0/0, 'a'])",
+    "code": "T0412"
+  }
+]

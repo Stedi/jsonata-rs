@@ -1689,18 +1689,13 @@ impl<'a> Evaluator<'a> {
         let result = Value::array(self.arena, flags);
         let input = Value::wrap_in_array_if_needed(self.arena, input, ArrayFlags::empty());
 
-        let get_index = |n: f64| {
-            let mut index = n.floor() as isize;
-            let length = if input.is_array() {
-                input.len() as isize
-            } else {
-                1
-            };
-            if index < 0 {
+        let get_index = |n: f64| -> Option<usize> {
+            let mut index = n.floor();
+            if index < 0.0 {
                 // Count from the end of the array
-                index += length;
+                index += input.len() as f64;
             }
-            index as usize
+            (index >= 0.0).then_some(index as usize)
         };
 
         if let Some(name) = plain_filter_var(predicate, is_tuple_stream) {
@@ -1709,15 +1704,16 @@ impl<'a> Evaluator<'a> {
             }
             let val = self.evaluate_var(name, input, frame)?;
             if val.is_valid_number()? {
-                let index = get_index(val.as_f64());
-                let item = input.get_member(index);
-                if !item.is_undefined() {
-                    result.push(item);
+                if let Some(index) = get_index(val.as_f64()) {
+                    let item = input.get_member(index);
+                    if !item.is_undefined() {
+                        result.push(item);
+                    }
                 }
             } else if val.is_array_of_valid_numbers()? {
                 for (item_index, item) in input.members().enumerate() {
                     val.members().for_each(|v| {
-                        if get_index(v.as_f64()) == item_index {
+                        if get_index(v.as_f64()) == Some(item_index) {
                             result.push(item);
                         }
                     });
@@ -1738,14 +1734,14 @@ impl<'a> Evaluator<'a> {
             match index {
                 Value::Number(n) => {
                     index.is_valid_number()?;
-                    if get_index(*n) == item_index {
+                    if get_index(*n) == Some(item_index) {
                         result.push(item);
                     }
                 }
                 Value::Array(..) | Value::Range(..) => {
                     if index.is_array_of_valid_numbers()? {
                         index.members().for_each(|v| {
-                            if get_index(v.as_f64()) == item_index {
+                            if get_index(v.as_f64()) == Some(item_index) {
                                 result.push(item);
                             }
                         });
@@ -1764,13 +1760,14 @@ impl<'a> Evaluator<'a> {
 
         match predicate.kind {
             AstKind::Number(n) if is_plain_ast(predicate) => {
-                let index = get_index(n);
-                let item = input.get_member(index);
-                if !item.is_undefined() {
-                    if item.is_array() {
-                        return Ok(item);
-                    } else {
-                        result.push(item);
+                if let Some(index) = get_index(n) {
+                    let item = input.get_member(index);
+                    if !item.is_undefined() {
+                        if item.is_array() {
+                            return Ok(item);
+                        } else {
+                            result.push(item);
+                        }
                     }
                 }
             }
