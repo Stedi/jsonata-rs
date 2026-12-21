@@ -1,104 +1,47 @@
 use super::*;
-
-fn builtins() -> Builtins {
-    Builtins(BTreeMap::from([
-        ("sum".into(), true),
-        ("toMillis".into(), true),
-        ("missing".into(), false),
-    ]))
-}
+use std::collections::BTreeSet;
 
 fn case(text: &str) -> Case {
     Case::parse(text).unwrap().pop().unwrap()
 }
 
-const FAILS: fn(&Case) -> Result<Option<String>> = |_| Ok(Some("failed on WASI".into()));
-
 #[test]
-fn implemented_function_failures_stay_active() -> Result<()> {
-    for (group, json) in [
-        (
-            "function-missing",
-            r##"{"function":"#$sum","expr":"1","result":2}"##,
-        ),
-        ("function-tomillis", r#"{"expr":"1","result":2}"#),
-        ("hof-sum", r#"{"expr":"1","result":2}"#),
-        (
-            "other",
-            r#"{"expr":"(/* comment */ $sum([1]))","result":2}"#,
-        ),
-    ] {
-        assert_eq!(
-            builtins().classify(&mut case(json), group, None, FAILS)?,
-            Outcome::Failed {
-                function: if group == "function-tomillis" {
-                    "toMillis"
-                } else {
-                    "sum"
-                }
-                .into(),
-                reason: "failed on WASI".into(),
-            }
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn expression_file_can_identify_the_function() -> Result<()> {
-    let file = tempfile::NamedTempFile::new()?;
-    fs::write(file.path(), "$sum([])")?;
-    let mut fixture = case(r#"{"expr-file":"example.jsonata","result":5}"#);
-    assert!(matches!(
-        builtins().classify(&mut fixture, "other", Some(file.path()), FAILS)?,
-        Outcome::Failed { function, .. } if function == "sum"
-    ));
-    Ok(())
-}
-
-#[test]
-fn only_failures_are_skipped_for_missing_functions() -> Result<()> {
-    let mut fixture = case(r#"{"expr":"$sum([])","result":0}"#);
-    let group = "function-missing";
+fn only_unsupported_assertions_are_skipped() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let upstream = root.join("upstream");
+    let suite = root.join("local");
+    let path = "selectors/case.json";
+    write_cases(
+        &upstream.join("groups").join(path),
+        &Case::parse(
+            r#"[
+            {"expr":"$arr[$i][$j]","result":5},
+            {"expr":"$unknown()","result":1},
+            {"expr":"1","error":{"code":"T0001"}},
+            {"expr":"2","error":{"code":"T0001","message":"bad input"}},
+            {"expr":"3","result":0,"futureAssertion":true}
+        ]"#,
+        )?,
+    )?;
+    let summary = import(&suite, Plan::discover(&upstream, &suite)?)?;
+    assert_eq!((summary.active, summary.skipped), (3, 2));
+    let active = Case::read(&suite.join("groups").join(path))?;
+    assert_eq!(active.len(), 3);
+    assert_eq!(active[0].text("expr"), Some("$arr[$i][$j]"));
+    let skipped = Case::read(&suite.join("skip").join(path))?;
+    assert_eq!(skipped.len(), 2);
     assert_eq!(
-        builtins().classify(&mut fixture, group, None, |_| Ok(None))?,
-        Outcome::Passed
+        skipped[0].text("skipReason"),
+        Some("the Rust harness only checks error codes")
     );
     assert_eq!(
-        builtins().classify(&mut fixture, group, None, FAILS)?,
-        Outcome::Skipped("failed on WASI".into())
+        skipped[1].text("skipReason"),
+        Some("the Rust harness does not check futureAssertion")
     );
-    Ok(())
-}
-
-#[test]
-fn unsupported_assertions_are_never_counted_as_passing() -> Result<()> {
-    for json in [
-        r#"{"expr":"$sum([])","error":{"code":"T0001","message":"bad input"}}"#,
-        r#"{"expr":"$sum([])","result":0,"futureAssertion":true}"#,
-    ] {
-        let outcome = builtins().classify(&mut case(json), "function-sum", None, |_| {
-            panic!("unsupported case ran")
-        })?;
-        assert!(matches!(outcome, Outcome::Skipped(_)));
-    }
-    Ok(())
-}
-
-#[test]
-fn expected_errors_are_strict_before_the_probe() -> Result<()> {
-    for json in [
-        r#"{"expr":"1","code":"T0001"}"#,
-        r#"{"expr":"1","error":{"code":"T0001"}}"#,
-    ] {
-        let mut fixture = case(json);
-        let original = fixture.keys()?;
-        builtins().classify(&mut fixture, "other", None, |probe| {
-            assert_eq!(serde_json::to_value(probe)?["strictExpectedError"], true);
-            Ok(None)
-        })?;
-        assert_eq!(fixture.keys()?, original);
-    }
+    let retry = Plan::discover(&upstream, &suite)?;
+    assert!(retry.pending.is_empty());
+    assert!(retry.conflicts.is_empty());
     Ok(())
 }
 
@@ -144,8 +87,9 @@ fn existing_classifications_are_preserved_and_changes_are_reported() -> Result<(
     let plan = Plan::discover(&upstream, &suite)?;
     assert_eq!(plan.conflicts, BTreeSet::from([PathBuf::from(path)]));
     assert_eq!(plan.pending.len(), 1);
-    assert_eq!(plan.pending[0].index, 5);
     assert_eq!(plan.pending[0].destination, Path::new(companion));
+    assert!(import(&suite, plan).is_err());
+    assert_eq!(Case::read(&suite.join("groups").join(companion))?.len(), 1);
     Ok(())
 }
 

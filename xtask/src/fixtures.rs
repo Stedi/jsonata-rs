@@ -10,8 +10,6 @@ use walkdir::WalkDir;
 
 pub struct Pending {
     pub case: Case,
-    pub upstream_path: String,
-    pub index: usize,
     pub destination: PathBuf,
     pub dataset: Option<PathBuf>,
     pub expression: Option<PathBuf>,
@@ -124,7 +122,6 @@ impl Plan {
                 && !relative.ends_with(".upstream.json"),
             "Unsupported upstream fixture path {relative}"
         );
-        let upstream_path = relative;
         let relative = relative.strip_prefix("boolean-expresssions/").map_or_else(
             || PathBuf::from(relative),
             |name| Path::new("boolean-expressions").join(name),
@@ -149,7 +146,7 @@ impl Plan {
         } else {
             &relative
         };
-        for (index, case) in Case::read(source)?.into_iter().enumerate() {
+        for case in Case::read(source)? {
             // Assets can change even if the case still has the same JSON.
             let dataset = if let Some(name) = case.text("dataset") {
                 let name = format!("{}.json", asset_name(name)?);
@@ -182,8 +179,6 @@ impl Plan {
             }
             self.pending.push(Pending {
                 case,
-                upstream_path: upstream_path.to_owned(),
-                index: index + 1,
                 destination: destination.clone(),
                 dataset,
                 expression,
