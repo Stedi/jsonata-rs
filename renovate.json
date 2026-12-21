@@ -6,8 +6,7 @@
   "minimumReleaseAgePackageManagerSync": true,
   "automerge": true,
   "major": {
-    "automerge": false,
-    "dependencyDashboardApproval": true
+    "automerge": false
   },
   "replacement": {
     "automerge": false
@@ -16,8 +15,7 @@
     {
       "matchManagers": ["cargo"],
       "matchIsBreaking": true,
-      "automerge": false,
-      "dependencyDashboardApproval": true
+      "automerge": false
     }
   ]
 }
