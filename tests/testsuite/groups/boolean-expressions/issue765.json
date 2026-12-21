@@ -1,0 +1,14 @@
+[
+    {
+        "description": "#765: and still short-circuits",
+        "expr": "false and $contains([''], '')",
+        "result": false,
+        "dataset": null
+    },
+    {
+        "description": "#765: or still short-circuits",
+        "expr": "true or $contains([''], '')",
+        "result": true,
+        "dataset": null
+    }
+]

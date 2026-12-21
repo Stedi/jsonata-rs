@@ -1,0 +1,42 @@
+[
+    {
+        "description": "a lazy + parameter takes as few arguments as it can",
+        "expr": "(function($a, $b)<n+?n+:a>{[$a, $b]})(1, 2, 3)",
+        "dataset": null,
+        "bindings": {},
+        "result": [
+            1,
+            2
+        ]
+    },
+    {
+        "description": "but as many as the parameters after it need",
+        "expr": "(function($a, $b)<n+?s:a>{[$a, $b]})(1, 2, 'x')",
+        "dataset": null,
+        "bindings": {},
+        "result": [
+            1,
+            2
+        ]
+    },
+    {
+        "description": "a lazy optional parameter that uses the context value",
+        "expr": "[5].(function($a, $b)<n-?n:a>{[$a, $b]})(1)",
+        "dataset": null,
+        "bindings": {},
+        "result": [
+            5,
+            1
+        ]
+    },
+    {
+        "description": "takes an argument when the parameters after it leave one",
+        "expr": "(function($a, $b)<n??n:a>{[$a, $b]})(1, 2)",
+        "dataset": null,
+        "bindings": {},
+        "result": [
+            1,
+            2
+        ]
+    }
+]
