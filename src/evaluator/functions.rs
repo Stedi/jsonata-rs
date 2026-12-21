@@ -947,9 +947,9 @@ pub fn fn_number<'a>(
         Value::Number(..) => Ok(arg),
         Value::Bool(true) => Ok(Value::number(context.arena, 1)),
         Value::Bool(false) => Ok(Value::number(context.arena, 0)),
-        Value::String(s) => match s.parse::<f64>() {
-            Ok(number) if number.is_finite() => Ok(Value::number(context.arena, number)),
-            _ => Err(Error::D3030NonNumericCast(
+        Value::String(s) => match parse_number_string(s) {
+            Some(result) => Ok(Value::number(context.arena, result)),
+            None => Err(Error::D3030NonNumericCast(
                 context.char_index,
                 arg.to_string(),
             )),
@@ -961,6 +961,51 @@ pub fn fn_number<'a>(
         )),
         _ => bad_arg!(context, 1),
     }
+}
+
+fn parse_number_string(s: &str) -> Option<f64> {
+    let number = match s.split_at_checked(2) {
+        Some(("0x" | "0X", digits)) => parse_prefixed_integer(digits, 16)?,
+        Some(("0o" | "0O", digits)) => parse_prefixed_integer(digits, 8)?,
+        Some(("0b" | "0B", digits)) => parse_prefixed_integer(digits, 2)?,
+        _ => {
+            // Rust also accepts a leading plus and missing digits on either
+            // side of a decimal point. Let it validate the rest, including exponents.
+            let starts_with_digit =
+                |part: &str| part.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            if !starts_with_digit(s.strip_prefix('-').unwrap_or(s))
+                || s.split_once('.')
+                    .is_some_and(|(_, fraction)| !starts_with_digit(fraction))
+            {
+                return None;
+            }
+            s.parse().ok()?
+        }
+    };
+    number.is_finite().then_some(number)
+}
+
+fn parse_prefixed_integer(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() {
+        return None;
+    }
+
+    let bits = radix.ilog2() as i32;
+    let (mut n, mut scale) = (0u128, 0i32);
+    for c in digits.chars() {
+        let digit = u128::from(c.to_digit(radix)?);
+        if n >> (128 - bits) == 0 {
+            n = (n << bits) + digit;
+        } else {
+            // Keep a sticky low bit so the cast can distinguish an exact
+            // halfway value from one with nonzero digits beyond the u128.
+            scale = scale.saturating_add(bits);
+            if digit != 0 {
+                n |= 1;
+            }
+        }
+    }
+    Some(n as f64 * 2f64.powi(scale))
 }
 
 pub fn fn_random<'a>(
