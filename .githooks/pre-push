@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${SKIP_MUTANTS:-0}" == "1" ]]; then
+    echo "pre-push: SKIP_MUTANTS=1 set, skipping mutation tests" >&2
+    exit 0
+fi
+
+remote="${1:-origin}"
+repo_root=$(git rev-parse --show-toplevel)
+head_sha=$(git rev-parse HEAD)
+
+resolve_base() {
+    local remote_ref="$1"
+    local remote_sha="$2"
+
+    if [[ "$remote_ref" == "refs/heads/main" && ! "$remote_sha" =~ ^0+$ ]]; then
+        echo "$remote_sha"
+        return 0
+    fi
+
+    local candidate
+    for candidate in "${remote}/main" "origin/main" "main"; do
+        if git rev-parse --verify --quiet "$candidate" >/dev/null; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+
+    if [[ ! "$remote_sha" =~ ^0+$ ]]; then
+        echo "$remote_sha"
+        return 0
+    fi
+
+    return 1
+}
+
+run_mutants() {
+    local diff_file="$1"
+    if command -v cargo-mutants >/dev/null 2>&1; then
+        "$repo_root/scripts/mutants" --in-diff "$diff_file"
+    elif command -v mise >/dev/null 2>&1; then
+        mise exec -- "$repo_root/scripts/mutants" --in-diff "$diff_file"
+    else
+        echo "pre-push: cargo-mutants not found (install via 'mise install', or bypass with SKIP_MUTANTS=1)" >&2
+        exit 1
+    fi
+}
+
+diff_file=$(mktemp)
+trap 'rm -f "$diff_file"' EXIT
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    if [[ -z "${local_ref:-}" || "$local_sha" =~ ^0+$ || "$local_ref" == refs/tags/* ]]; then
+        continue
+    fi
+
+    if ! base=$(resolve_base "$remote_ref" "$remote_sha"); then
+        echo "pre-push: unable to resolve base ref for ${local_ref}, skipping mutation tests" >&2
+        continue
+    fi
+
+    if ! merge_base=$(git merge-base "$base" "$local_sha" 2>/dev/null); then
+        echo "pre-push: no common ancestor between ${base} and ${local_ref}, skipping mutation tests" >&2
+        continue
+    fi
+
+    if git diff --quiet "$merge_base" "$local_sha" -- src/; then
+        continue
+    fi
+
+    if [[ "$local_sha" != "$head_sha" ]]; then
+        echo "pre-push: ${local_ref} (${local_sha:0:8}) does not match HEAD (${head_sha:0:8}); check out that branch to run mutation tests or push with SKIP_MUTANTS=1" >&2
+        exit 1
+    fi
+
+    if [[ -n "$(git status --porcelain -- src/ Cargo.toml Cargo.lock)" ]]; then
+        echo "pre-push: uncommitted changes under src/, Cargo.toml, or Cargo.lock; commit/stash them or push with SKIP_MUTANTS=1" >&2
+        exit 1
+    fi
+
+    echo "pre-push: running diff mutation tests for ${local_ref} against ${base}..." >&2
+    git diff "$merge_base" "$local_sha" > "$diff_file"
+    run_mutants "$diff_file"
+done

@@ -96,18 +96,8 @@ if [[ -n "$lib_mutants" ]]; then
     cp -R .cargo Cargo.toml Cargo.lock README.md src "$scratch/"
     rm -rf "$scratch/src/bin"
     awk '
-        /^\[build-dependencies(\..+)?\]/ || /^\[dependencies\.clap\]/ { skip_section = 1; next }
-        /^\[/ { skip_section = 0 }
-        skip_section { next }
-        skip_inline {
-            if ($0 ~ /\}/) skip_inline = 0
-            next
-        }
-        /^clap[[:space:]]*=/ {
-            if ($0 ~ /\{/ && $0 !~ /\}/) skip_inline = 1
-            next
-        }
-        { print }
+        /^\[/ { skip = /^\[build-dependencies(\..+)?\]/ || /^\[\[(bin|test)\]\]/ }
+        !skip
     ' Cargo.toml > "$scratch/Cargo.toml"
     cp scripts/mutants-fixtures.rs "$scratch/"
     cat >> "$scratch/src/lib.rs" <<'RUST'
@@ -132,7 +122,7 @@ fi
 
 bin_mutants=$(cargo mutants --list -f 'src/bin/**' "${filter_args[@]}")
 if [[ -n "$bin_mutants" ]]; then
-    bin_targets=(-C=--bins)
+    bin_targets=(--features cli -C=--bins)
     for test_file in tests/*.rs tests/*/main.rs; do
         [[ -f "$test_file" ]] || continue
         if [[ "$test_file" == */main.rs ]]; then

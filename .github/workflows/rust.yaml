@@ -42,9 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup target add wasm32-wasip1
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.7
+          version: 2026.12.11
           install_args: wasmtime
           add_shims_to_path: false
       - uses: ./.github/actions/setup-kache
@@ -68,9 +68,9 @@ jobs:
           # The first parent includes the preceding layer for native stacks.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           persist-credentials: false
-      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.7
+          version: 2026.12.11
           install_args: github:Boshen/cargo-shear github:jdx/arbitre shellcheck
           add_shims_to_path: false
       - name: Lint changed workflow lines
@@ -167,3 +167,19 @@ jobs:
       - name: Collect results on failure
         if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
         run: exit 1
+
+  update_badge:
+    name: Update test suite badge
+    needs: [tests]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: update-testsuite-badge
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Publish test suite badge JSON
+        run: ./scripts/testsuite-badge --publish-branch badges

@@ -2,6 +2,7 @@
 
 [<img alt="crates.io" src="https://img.shields.io/crates/v/jsonata-rs?logo=rust&style=for-the-badge" height=22>](https://crates.io/crates/jsonata-rs)
 [<img alt="docs.rs" src="https://img.shields.io/docsrs/jsonata-rs?label=docs.rs&logo=docs.rs&style=for-the-badge" height=22>](https://docs.rs/jsonata-rs)
+[<img alt="JSONata tests" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FStedi%2Fjsonata-rs%2Fbadges%2Ftestsuite.json&style=for-the-badge" height=22>](https://github.com/Stedi/jsonata-rs/tree/main/tests/testsuite)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Stedi/jsonata-rs/badge)](https://scorecard.dev/viewer/?uri=github.com/Stedi/jsonata-rs)
 
 An (incomplete) implementation of [JSONata](https://jsonata.org) in Rust.
@@ -59,10 +60,10 @@ let result = jsonata.evaluate(Some(input), None).unwrap();
 println!("{}", result.serialize(false));
 ```
 
-There's also a basic CLI tool:
+To install the CLI, enable the optional `cli` feature.
 
 ```
-# cargo install jsonata-rs
+# cargo install jsonata-rs --features cli
 
 # jsonata "1 + 1"
 2
@@ -107,6 +108,8 @@ There are several JSONata features which are not yet implemented:
 ## Tests
 
 The [JSONata test suite](tests/testsuite/TESTSUITE.md#sync-upstream-releases) syncs daily.
+
+Run the reference JSONata test suite with:
 
 ```bash
 cargo test testsuite

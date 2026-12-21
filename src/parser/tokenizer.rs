@@ -42,7 +42,6 @@ pub enum TokenKind {
     LeftAngleBracket,
     Caret,
     Ampersand,
-    ExclamationMark,
     Tilde,
 
     // Double character operators
@@ -53,6 +52,8 @@ pub enum TokenKind {
     LessEqual,
     Descendent,
     Apply,
+    Coalesce,
+    Default,
 
     // Named operators
     Or,
@@ -69,6 +70,9 @@ pub enum TokenKind {
     // Identifiers
     Name(String),
     Var(String),
+    TemplateStart(&'static str),
+    TemplateText(Wtf8Buf),
+    TemplateEnd(&'static str),
 }
 
 impl std::fmt::Display for TokenKind {
@@ -103,7 +107,6 @@ impl std::fmt::Display for TokenKind {
             LeftAngleBracket => write!(f, "<"),
             Caret => write!(f, "^"),
             Ampersand => write!(f, "&"),
-            ExclamationMark => write!(f, "!"),
             Tilde => write!(f, "~"),
             Range => write!(f, ".."),
             Bind => write!(f, ":="),
@@ -112,6 +115,8 @@ impl std::fmt::Display for TokenKind {
             LessEqual => write!(f, "<="),
             Descendent => write!(f, "**"),
             Apply => write!(f, "~>"),
+            Coalesce => write!(f, "??"),
+            Default => write!(f, "?:"),
             Or => write!(f, "or"),
             In => write!(f, "in"),
             And => write!(f, "and"),
@@ -122,6 +127,9 @@ impl std::fmt::Display for TokenKind {
             Number(v) => write!(f, "{}", v),
             Name(v) => write!(f, "{}", v),
             Var(v) => write!(f, "${}", v),
+            TemplateStart(v) => write!(f, "{}", v),
+            TemplateText(v) => write!(f, "{}", v),
+            TemplateEnd(v) => write!(f, "{}", v),
         }
     }
 }
@@ -134,6 +142,8 @@ impl TokenKind {
             self,
             Start
                 | Apply
+                | Coalesce
+                | Default
                 | LeftBrace
                 | LeftParen
                 | LeftBracket
@@ -159,6 +169,32 @@ impl TokenKind {
                 | GreaterEqual
         )
     }
+
+    fn can_precede_template_open(&self) -> bool {
+        !matches!(
+            self,
+            TokenKind::Null
+                | TokenKind::Bool(_)
+                | TokenKind::Str(_)
+                | TokenKind::Number(_)
+                | TokenKind::Regex(_)
+                | TokenKind::Name(_)
+                | TokenKind::Var(_)
+                | TokenKind::RightParen
+                | TokenKind::RightBracket
+                | TokenKind::RightBrace
+                | TokenKind::Asterisk
+                | TokenKind::Descendent
+                | TokenKind::PercentSign
+                | TokenKind::TemplateEnd(_)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TemplateState {
+    close: &'static str,
+    depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -175,6 +211,7 @@ pub struct Tokenizer<'a> {
     input: &'a str,
     chars: Chars<'a>,
     previous_token_kind: TokenKind,
+    templates: Vec<TemplateState>,
 
     /// Internal buffer used for building strings
     buffer: Wtf8Buf,
@@ -250,6 +287,7 @@ impl<'a> Tokenizer<'a> {
             input,
             chars: input.chars(),
             previous_token_kind: TokenKind::Start,
+            templates: Vec::new(),
             buffer: Wtf8Buf::with_capacity(32),
             byte_index: 0,
             char_index: 0,
@@ -315,12 +353,85 @@ impl<'a> Tokenizer<'a> {
             | self.get_hex_digit()?)
     }
 
+    fn scan_template_escape(&mut self) -> Result<CodePoint> {
+        const TEMPLATE_ESCAPES: &[char] = &['{', '}', '<', '>', '«', '»'];
+        let escaped = match self.bump() {
+            '\\' => '\\',
+            '"' => '"',
+            '/' => '/',
+            'b' => '\x08',
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => return Ok(CodePoint::from_u16(self.get_codepoint()?)),
+            c if TEMPLATE_ESCAPES.contains(&c) => c,
+            c => return Err(Error::S0103UnsupportedEscape(self.start_char_index, c)),
+        };
+        Ok(CodePoint::from_char(escaped))
+    }
+
+    fn is_template_close(&self, close: &str) -> bool {
+        self.chars.as_str().starts_with(close)
+    }
+
+    fn next_template_token(&mut self, close: &'static str) -> Result<TokenKind> {
+        if self.eof() {
+            return Ok(TokenKind::End);
+        }
+
+        if self.is_template_close(close) {
+            for _ in close.chars() {
+                self.bump();
+            }
+            self.templates.pop();
+            return Ok(TokenKind::TemplateEnd(close));
+        }
+
+        if self.peek() == '{' {
+            self.bump();
+            if let Some(state) = self.templates.last_mut() {
+                state.depth += 1;
+            }
+            return Ok(TokenKind::LeftBrace);
+        }
+
+        let mut text = Wtf8Buf::new();
+        loop {
+            match self.bump() {
+                '\\' => {
+                    let escaped = self.scan_template_escape()?;
+                    text.push_code_point(escaped);
+                }
+                '}' => {
+                    return Err(Error::S0108UnescapedTemplateBrace(self.char_index));
+                }
+                c => text.push_char(c),
+            }
+            if self.eof() {
+                break;
+            }
+            if self.peek() == '{' || self.is_template_close(close) {
+                break;
+            }
+        }
+
+        Ok(TokenKind::TemplateText(text))
+    }
+
     pub fn next_token(&mut self) -> Result<Token> {
         use TokenKind::*;
 
         let kind = loop {
             self.start_byte_index = self.byte_index;
             self.start_char_index = self.char_index;
+
+            if let Some(&state) = self.templates.last() {
+                if state.depth == 0 {
+                    let kind = self.next_template_token(state.close)?;
+                    break kind;
+                }
+            }
 
             let kind = match self.bump() {
                 NULL => End,
@@ -458,7 +569,12 @@ impl<'a> Tokenizer<'a> {
                         self.bump();
                         NotEqual
                     }
-                    _ => ExclamationMark,
+                    _ => {
+                        return Err(Error::S0204UnknownOperator(
+                            self.start_char_index,
+                            "!".to_string(),
+                        ))
+                    }
                 },
 
                 '*' => match self.peek() {
@@ -490,20 +606,56 @@ impl<'a> Tokenizer<'a> {
                         self.bump();
                         LessEqual
                     }
+                    '<' if self.previous_token_kind.can_precede_template_open() => {
+                        self.bump();
+                        self.templates.push(TemplateState {
+                            close: ">>",
+                            depth: 0,
+                        });
+                        TemplateStart("<<")
+                    }
                     _ => LeftAngleBracket,
                 },
 
+                '«' => {
+                    self.templates.push(TemplateState {
+                        close: "»",
+                        depth: 0,
+                    });
+                    TemplateStart("«")
+                }
+
                 '[' => LeftBracket,
                 ']' => RightBracket,
-                '{' => LeftBrace,
-                '}' => RightBrace,
+                '{' => {
+                    if let Some(state) = self.templates.last_mut() {
+                        state.depth += 1;
+                    }
+                    LeftBrace
+                }
+                '}' => {
+                    if let Some(state) = self.templates.last_mut() {
+                        state.depth = state.depth.saturating_sub(1);
+                    }
+                    RightBrace
+                }
                 '(' => LeftParen,
                 ')' => RightParen,
                 ',' => Comma,
                 '@' => At,
                 '#' => Hash,
                 ';' => SemiColon,
-                '?' => QuestionMark,
+                '?' => match self.peek() {
+                    '?' => {
+                        self.bump();
+                        Coalesce
+                    }
+                    ':' => {
+                        self.bump();
+                        Default
+                    }
+                    _ => QuestionMark,
+                },
                 '+' => Plus,
                 '-' => Minus,
                 '%' => PercentSign,
@@ -1192,6 +1344,28 @@ mod tests {
             };
             let actual: Vec<u32> = s.as_wtf8().code_points().map(CodePoint::to_u32).collect();
             assert_eq!(actual, expected, "mismatch for {input}");
+        }
+    }
+
+    #[test]
+    fn template_escape_sequences_and_lone_surrogates() {
+        for (input, expected) in [
+            ("«\\b\\f\\r»", "\x08\x0c\r"),
+            ("«\\uD800\\n»", "\\uD800\n"),
+            ("«\\uD800xu»", "\\uD800xu"),
+            ("«\\uDC00\\u0041»", "\\uDC00A"),
+            ("«\\uD800\\u0041»", "\\uD800A"),
+            ("«\\uDC00\\uD800»", "\\uDC00\\uD800"),
+        ] {
+            let tokens = collect_tokens(Tokenizer::new(input)).unwrap();
+            assert_eq!(tokens.len(), 4, "unexpected tokens for {input}: {tokens:?}");
+            assert_eq!(tokens[0].kind, TokenKind::TemplateStart("«"));
+            let TokenKind::TemplateText(ref text) = tokens[1].kind else {
+                panic!("expected template text for {input}");
+            };
+            assert_eq!(text.as_wtf8().to_escaped_utf8(), expected, "{input}");
+            assert_eq!(tokens[2].kind, TokenKind::TemplateEnd("»"));
+            assert_eq!(tokens[3].kind, TokenKind::End);
         }
     }
 }

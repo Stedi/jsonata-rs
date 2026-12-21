@@ -246,6 +246,13 @@ fn resolve_parent_labels(node: &mut Ast, ctx: &AncestryContext) {
                 resolve_parent_labels(d, ctx);
             }
         }
+        AstKind::Template(ref mut parts) => {
+            for part in parts {
+                if let TemplatePart::Expr(expr) = part {
+                    resolve_parent_labels(expr, ctx);
+                }
+            }
+        }
         AstKind::Empty
         | AstKind::Null
         | AstKind::Bool(_)
@@ -283,6 +290,17 @@ fn process_ast(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
         }
         AstKind::Ternary { .. } => process_ternary(node, ctx)?,
         AstKind::Transform { .. } => process_transform(node, ctx)?,
+        AstKind::Template(ref mut parts) => {
+            let mut seeking = Vec::new();
+            for part in parts.iter_mut() {
+                if let TemplatePart::Expr(expr) = part {
+                    let processed = process_ast(take(expr), ctx)?;
+                    **expr = processed.ast;
+                    seeking.extend(processed.seeking);
+                }
+            }
+            Processed { ast: node, seeking }
+        }
         AstKind::Parent(ref mut label) => {
             let slot_id = ctx.new_slot();
             *label = Some(format!("!{slot_id}"));
