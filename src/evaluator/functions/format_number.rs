@@ -86,7 +86,6 @@ struct AnalyzedSubPicture {
     suffix: String,
     has_percent: bool,
     has_per_mille: bool,
-    has_decimal_separator: bool,
 }
 
 #[derive(Clone)]
@@ -503,7 +502,6 @@ fn analyze_parts(
         suffix: parts.suffix.iter().collect(),
         has_percent: !props.percent.is_empty() && sub_str.contains(&props.percent),
         has_per_mille: !props.per_mille.is_empty() && sub_str.contains(&props.per_mille),
-        has_decimal_separator: parts.subpicture.contains(&props.decimal_separator),
     }
 }
 
@@ -750,7 +748,7 @@ pub fn fn_format_number<'a>(
         .iter()
         .position(|&c| c == props.decimal_separator)
         .unwrap_or(chars.len());
-    if !pic.has_decimal_separator || dec_pos + 1 == chars.len() {
+    if dec_pos + 1 == chars.len() {
         chars.pop();
     }
 
