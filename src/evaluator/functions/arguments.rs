@@ -147,6 +147,14 @@ pub(super) fn string<'a, T>(
     with_context(context, args, Value::is_string, read)
 }
 
+pub(super) fn number<'a, T>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+    read: impl Fn(&mut Arguments<'_, 'a>) -> Parsed<T>,
+) -> Result<(&'a Value<'a>, T)> {
+    with_context(context, args, Value::is_number, read)
+}
+
 pub(super) fn each<'a>(
     context: &FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],

@@ -1540,23 +1540,21 @@ pub fn fn_round<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-    let number = &args[0];
-    if number.is_undefined() {
+    let (input, precision) = arguments::number(&context, args, |a| a.optional_number())?;
+    let Value::Number(number) = input else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(number.is_number(), context, 1);
-
-    let precision = if let Some(precision) = args.get(1) {
-        assert_arg!(precision.is_integer(), context, 2);
-        precision.as_isize()
-    } else {
-        0
     };
 
-    let num = multiply_by_pow10(number.as_f64(), precision)?;
-    let num = num.round_ties_even();
-    let num = multiply_by_pow10(num, -precision)?;
+    let num = match precision {
+        None => number.round_ties_even(),
+        Some(p) if p.fract() != 0.0 => f64::NAN,
+        Some(p) => {
+            let pow = p.clamp(-1000.0, 1000.0) as i32;
+            let shifted = multiply_by_pow10(*number, pow);
+            multiply_by_pow10(shifted.round_ties_even(), -pow)
+        }
+    };
+    let num = if num == 0.0 { 0.0 } else { num };
 
     Ok(Value::number(context.arena, num))
 }
@@ -1613,13 +1611,19 @@ pub fn fn_reduce<'a>(
     Ok(accumulator)
 }
 
-// We need to do this multiplication by powers of 10 in a string to avoid
-// floating point precision errors which will affect the rounding algorithm
-fn multiply_by_pow10(num: f64, pow: isize) -> Result<f64> {
-    let num_str = format!("{}e{}", num, pow);
-    num_str
+// Shift the decimal point in base-10 scientific notation to avoid binary
+// floating-point rounding drift before round-ties-even.
+fn multiply_by_pow10(num: f64, pow: i32) -> f64 {
+    let formatted = format!("{num:e}");
+    let Some((mantissa, exp_str)) = formatted.split_once('e') else {
+        return f64::NAN;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return f64::NAN;
+    };
+    format!("{mantissa}e{}", exp + pow)
         .parse::<f64>()
-        .map_err(|e| Error::D3137Error(e.to_string()))
+        .unwrap_or(f64::NAN)
 }
 
 pub fn fn_pad<'a>(
@@ -2707,5 +2711,72 @@ mod url_sift_clone_tests {
             .evaluate(None, None)
             .unwrap_err();
         assert!(matches!(err, Error::D3050SecondArguement(_)));
+    }
+
+    #[test]
+    fn round_handles_context_missing_precision_overflow_and_neg_zero() {
+        let arena = Bump::new();
+        let eval = |expr: &str, data: Option<&str>| {
+            JsonAta::new(expr, &arena).unwrap().evaluate(data, None)
+        };
+
+        assert_eq!(eval("$round()", Some("3.7")).unwrap().as_f64(), 4.0);
+        assert!(eval("$round()", None).unwrap().is_undefined());
+        assert!(matches!(
+            eval("$round()", Some("{}")),
+            Err(Error::T0411IncompatibleContext(_, 1, _))
+        ));
+        assert_eq!(
+            eval("x.$round()", Some(r#"{"x": 3.74}"#)).unwrap().as_f64(),
+            4.0
+        );
+        assert_eq!(
+            eval("x.$round(1)", Some(r#"{"x": 3.74}"#))
+                .unwrap()
+                .as_f64(),
+            1.0
+        );
+        assert_eq!(
+            eval("$round(1.2345, missing)", Some("{}"))
+                .unwrap()
+                .as_f64(),
+            1.0
+        );
+        assert!(matches!(
+            eval(r#"$round(missing, "bad")"#, Some("{}")),
+            Err(Error::T0410ArgumentNotValid(_, 2, _))
+        ));
+        assert!(matches!(
+            eval("$round(1.23, 1, 2)", Some("{}")),
+            Err(Error::T0410ArgumentNotValid(_, 3, _))
+        ));
+
+        // Non-negative zero normalization (no -0.0)
+        let neg_zero = eval("$round(-0.1, 0)", None).unwrap().as_f64();
+        assert_eq!(neg_zero, 0.0);
+        assert!(!neg_zero.is_sign_negative());
+        let neg_zero_no_prec = eval("$round(-0.1)", None).unwrap().as_f64();
+        assert_eq!(neg_zero_no_prec, 0.0);
+        assert!(!neg_zero_no_prec.is_sign_negative());
+        let neg_zero_scaled = eval("$round(-0.001, 2)", None).unwrap().as_f64();
+        assert_eq!(neg_zero_scaled, 0.0);
+        assert!(!neg_zero_scaled.is_sign_negative());
+
+        // Large / extreme precision (including isize::MIN magnitude) without overflow or panic
+        assert!(eval("$round(1.23, 500)", None).unwrap().is_nan());
+        assert_eq!(eval("$round(1.23, -500)", None).unwrap().as_f64(), 0.0);
+        assert_eq!(eval("$round(0, 500)", None).unwrap().as_f64(), 0.0);
+        assert!(eval("$round(1e300, 10)", None).unwrap().is_nan());
+        assert_eq!(eval("$round(1e-300, 500)", None).unwrap().as_f64(), 1e-300);
+        assert_eq!(
+            eval("$round(1.23, -9223372036854775808)", None)
+                .unwrap()
+                .as_f64(),
+            0.0
+        );
+        assert!(eval("$round(1.23, 9223372036854775807)", None)
+            .unwrap()
+            .is_nan());
+        assert!(eval("$round(1.2345, 2.9)", None).unwrap().is_nan());
     }
 }
