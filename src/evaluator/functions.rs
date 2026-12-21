@@ -1,8 +1,10 @@
 use base64::Engine;
+use rand::RngExt;
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
-use crate::{datetime, rng};
+use crate::datetime;
 
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
@@ -959,7 +961,8 @@ pub fn fn_random<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 0);
 
-    Ok(Value::number(context.arena, rng::random_f64()))
+    let v: f32 = rand::rng().random();
+    Ok(Value::number(context.arena, v))
 }
 
 pub fn fn_now<'a>(
@@ -1040,7 +1043,10 @@ pub fn fn_uuid<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 0);
 
-    Ok(Value::string(context.arena, &rng::uuid_v4()))
+    Ok(Value::string(
+        context.arena,
+        Uuid::new_v4().to_string().as_str(),
+    ))
 }
 
 pub fn to_millis<'a>(
@@ -1706,8 +1712,9 @@ pub fn fn_shuffle<'a>(
 
     let arr = Value::wrap_in_array_if_needed(context.arena, arg, ArrayFlags::empty());
     let mut items: Vec<&'a Value<'a>> = arr.members().collect();
+    let mut rng = rand::rng();
     for i in (1..items.len()).rev() {
-        let j = rng::random_index(i + 1);
+        let j = rng.random_range(0..=i);
         items.swap(i, j);
     }
 
