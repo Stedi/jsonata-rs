@@ -812,7 +812,9 @@ mod tests {
         assert!(!flags.contains(ArrayFlags::SEQUENCE));
 
         flags |= ArrayFlags::SEQUENCE;
+        assert_eq!(flags.bits(), 0b0000_0001);
         let combined = flags | ArrayFlags::SINGLETON;
+        assert_eq!(combined.bits(), 0b0000_0011);
         assert_eq!(combined, ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON));
         assert!(combined.contains(ArrayFlags::SEQUENCE));
         assert!(combined.contains(ArrayFlags::SINGLETON));

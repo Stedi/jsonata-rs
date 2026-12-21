@@ -10,25 +10,17 @@ const INLINE_CAP: usize = 8;
 struct TypeMask(u8);
 
 impl TypeMask {
-    const ARRAY: Self = Self(1 << 0);
-    const BOOL: Self = Self(1 << 1);
-    const FUNCTION: Self = Self(1 << 2);
-    const NULL: Self = Self(1 << 3);
-    const UNDEFINED: Self = Self(1 << 4);
-    const NUMBER: Self = Self(1 << 5);
-    const OBJECT: Self = Self(1 << 6);
-    const STRING: Self = Self(1 << 7);
+    const ARRAY: Self = Self(0b0000_0001);
+    const BOOL: Self = Self(0b0000_0010);
+    const FUNCTION: Self = Self(0b0000_0100);
+    const NULL: Self = Self(0b0000_1000);
+    const UNDEFINED: Self = Self(0b0001_0000);
+    const NUMBER: Self = Self(0b0010_0000);
+    const OBJECT: Self = Self(0b0100_0000);
+    const STRING: Self = Self(0b1000_0000);
 
-    const JSON: Self = Self(
-        Self::ARRAY.0
-            | Self::BOOL.0
-            | Self::NULL.0
-            | Self::UNDEFINED.0
-            | Self::NUMBER.0
-            | Self::OBJECT.0
-            | Self::STRING.0,
-    );
-    const ANY: Self = Self(Self::JSON.0 | Self::FUNCTION.0);
+    const JSON: Self = Self(0b1111_1011);
+    const ANY: Self = Self(0b1111_1111);
 
     const fn empty() -> Self {
         Self(0)
@@ -722,5 +714,19 @@ mod tests {
         let parsed =
             JsonAta::new(r#"(λ($f)<f>{$f().match})((/a/("abac")).next)"#, &arena).expect("valid");
         assert_eq!(parsed.evaluate(None, None).expect("ok").as_str(), "a");
+    }
+
+    #[test]
+    fn type_mask_union_preserves_overlapping_bits() {
+        use super::TypeMask;
+
+        assert_eq!(TypeMask::JSON.union(TypeMask::ARRAY), TypeMask::JSON);
+        assert_eq!(
+            TypeMask::UNDEFINED.union(TypeMask::UNDEFINED),
+            TypeMask::UNDEFINED
+        );
+        assert_eq!(TypeMask::JSON.union(TypeMask::FUNCTION), TypeMask::ANY);
+        assert!(!TypeMask::JSON.intersects(TypeMask::FUNCTION));
+        assert!(TypeMask::ANY.intersects(TypeMask::FUNCTION));
     }
 }
