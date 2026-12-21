@@ -503,6 +503,7 @@ impl<'a> Tokenizer<'a> {
                         let mut buffer = String::new();
                         let mut is_escape = false;
                         let mut in_char_class = false;
+                        let mut paren_depth: usize = 0;
 
                         // Parse the regex pattern between slashes
                         loop {
@@ -512,7 +513,7 @@ impl<'a> Tokenizer<'a> {
                                     is_escape = !is_escape;
                                     buffer.push('\\');
                                 }
-                                '/' if !is_escape && !in_char_class => {
+                                '/' if !is_escape && !in_char_class && paren_depth == 0 => {
                                     self.bump();
                                     break;
                                 }
@@ -525,6 +526,16 @@ impl<'a> Tokenizer<'a> {
                                     self.bump();
                                     in_char_class = false;
                                     buffer.push(']');
+                                }
+                                '(' if !is_escape && !in_char_class => {
+                                    self.bump();
+                                    paren_depth += 1;
+                                    buffer.push('(');
+                                }
+                                ')' if !is_escape && !in_char_class => {
+                                    self.bump();
+                                    paren_depth = paren_depth.saturating_sub(1);
+                                    buffer.push(')');
                                 }
                                 c => {
                                     if self.eof() {
@@ -1271,6 +1282,16 @@ mod tests {
             (r"/[a\/b]/", r"[a\/b]", "/"),
             (r"/\[/", r"\[", "["),
             (r"/[[/]/", r"[[/]", "/"),
+            (r"/[(]/", r"[(]", "("),
+            (r"/\{[^{]*}/", r"\{[^{]*}", "{b}"),
+            (r"/[^}]{/", r"[^}]{", "x{"),
+            (r"/\{[^}]*}/", r"\{[^}]*}", "{b}"),
+            (r"/(a/b)/", r"(a/b)", "a/b"),
+            (r"/((a/b)/c)/", r"((a/b)/c)", "a/b/c"),
+            (r"/\(/", r"\(", "("),
+            (r"/(\)/a)/", r"(\)/a)", ")/a"),
+            (r"/([)]/a)/", r"([)]/a)", ")/a"),
+            (r"/\\(a/b)/", r"\\(a/b)", r"\a/b"),
         ] {
             let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
                 panic!("Failed to tokenize regex {}: {:?}", expr, e);
@@ -1301,6 +1322,14 @@ mod tests {
         assert!(matches!(
             Tokenizer::new(r"/a\/").next_token().unwrap_err(),
             Error::S0302UnterminatedRegex(0)
+        ));
+        assert!(matches!(
+            Tokenizer::new("/(a/").next_token().unwrap_err(),
+            Error::S0302UnterminatedRegex(0)
+        ));
+        assert!(matches!(
+            Tokenizer::new("/a)/").next_token().unwrap_err(),
+            Error::S0303InvalidRegex(0, _)
         ));
     }
 
