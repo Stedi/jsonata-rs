@@ -964,8 +964,10 @@ pub fn fn_number<'a>(
 }
 
 /// Casts a string the way jsonata-js `$number` does: a JSON-style decimal number
-/// (leading zeros allowed) that is finite, or an integer with a `0x`, `0o` or
-/// `0b` prefix. Anything else, including `+1`, `.5`, `inf` or `1e500`, is `None`.
+/// (leading zeros allowed) or an integer with a `0x`, `0o` or `0b` prefix, as long
+/// as it is finite. Anything else, including `+1`, `.5`, `inf`, `1e500` or a
+/// prefixed integer that rounds to 2^1024 or more, is `None`. (jsonata-js gives
+/// `Infinity` for such a prefixed integer, as it checks only decimals are finite.)
 fn parse_number_string(s: &str) -> Option<f64> {
     if is_decimal_number(s) {
         return s.parse::<f64>().ok().filter(|n| n.is_finite());
@@ -994,7 +996,7 @@ fn parse_number_string(s: &str) -> Option<f64> {
             sticky |= digit != 0;
         }
     }
-    Some((n | u128::from(sticky)) as f64 * 2f64.powi(scale))
+    Some((n | u128::from(sticky)) as f64 * 2f64.powi(scale)).filter(|v| v.is_finite())
 }
 
 /// Matches `-?[0-9]+(\.[0-9]+)?([Ee][-+]?[0-9]+)?`, the grammar jsonata-js accepts.

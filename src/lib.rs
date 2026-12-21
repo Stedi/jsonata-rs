@@ -1025,15 +1025,59 @@ mod tests {
 
     #[test]
     fn number_rejects_strings_outside_jsonata_grammar() {
-        // Rust's f64 parser accepts all of these, but jsonata-js raises D3030.
-        // Non-finite results are checked here because the test suite harness
-        // cannot tell an undefined result from an expected error.
+        // Rust's f64 parser accepts all of these, as a finite, infinite or NaN
+        // number, but jsonata-js raises D3030.
         for s in ["+1", ".5", "5.", "1e500", "-1e500", "NaN", "inf"] {
             let arena = Bump::new();
             let jsonata = JsonAta::new(&format!("$number('{s}')"), &arena).unwrap();
             let err = jsonata.evaluate(None, None).unwrap_err();
 
             assert_eq!(err.code(), "D3030", "Expected D3030 from $number('{s}')");
+        }
+    }
+
+    #[test]
+    fn number_rejects_prefixed_integers_that_overflow() {
+        let number = |s: &str| {
+            let arena = Bump::new();
+            let jsonata = JsonAta::new(&format!("$number('{s}')"), &arena).unwrap();
+            jsonata
+                .evaluate(None, None)
+                .map(|v| v.as_f64())
+                .map_err(|e| e.code().to_string())
+        };
+        let zeros = |n: usize| "0".repeat(n);
+
+        // Values up to f64::MAX, the largest below 2^1024, still parse.
+        assert_eq!(number(&format!("0x1{}", zeros(255))), Ok(2f64.powi(1020)));
+        assert_eq!(number(&format!("0o1{}", zeros(341))), Ok(2f64.powi(1023)));
+        assert_eq!(number(&format!("0b1{}", zeros(1023))), Ok(2f64.powi(1023)));
+        assert_eq!(
+            number(&format!("0xfffffffffffff8{}", zeros(242))),
+            Ok(f64::MAX)
+        );
+        assert_eq!(
+            number(&format!("0b{}{}", "1".repeat(53), zeros(971))),
+            Ok(f64::MAX)
+        );
+        // f64::MAX plus just under half an ulp rounds down to f64::MAX.
+        assert_eq!(
+            number(&format!("0xfffffffffffffb{}", "f".repeat(242))),
+            Ok(f64::MAX)
+        );
+
+        // 2^1024 and anything that rounds up to it overflow to infinity.
+        for s in [
+            format!("0x1{}", zeros(256)),
+            format!("0X{}", "f".repeat(256)),
+            format!("0xfffffffffffffc{}", zeros(242)),
+            format!("0o2{}", zeros(341)),
+            format!("0O{}", "7".repeat(342)),
+            format!("0b1{}", zeros(1024)),
+            format!("0B{}", "1".repeat(1024)),
+            format!("0x1{}", zeros(1000)),
+        ] {
+            assert_eq!(number(&s), Err("D3030".to_string()), "$number('{s}')");
         }
     }
 
