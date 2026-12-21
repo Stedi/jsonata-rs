@@ -25,8 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup-kache
+      - uses: actions/checkout@v7.0.1
+      - uses: $/.github/actions/setup-kache
         with:
           key-prefix: tests
       - env:
@@ -40,14 +40,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       - run: rustup target add wasm32-wasip1
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           version: 2026.12.11
           install_args: wasmtime
           add_shims_to_path: false
-      - uses: ./.github/actions/setup-kache
+      - uses: $/.github/actions/setup-kache
         with:
           key-prefix: wasm
       - env:
@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           # The first parent includes the preceding layer for native stacks.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
@@ -75,7 +75,7 @@ jobs:
           add_shims_to_path: false
       - name: Lint changed workflow lines
         run: mise exec -- arbitre --no-online --no-hints --shellcheck=shellcheck --pyflakes= --changed-since "$BASE_REF" --strict-exit --format=github
-      - uses: ./.github/actions/setup-kache
+      - uses: $/.github/actions/setup-kache
         with:
           key-prefix: lint
       - name: Cargo fmt
@@ -107,10 +107,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       - run: rustup toolchain install nightly --profile minimal
       - run: cargo +nightly update -Z direct-minimal-versions
-      - uses: ./.github/actions/setup-kache
+      - uses: $/.github/actions/setup-kache
         with:
           key-prefix: minimal
       - env:
@@ -126,7 +126,7 @@ jobs:
     runs-on: ubuntu-latest-16-cores
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           # The first parent includes the preceding layer for native stacks.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
@@ -136,7 +136,7 @@ jobs:
           version: 2026.12.13
           install_args: github:sourcefrog/cargo-mutants
           add_shims_to_path: false
-      - uses: ./.github/actions/setup-kache
+      - uses: $/.github/actions/setup-kache
         with:
           key-prefix: mutants
       - name: Generate diff
@@ -180,6 +180,6 @@ jobs:
       group: update-testsuite-badge
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       - name: Publish test suite badge JSON
         run: ./scripts/testsuite-badge --publish-branch badges

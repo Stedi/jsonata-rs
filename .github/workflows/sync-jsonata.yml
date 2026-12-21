@@ -19,13 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Restore this run's original release and classification
         if: github.run_attempt != '1'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: actions/download-artifact@v8.0.2
         with:
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
@@ -78,7 +78,7 @@ jobs:
 
       - name: Save release before testing
         if: github.run_attempt == '1' && steps.release.outputs.tag != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: jsonata-release
           path: ${{ runner.temp }}/sync/revision
@@ -89,7 +89,7 @@ jobs:
         run: rustup target add wasm32-wasip1
 
       - if: steps.release.outputs.tag != ''
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        uses: jdx/mise-action@v5.6.2
         with:
           version: 2026.12.13
           install_args: wasmtime
@@ -122,7 +122,7 @@ jobs:
 
       - name: Save classified fixtures before publication
         if: steps.release.outputs.tag != '' && steps.release.outputs.replay != 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: jsonata-results
           path: |
