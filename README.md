@@ -59,10 +59,10 @@ let result = jsonata.evaluate(Some(input), None).unwrap();
 println!("{}", result.serialize(false));
 ```
 
-There's also a basic CLI tool:
+To install the CLI, enable the optional `cli` feature.
 
 ```
-# cargo install jsonata-rs
+# cargo install jsonata-rs --features cli
 
 # jsonata "1 + 1"
 2

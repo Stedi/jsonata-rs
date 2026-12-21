@@ -13,6 +13,13 @@ categories = ["command-line-utilities", "compilers", "parser-implementations"]
 [package.metadata.cargo-shear]
 ignored-paths = ["scripts/mutants-fixtures.rs"]
 
+[[bin]]
+name = "jsonata"
+required-features = ["cli"]
+
+[features]
+cli = ["dep:clap"]
+
 [dependencies]
 base64 = "0.23.0"
 bumpalo = { version = "3.16.0", features = [
@@ -20,7 +27,7 @@ bumpalo = { version = "3.16.0", features = [
     "boxed",
     "allocator-api2",
 ] }
-clap = { version = "4.5.4", features = ["derive"] }
+clap = { version = "4.5.4", features = ["derive"], optional = true }
 hashbrown = "0.17.1"
 jiter = { version = "0.21.0", default-features = false }
 rand = "0.10.0"
@@ -37,3 +44,7 @@ test-case = "=3.4.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 stateright = "=0.31.0"
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
