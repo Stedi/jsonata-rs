@@ -164,12 +164,12 @@ impl<'a> Matcher<'a> {
 
                             let match_obj =
                                 replace_match_object(context.arena, text, &m, start, end);
-                            result.push_str(invoke_replacement(context, func, match_obj)?);
+                            result.push_str(&invoke_replacement(context, func, match_obj)?);
                         }
                         Value::String(replacement_str) => {
                             let groups: Vec<Option<Range>> = m.groups().collect();
                             evaluate_replacement_string(
-                                replacement_str.as_str(),
+                                &replacement_str.to_string_lossy(),
                                 groups.len(),
                                 |index| {
                                     groups
@@ -198,7 +198,7 @@ impl<'a> Matcher<'a> {
                     let m = item?;
                     let start = match_offset(m.get_entry("start")).min(utf16_units.len());
                     let match_len = match m.get_entry("match") {
-                        Value::String(s) => s.encode_utf16().count(),
+                        Value::String(s) => s.utf16_len(),
                         _ => 0,
                     };
                     let (lo, hi) = if last_end <= start {
@@ -214,14 +214,14 @@ impl<'a> Matcher<'a> {
                             let groups = m.get_entry("groups");
                             let group_count = 1 + if groups.is_array() { groups.len() } else { 0 };
                             evaluate_replacement_string(
-                                replacement_str.as_str(),
+                                &replacement_str.to_string_lossy(),
                                 group_count,
                                 |index| custom_match_group(m, groups, index),
                                 &mut out,
                             );
                         }
                         func if func.is_function() => {
-                            out.push_str(invoke_replacement(context, func, m)?);
+                            out.push_str(&invoke_replacement(context, func, m)?);
                         }
                         _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
                     }
@@ -341,7 +341,7 @@ fn custom_match_group<'a>(
         Value::undefined()
     };
     match value {
-        Value::String(s) => Some(s.as_str()),
+        Value::String(s) => s.as_str(),
         _ => None,
     }
 }
@@ -350,10 +350,10 @@ fn invoke_replacement<'a>(
     context: &FunctionContext<'a, '_>,
     func: &'a Value<'a>,
     match_obj: &'a Value<'a>,
-) -> Result<&'a str> {
+) -> Result<std::borrow::Cow<'a, str>> {
     let raw = context.evaluate_function(func, &[match_obj])?;
     match context.trampoline_evaluate_value(raw)? {
-        Value::String(s) => Ok(s.as_str()),
+        Value::String(s) => Ok(s.to_string_lossy()),
         _ => Err(Error::D3012InvalidReplacementType(context.char_index)),
     }
 }

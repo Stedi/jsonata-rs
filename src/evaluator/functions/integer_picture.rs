@@ -487,7 +487,7 @@ pub fn fn_format_integer<'a>(
         return Err(Error::D1001NumberOfOutRange(raw));
     }
     let value = raw.floor();
-    let format = analyze_integer_picture(picture_str, context.char_index)?;
+    let format = analyze_integer_picture(&picture_str.to_string_lossy(), context.char_index)?;
 
     let negative = value < 0.0;
     let abs = value.abs();
@@ -601,8 +601,9 @@ pub fn fn_parse_integer<'a>(
         bad_arg!(context, 2);
     };
 
-    let format = analyze_integer_picture(picture_str, context.char_index)?;
-    let raw = raw.as_str();
+    let format = analyze_integer_picture(&picture_str.to_string_lossy(), context.char_index)?;
+    let raw = raw.to_string_lossy();
+    let raw = raw.as_ref();
 
     let parsed = match format.primary {
         PrimaryFormat::Letters => letters_to_decimal(raw, format.case == TextCase::Upper),

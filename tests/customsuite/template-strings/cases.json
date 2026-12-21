@@ -18,6 +18,12 @@
         "result": ["{}«»\n\t\"\\/A😂", "<<a\u003e\u003e"]
     },
     {
+        "description": "template text and interpolations preserve lone surrogates and combine adjacent pairs",
+        "expr": "[«\\uD800» = '\\uD800', <<{'\\uDC00'}>> = '\\uDC00', «\\uD83D{'\\uDE02'}», «{'\\uD83D'}\\uDE02»]",
+        "data": null,
+        "result": [true, true, "😂", "😂"]
+    },
+    {
         "description": "template strings support parent operator (%) inside interpolation",
         "expr": "Order.Product.«{%.OrderID}:{name}»",
         "data": {"Order": [{"OrderID": "o1", "Product": [{"name": "Hat"}, {"name": "Coat"}]}]},

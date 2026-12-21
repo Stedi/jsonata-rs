@@ -35,8 +35,8 @@ fn test_case(resource: &str) {
         let expr = &case["expr"];
         let expr_file = &case["expr-file"];
 
-        let expr = if expr.is_string() {
-            expr.as_str().to_string()
+        let expr = if let Value::String(s) = expr {
+            s.to_escaped_utf8().into_owned()
         } else if expr_file.is_string() {
             fs::read_to_string(
                 path::Path::new(resource)

@@ -375,6 +375,7 @@ dependencies = [
  "glob",
  "hashbrown 0.17.2",
  "jiter",
+ "memchr",
  "rand 0.10.5",
  "regress",
  "serde_json",

@@ -535,7 +535,7 @@ fn process_path(
                 }
 
                 AstKind::String(ref s) => {
-                    step.kind = AstKind::Name(s.clone());
+                    step.kind = AstKind::Name(s.to_string_lossy().into_owned());
                 }
 
                 AstKind::Unary(UnaryOp::ArrayConstructor(..))

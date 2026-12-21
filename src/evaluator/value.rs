@@ -9,7 +9,7 @@ use bumpalo::Bump;
 use super::frame::Frame;
 use super::functions::FunctionContext;
 use crate::parser::ast::{Ast, AstKind, RegexLiteral};
-use crate::{Error, Result};
+use crate::{Error, Result, Wtf8Slice, Wtf8String};
 
 pub mod impls;
 pub mod iterator;
@@ -91,7 +91,7 @@ pub enum Value<'a> {
     Null,
     Number(f64),
     Bool(bool),
-    String(BumpString<'a>),
+    String(Wtf8String<'a>),
     Regex(std::boxed::Box<RegexLiteral>),
     Array(BumpVec<'a, &'a Value<'a>>, ArrayFlags),
     Object(ObjectMap<'a>),
@@ -152,7 +152,11 @@ impl<'a> Value<'a> {
     }
 
     pub fn string(arena: &'a Bump, value: &str) -> &'a mut Value<'a> {
-        arena.alloc(Value::String(BumpString::from_str_in(value, arena)))
+        arena.alloc(Value::String(Wtf8String::from_str_in(value, arena)))
+    }
+
+    pub fn string_wtf8(arena: &'a Bump, value: Wtf8Slice<'_>) -> &'a mut Value<'a> {
+        arena.alloc(Value::String(Wtf8String::from_wtf8_in(value, arena)))
     }
 
     pub fn array(arena: &'a Bump, flags: ArrayFlags) -> &'a mut Value<'a> {
@@ -469,7 +473,7 @@ impl<'a> Value<'a> {
 
     pub fn as_str(&self) -> Cow<'_, str> {
         match *self {
-            Value::String(ref s) => Cow::from(s.as_str()),
+            Value::String(ref s) => s.to_string_lossy(),
             _ => panic!("Not a string"),
         }
     }

@@ -9,7 +9,7 @@ use crate::datetime;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
-use crate::{Error, Result};
+use crate::{CodePoint, Error, Result, Wtf8Slice, Wtf8String};
 
 use super::frame::Frame;
 use super::value::serialize::{DumpFormatter, PrettyFormatter, Serializer};
@@ -501,10 +501,11 @@ pub fn fn_substring_before<'a>(
     let (Value::String(text), separator) = arguments::string(&context, args, |a| a.text())? else {
         return Ok(Value::undefined());
     };
-    let (before, _) = text
-        .split_once(separator.unwrap_or("undefined"))
-        .unwrap_or((text, text));
-    Ok(Value::string(context.arena, before))
+    let slice = text.as_wtf8();
+    let (before, _) = slice
+        .split_once_wtf8(separator.unwrap_or(Wtf8Slice::from_str("undefined")))
+        .unwrap_or((slice, slice));
+    Ok(Value::string_wtf8(context.arena, before))
 }
 
 pub fn fn_substring_after<'a>(
@@ -514,10 +515,11 @@ pub fn fn_substring_after<'a>(
     let (Value::String(text), separator) = arguments::string(&context, args, |a| a.text())? else {
         return Ok(Value::undefined());
     };
-    let (_, after) = text
-        .split_once(separator.unwrap_or("undefined"))
-        .unwrap_or((text, text));
-    Ok(Value::string(context.arena, after))
+    let slice = text.as_wtf8();
+    let (_, after) = slice
+        .split_once_wtf8(separator.unwrap_or(Wtf8Slice::from_str("undefined")))
+        .unwrap_or((slice, slice));
+    Ok(Value::string_wtf8(context.arena, after))
 }
 
 pub fn fn_not<'a>(
@@ -540,7 +542,20 @@ pub fn fn_lowercase<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    Ok(Value::string(context.arena, &text.to_lowercase()))
+    if let Some(valid) = text.as_str() {
+        return Ok(Value::string(context.arena, &valid.to_lowercase()));
+    }
+    let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
+    for cp in text.code_points() {
+        if let Some(ch) = cp.to_char() {
+            for lower in ch.to_lowercase() {
+                out.push_char(lower);
+            }
+        } else {
+            out.push_code_point(cp);
+        }
+    }
+    Ok(context.arena.alloc(Value::String(out)))
 }
 
 #[expect(
@@ -578,7 +593,20 @@ pub fn fn_uppercase<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    Ok(Value::string(context.arena, &text.to_uppercase()))
+    if let Some(valid) = text.as_str() {
+        return Ok(Value::string(context.arena, &valid.to_uppercase()));
+    }
+    let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
+    for cp in text.code_points() {
+        if let Some(ch) = cp.to_char() {
+            for upper in ch.to_uppercase() {
+                out.push_char(upper);
+            }
+        } else {
+            out.push_code_point(cp);
+        }
+    }
+    Ok(context.arena.alloc(Value::String(out)))
 }
 
 pub fn fn_trim<'a>(
@@ -588,22 +616,40 @@ pub fn fn_trim<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    let mut words = text.split_whitespace();
-    let trimmed = match words.next() {
-        None => String::new(),
-        Some(first_word) => {
-            // estimate lower bound of capacity needed
-            let (lower, _) = words.size_hint();
-            let mut result = String::with_capacity(lower);
-            result.push_str(first_word);
-            for word in words {
-                result.push(' ');
-                result.push_str(word);
+    if let Some(valid) = text.as_str() {
+        let mut words = valid.split_whitespace();
+        let trimmed = match words.next() {
+            None => String::new(),
+            Some(first_word) => {
+                // estimate lower bound of capacity needed
+                let (lower, _) = words.size_hint();
+                let mut result = String::with_capacity(lower);
+                result.push_str(first_word);
+                for word in words {
+                    result.push(' ');
+                    result.push_str(word);
+                }
+                result
             }
-            result
+        };
+        return Ok(Value::string(context.arena, &trimmed));
+    }
+    let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
+    let mut pending_space = false;
+    for cp in text.code_points() {
+        if cp.to_char().is_some_and(char::is_whitespace) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push_char(' ');
+                pending_space = false;
+            }
+            out.push_code_point(cp);
         }
-    };
-    Ok(Value::string(context.arena, &trimmed))
+    }
+    Ok(context.arena.alloc(Value::String(out)))
 }
 
 pub fn fn_substring<'a>(
@@ -618,7 +664,7 @@ pub fn fn_substring<'a>(
     let Some(start) = start else {
         return Ok(Value::string(context.arena, ""));
     };
-    let count = text.chars().count();
+    let count = text.code_point_count();
     let start = start.max(-(count as f64));
     // JSONata calculates the end before truncating the two slice indices.
     let end = if let Some(length) = length {
@@ -644,19 +690,23 @@ pub fn fn_substring<'a>(
         return Ok(Value::string(context.arena, ""));
     }
 
-    let Some((begin, _)) = text.char_indices().nth(start) else {
+    let slice = text.as_wtf8();
+    let Some((begin, _)) = slice.code_point_indices().nth(start) else {
         return Ok(Value::string(context.arena, ""));
     };
-    let suffix = &text[begin..];
+    let Some(suffix) = slice.slice(begin..slice.len()) else {
+        return Ok(Value::string(context.arena, ""));
+    };
     let substring = if end >= count {
         suffix
     } else {
         suffix
-            .char_indices()
+            .code_point_indices()
             .nth(end - start)
-            .map_or(suffix, |(i, _)| &suffix[..i])
+            .and_then(|(i, _)| suffix.slice(0..i))
+            .unwrap_or(suffix)
     };
-    Ok(Value::string(context.arena, substring))
+    Ok(Value::string_wtf8(context.arena, substring))
 }
 
 pub fn fn_contains<'a>(
@@ -670,8 +720,10 @@ pub fn fn_contains<'a>(
     };
     Ok(Value::bool(match pattern {
         Pattern::Undefined => return Ok(Value::undefined()),
-        Pattern::Text(token) => text.contains(token),
-        Pattern::Matcher(matcher) => matcher.contains(&context, text_input, text)?,
+        Pattern::Text(token) => text.as_wtf8().contains_wtf8(token),
+        Pattern::Matcher(matcher) => {
+            matcher.contains(&context, text_input, &text.to_string_lossy())?
+        }
     }))
 }
 
@@ -687,32 +739,29 @@ pub fn fn_replace<'a>(
         return Ok(Value::undefined());
     };
     let limit_value = limit.map(|n| n.ceil() as usize);
-    let str_value = text.as_str();
     match pattern {
         Pattern::Undefined => Ok(Value::undefined()),
-        Pattern::Text("") => Err(Error::D3010EmptyPattern(context.char_index)),
+        Pattern::Text(p) if p.is_empty() => Err(Error::D3010EmptyPattern(context.char_index)),
         _ if limit.is_some_and(|n| n < 0.0) => Err(Error::D3011NegativeLimit(context.char_index)),
         Pattern::Matcher(matcher) => matcher.replace(
             &context,
             text_input,
-            str_value,
+            &text.to_string_lossy(),
             replacement_value,
             limit_value,
         ),
         Pattern::Text(pattern) => {
+            let slice = text.as_wtf8();
             let replacement = match replacement_value {
-                Value::String(s) => s.as_str(),
-                Value::Undefined => "undefined",
-                _ if limit_value == Some(0) || !str_value.contains(pattern) => {
+                Value::String(s) => s.as_wtf8(),
+                Value::Undefined => Wtf8Slice::from_str("undefined"),
+                _ if limit_value == Some(0) || !slice.contains_wtf8(pattern) => {
                     return Ok(text_input)
                 }
                 _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
             };
-            let result = match limit_value {
-                Some(limit) => str_value.replacen(pattern, replacement, limit),
-                None => str_value.replace(pattern, replacement),
-            };
-            Ok(Value::string(context.arena, &result))
+            let result = slice.replace_wtf8(pattern, replacement, limit_value);
+            Ok(Value::string_wtf8(context.arena, result.as_wtf8()))
         }
     }
 }
@@ -727,33 +776,35 @@ pub fn fn_split<'a>(
         return Ok(Value::undefined());
     };
     let negative = limit.is_some_and(|n| n < 0.0);
-    let str_value = text.as_str();
-    let substrings: Vec<String> = match separator {
-        Pattern::Undefined => return Ok(Value::undefined()),
-        _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
-        Pattern::Matcher(matcher) => matcher.split(
-            &context,
-            text_input,
-            str_value,
-            limit.map(|n| n.ceil() as usize),
-        )?,
-        Pattern::Text("") => str_value
-            .chars()
-            .take(limit.map_or(usize::MAX, |n| n as usize))
-            .map(|c| c.to_string())
-            .collect(),
-        Pattern::Text(separator) => str_value
-            .split(separator)
-            .take(limit.map_or(usize::MAX, |n| n as usize))
-            .map(str::to_owned)
-            .collect(),
-    };
-
-    let result = Value::array_with_capacity(context.arena, substrings.len(), ArrayFlags::empty());
-    for substring in &substrings {
-        result.push(Value::string(context.arena, substring));
+    match separator {
+        Pattern::Undefined => Ok(Value::undefined()),
+        _ if negative => Err(Error::D3020NegativeLimit(context.char_index)),
+        Pattern::Matcher(matcher) => {
+            let substrings = matcher.split(
+                &context,
+                text_input,
+                &text.to_string_lossy(),
+                limit.map(|n| n.ceil() as usize),
+            )?;
+            let result =
+                Value::array_with_capacity(context.arena, substrings.len(), ArrayFlags::empty());
+            for substring in &substrings {
+                result.push(Value::string(context.arena, substring));
+            }
+            Ok(result)
+        }
+        Pattern::Text(separator) => {
+            let parts = text
+                .as_wtf8()
+                .split_wtf8(separator, limit.map(|n| n as usize));
+            let result =
+                Value::array_with_capacity(context.arena, parts.len(), ArrayFlags::empty());
+            for part in parts {
+                result.push(Value::string_wtf8(context.arena, part));
+            }
+            Ok(result)
+        }
     }
-    Ok(result)
 }
 
 pub fn fn_abs<'a>(
@@ -816,7 +867,11 @@ pub fn fn_lookup<'a>(
     let (input, Some(key)) = arguments::lookup(&context, args)? else {
         return Ok(Value::undefined());
     };
-    Ok(fn_lookup_internal(context.arena, input, key))
+    Ok(fn_lookup_internal(
+        context.arena,
+        input,
+        &key.to_string_lossy(),
+    ))
 }
 
 pub fn fn_count<'a>(
@@ -934,7 +989,7 @@ pub fn fn_number<'a>(
         Value::Number(..) => Ok(arg),
         Value::Bool(true) => Ok(Value::number(context.arena, 1)),
         Value::Bool(false) => Ok(Value::number(context.arena, 0)),
-        Value::String(s) => match parse_number_string(s) {
+        Value::String(s) => match s.as_str().and_then(parse_number_string) {
             Some(result) => Ok(Value::number(context.arena, result)),
             None => Err(Error::D3030NonNumericCast(
                 context.char_index,
@@ -1053,10 +1108,11 @@ pub fn from_millis<'a>(
         return Ok(Value::undefined());
     };
     let offset = match timezone {
-        Some(zone) => datetime::parse_timezone_offset(zone),
+        Some(zone) => datetime::parse_timezone_offset(&zone.to_string_lossy()),
         None => Some(0),
     };
-    let formatted = datetime::format_date(*millis, picture, offset)?;
+    let picture = picture.map(|p| p.to_string_lossy());
+    let formatted = datetime::format_date(*millis, picture.as_deref(), offset)?;
     Ok(Value::string(context.arena, &formatted))
 }
 
@@ -1096,7 +1152,8 @@ pub fn to_millis<'a>(
     let Value::String(timestamp) = timestamp else {
         return Ok(Value::undefined());
     };
-    match datetime::to_millis(timestamp, picture)? {
+    let picture = picture.map(|p| p.to_string_lossy());
+    match datetime::to_millis(&timestamp.to_string_lossy(), picture.as_deref())? {
         Some(millis) => Ok(Value::number(context.arena, millis as f64)),
         None => Ok(Value::undefined()),
     }
@@ -1246,7 +1303,7 @@ pub fn fn_length<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    Ok(Value::number(context.arena, text.chars().count() as f64))
+    Ok(Value::number(context.arena, text.code_point_count() as f64))
 }
 
 pub fn fn_sqrt<'a>(
@@ -1352,7 +1409,7 @@ pub fn fn_join<'a>(
     }
     assert_array_of_type!(strings.is_array(), context, 1, "string");
 
-    let mut result = String::with_capacity(1024);
+    let mut result = Wtf8String::with_capacity_in(1024, context.arena);
     for (index, member) in strings.members().enumerate() {
         let Value::String(text) = member else {
             return Err(Error::T0412ArgumentMustBeArrayOfType(
@@ -1363,11 +1420,11 @@ pub fn fn_join<'a>(
             ));
         };
         if index > 0 {
-            result.push_str(separator);
+            result.push_wtf8(separator);
         }
-        result.push_str(text);
+        result.push_wtf8(text.as_wtf8());
     }
-    Ok(Value::string(context.arena, &result))
+    Ok(context.arena.alloc(Value::String(result)))
 }
 
 pub fn fn_sort<'a, 'e>(
@@ -1623,7 +1680,7 @@ pub fn fn_pad<'a>(
         return Ok(Value::undefined());
     };
     let width = width.unwrap_or_default().trunc();
-    let pad_length = width.abs() - str_to_pad.chars().count() as f64;
+    let pad_length = width.abs() - str_to_pad.code_point_count() as f64;
     if pad_length <= 0.0 {
         return Ok(str_value);
     }
@@ -1632,20 +1689,25 @@ pub fn fn_pad<'a>(
         return Err(Error::D2016PaddingTooLong(context.char_index, pad_length));
     }
 
-    let pad_char = pad_char.filter(|c| !c.is_empty()).unwrap_or(" ");
-    let padding = pad_char
-        .chars()
-        .cycle()
-        .take(pad_length as usize)
-        .collect::<String>();
-
-    let result = if width > 0.0 {
-        format!("{}{}", str_to_pad, padding)
+    let pad_char = pad_char
+        .filter(|c| !c.is_empty())
+        .unwrap_or(Wtf8Slice::from_str(" "));
+    let pad_count = pad_length as usize;
+    let mut result =
+        Wtf8String::with_capacity_in(str_to_pad.len().saturating_add(pad_count), context.arena);
+    if width.is_sign_positive() {
+        result.push_wtf8(str_to_pad.as_wtf8());
+        for cp in pad_char.code_points().cycle().take(pad_count) {
+            result.push_code_point(cp);
+        }
     } else {
-        format!("{}{}", padding, str_to_pad)
-    };
+        for cp in pad_char.code_points().cycle().take(pad_count) {
+            result.push_code_point(cp);
+        }
+        result.push_wtf8(str_to_pad.as_wtf8());
+    }
 
-    Ok(Value::string(context.arena, &result))
+    Ok(context.arena.alloc(Value::String(result)))
 }
 
 pub fn fn_match<'a>(
@@ -1660,7 +1722,12 @@ pub fn fn_match<'a>(
     if limit.is_some_and(|n| n < 0.0) {
         return Err(Error::D3040NegativeLimit(context.char_index));
     }
-    matcher.find_matches(&context, text_input, text, limit.map(|n| n.ceil() as usize))
+    matcher.find_matches(
+        &context,
+        text_input,
+        &text.to_string_lossy(),
+        limit.map(|n| n.ceil() as usize),
+    )
 }
 
 #[expect(
@@ -1679,7 +1746,9 @@ pub fn fn_eval<'a>(
     if expr.is_undefined() {
         return Ok(Value::undefined());
     }
-    assert_arg!(expr.is_string(), context, 1);
+    let Value::String(expr_str) = expr else {
+        bad_arg!(context, 1);
+    };
 
     let focus = args
         .get(1)
@@ -1696,7 +1765,7 @@ pub fn fn_eval<'a>(
         focus
     };
 
-    let ast = crate::parser::parse(&expr.as_str())
+    let ast = crate::parser::parse(&expr_str.to_escaped_utf8())
         .map_err(|err| Error::D3120EvalSyntaxError(context.char_index, err.to_string()))?;
 
     context
@@ -1987,22 +2056,22 @@ fn is_uri_reserved(b: u8) -> bool {
 }
 
 fn encode_uri_impl(
-    input: &str,
+    input: Wtf8Slice<'_>,
     encode_component: bool,
     char_index: usize,
     func_name: &str,
 ) -> Result<String> {
-    if input.contains(char::REPLACEMENT_CHARACTER) {
+    let Some(valid_utf8) = input.as_str() else {
         return Err(Error::D3140MalformedUrl(
             char_index,
             func_name.to_string(),
-            input.to_string(),
+            input.to_string_lossy().into_owned(),
         ));
-    }
+    };
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(valid_utf8.len());
     let mut buf = [0u8; 4];
-    for ch in input.chars() {
+    for ch in valid_utf8.chars() {
         if ch.is_ascii() && is_uri_unescaped(ch as u8, encode_component) {
             out.push(ch);
         } else {
@@ -2022,39 +2091,45 @@ fn encode_uri_impl(
     Ok(out)
 }
 
-fn next_hex_byte(chars: &mut std::str::Chars<'_>) -> Option<(u8, char, char)> {
-    let c1 = chars.next()?;
-    let c2 = chars.next()?;
+fn next_hex_byte(code_points: &mut crate::wtf8::CodePoints<'_>) -> Option<(u8, char, char)> {
+    let c1 = code_points.next()?.to_char()?;
+    let c2 = code_points.next()?.to_char()?;
     let hi = u8::try_from(c1.to_digit(16)?).ok()?;
     let lo = u8::try_from(c2.to_digit(16)?).ok()?;
     Some(((hi << 4) + lo, c1, c2))
 }
 
-fn decode_uri_impl(
-    input: &str,
+fn decode_uri_impl<'a>(
+    arena: &'a Bump,
+    input: Wtf8Slice<'_>,
     decode_component: bool,
     char_index: usize,
     func_name: &str,
-) -> Result<String> {
-    let malformed =
-        || Error::D3140MalformedUrl(char_index, func_name.to_string(), input.to_string());
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars();
+) -> Result<Wtf8String<'a>> {
+    let malformed = || {
+        Error::D3140MalformedUrl(
+            char_index,
+            func_name.to_string(),
+            input.to_string_lossy().into_owned(),
+        )
+    };
+    let mut out = Wtf8String::with_capacity_in(input.len(), arena);
+    let mut code_points = input.code_points();
 
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
+    while let Some(cp) = code_points.next() {
+        if cp != CodePoint::from_char('%') {
+            out.push_code_point(cp);
             continue;
         }
 
-        let (first, c1, c2) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+        let (first, c1, c2) = next_hex_byte(&mut code_points).ok_or_else(malformed)?;
         if first < 0x80 {
             if !decode_component && is_uri_reserved(first) {
-                out.push('%');
-                out.push(c1);
-                out.push(c2);
+                out.push_char('%');
+                out.push_char(c1);
+                out.push_char(c2);
             } else {
-                out.push(char::from(first));
+                out.push_char(char::from(first));
             }
             continue;
         }
@@ -2069,10 +2144,10 @@ fn decode_uri_impl(
         let mut utf8_buf = [0u8; 4];
         utf8_buf[0] = first;
         for slot in utf8_buf.get_mut(1..seq_len).ok_or_else(malformed)? {
-            if chars.next() != Some('%') {
+            if code_points.next() != Some(CodePoint::from_char('%')) {
                 return Err(malformed());
             }
-            let (cont, _, _) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+            let (cont, _, _) = next_hex_byte(&mut code_points).ok_or_else(malformed)?;
             *slot = cont;
         }
 
@@ -2125,8 +2200,8 @@ pub fn fn_decode_url<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    let decoded = decode_uri_impl(text, false, context.char_index, "decodeUrl")?;
-    Ok(Value::string(context.arena, &decoded))
+    let decoded = decode_uri_impl(context.arena, text, false, context.char_index, "decodeUrl")?;
+    Ok(context.arena.alloc(Value::String(decoded)))
 }
 
 #[expect(
@@ -2140,8 +2215,14 @@ pub fn fn_decode_url_component<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    let decoded = decode_uri_impl(text, true, context.char_index, "decodeUrlComponent")?;
-    Ok(Value::string(context.arena, &decoded))
+    let decoded = decode_uri_impl(
+        context.arena,
+        text,
+        true,
+        context.char_index,
+        "decodeUrlComponent",
+    )?;
+    Ok(context.arena.alloc(Value::String(decoded)))
 }
 
 #[cfg(test)]

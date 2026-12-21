@@ -610,6 +610,7 @@ pub fn fn_format_number<'a>(
 
     let family = props.digit_family();
     let subpictures: Vec<Vec<char>> = picture_str
+        .to_string_lossy()
         .split(props.pattern_separator)
         .map(|s| s.chars().collect())
         .collect();
