@@ -44,7 +44,7 @@ jobs:
       - run: rustup target add wasm32-wasip1
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.11
+          version: 2026.12.12
           install_args: wasmtime
           add_shims_to_path: false
       - uses: ./.github/actions/setup-kache
@@ -70,7 +70,7 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          version: 2026.12.11
+          version: 2026.12.12
           install_args: github:Boshen/cargo-shear github:jdx/arbitre shellcheck
           add_shims_to_path: false
       - name: Lint changed workflow lines
