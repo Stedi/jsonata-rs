@@ -993,7 +993,7 @@ mod tests {
     #[test]
     fn evaluate_expect_type_errors() {
         for expr in [
-            "$fromMillis('foo')",
+            "$fromMillis(true)",
             "$fromMillis(1, 1)",
             "$fromMillis(1, '', 1)",
             "$toMillis(1)",
@@ -1005,6 +1005,17 @@ mod tests {
 
             assert_eq!(err.code(), "T0410", "Expected type error from {expr}");
         }
+
+        let arena = Bump::new();
+        let from_millis_pic = JsonAta::new("$fromMillis('foo')", &arena).unwrap();
+        assert!(from_millis_pic.evaluate(None, None).unwrap().is_undefined());
+        assert_eq!(
+            from_millis_pic
+                .evaluate(Some("{}"), None)
+                .unwrap_err()
+                .code(),
+            "T0411"
+        );
 
         let arena = Bump::new();
         let bad_tz = JsonAta::new("$now('[Y0001]', 'badtz')", &arena).unwrap();
