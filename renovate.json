@@ -5,18 +5,12 @@
   "minimumReleaseAge": "7 days",
   "minimumReleaseAgePackageManagerSync": true,
   "automerge": true,
-  "mise": {
-    "lockFileMaintenance": {
-      "enabled": false
-    }
+  "replacement": {
+    "automerge": false
   },
   "packageRules": [
     {
       "matchIsBreaking": true,
-      "automerge": false
-    },
-    {
-      "matchUpdateTypes": ["major", "replacement"],
       "automerge": false
     }
   ]
