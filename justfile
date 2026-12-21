@@ -7,6 +7,10 @@ fix:
     cargo shear --fix || cargo shear
     cargo sort --workspace --grouped
 
+# Enable tracked git hooks (pre-push diff mutation tests) for this repository and its worktrees.
+install-hooks:
+    git config core.hooksPath .githooks
+
 # Run mutation tests, optionally filtering mutation names with a regular expression.
 mutants $pattern='.*':
     ./scripts/mutants "$pattern"
