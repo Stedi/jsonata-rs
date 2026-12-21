@@ -48,6 +48,31 @@
     "result": true
   },
   {
+    "comment": "Regex with literal closing brace outside character class with negated opening brace",
+    "expr": "$match(\"a {b} c\", /\\{[^{]*}/).match",
+    "result": "{b}"
+  },
+  {
+    "comment": "Regex with literal opening brace outside character class with negated closing brace",
+    "expr": "$match(\"x{y\", /[^}]{/).match",
+    "result": "x{"
+  },
+  {
+    "comment": "Regex with literal closing brace outside character class with negated closing brace",
+    "expr": "$match(\"a {b} c\", /\\{[^}]*}/).match",
+    "result": "{b}"
+  },
+  {
+    "comment": "Regex with unescaped slash inside parentheses",
+    "expr": "$match(\"a/b\", /(a/b)/).match",
+    "result": "a/b"
+  },
+  {
+    "comment": "Regex with unbalanced parenthesis inside character class",
+    "expr": "$contains(\"a(b\", /[(]/)",
+    "result": true
+  },
+  {
     "comment": "Duplicate i flag rejected",
     "expr": "$contains(\"a\", /a/ii)",
     "code": "S0303"

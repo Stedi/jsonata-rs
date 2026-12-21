@@ -144,11 +144,14 @@ impl Field {
     /// at every multiple of one interval, as in `#,###,##0`.
     fn regular_interval(&self) -> Option<usize> {
         let &(interval, ch) = self.separators.first()?;
+        if interval == 0 {
+            return None;
+        }
         let regular = self
             .separators
             .iter()
             .enumerate()
-            .all(|(i, &s)| s == ((i + 1) * interval, ch));
+            .all(|(i, &s)| (i + 1).checked_mul(interval) == Some(s.0) && s.1 == ch);
         regular.then_some(interval)
     }
 
@@ -499,7 +502,6 @@ mod tests {
             ("-1440", "1969-12-31T09:20:00.000-14:40"),
             ("+2359", "1970-01-01T23:59:00.000+23:59"),
             ("-2359", "1969-12-31T00:01:00.000-23:59"),
-            ("+0099", "1970-01-01T01:39:00.000+01:39"),
         ] {
             let offset = parse_timezone_offset(zone);
             assert!(offset.is_some(), "expected {zone} to be valid");
@@ -510,13 +512,38 @@ mod tests {
             );
         }
         for invalid in [
-            "+2400", "-2400", "+2360", "-2360", "abc", "+500", "+05:00", "",
+            "+2400", "-2400", "+2360", "-2360", "+0060", "-0060", "+0099", "-0099", "+2299", "abc",
+            "+500", "+05:00", "",
         ] {
             assert!(
                 parse_timezone_offset(invalid).is_none(),
                 "expected {invalid} to be invalid"
             );
         }
+    }
+
+    #[test]
+    fn regular_interval_rejects_zero_mismatch_and_overflow() {
+        assert_eq!(Field::new("Y0001:").unwrap().regular_interval(), None);
+        assert_eq!(Field::new("Y0001::").unwrap().regular_interval(), None);
+        assert_eq!(
+            Field::new("Y#,###,##0,*").unwrap().regular_interval(),
+            Some(3)
+        );
+        assert_eq!(Field::new("Y#.###,##0,*").unwrap().regular_interval(), None);
+        assert_eq!(Field::new("Y#,#,##0,*").unwrap().regular_interval(), None);
+
+        let overflowing = Field {
+            component: 'Y',
+            presentation: Presentation::Decimal,
+            pattern: String::new(),
+            modifier: None,
+            min: 1,
+            max: None,
+            zero: '0',
+            separators: vec![(usize::MAX, ','), (usize::MAX, ',')],
+        };
+        assert_eq!(overflowing.regular_interval(), None);
     }
 
     #[test]

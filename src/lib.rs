@@ -10,10 +10,12 @@ mod datetime;
 mod errors;
 mod evaluator;
 mod parser;
+mod wtf8;
 
 pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ArrayFlags, ObjectIter, ObjectKeys, ObjectMap, ObjectValues, Value};
+pub use wtf8::{CodePoint, Wtf8Buf, Wtf8Slice, Wtf8String};
 
 use evaluator::{frame::Frame, functions::lookup_builtin, projection::FieldMask, Evaluator};
 use parser::ast::Ast;
@@ -932,11 +934,9 @@ mod tests {
     fn test_match_regex_with_jsonata() {
         let arena = Bump::new();
 
-        // Test case with a valid postal code
         let jsonata = JsonAta::new(r#"$match("123456789", /^[0-9]{9}$/)"#, &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
 
-        // Expected output: an array with a single match object for "123456789"
         let match_value: &Value = arena.alloc(Value::string(&arena, "123456789"));
         let index_value: &Value = arena.alloc(Value::number(&arena, 0.0));
         let groups_array: &Value = &*arena.alloc(Value::Array(
@@ -949,27 +949,13 @@ mod tests {
         match_obj.insert("index", index_value);
         match_obj.insert("groups", groups_array);
 
-        let expected_match: &Value = match_obj;
+        assert_eq!(result, match_obj);
 
-        assert_eq!(
-            result,
-            &*arena.alloc(Value::Array(
-                bumpalo::collections::Vec::from_iter_in([expected_match], &arena),
-                ArrayFlags::empty()
-            ))
-        );
-
-        // Test case with an invalid postal code
         let jsonata_invalid =
             JsonAta::new(r#"$match("12345-6789", /^[0-9]{9}$/)"#, &arena).unwrap();
         let result_invalid = jsonata_invalid.evaluate(None, None).unwrap();
 
-        // Expected output for invalid input: an empty array
-        let empty_array: &Value = &*arena.alloc(Value::Array(
-            bumpalo::collections::Vec::new_in(&arena), // Empty array for no matches
-            ArrayFlags::empty(),
-        ));
-        assert_eq!(result_invalid, empty_array);
+        assert!(result_invalid.is_undefined());
     }
 
     #[test]
@@ -993,7 +979,7 @@ mod tests {
     #[test]
     fn evaluate_expect_type_errors() {
         for expr in [
-            "$fromMillis('foo')",
+            "$fromMillis(true)",
             "$fromMillis(1, 1)",
             "$fromMillis(1, '', 1)",
             "$toMillis(1)",
@@ -1005,6 +991,17 @@ mod tests {
 
             assert_eq!(err.code(), "T0410", "Expected type error from {expr}");
         }
+
+        let arena = Bump::new();
+        let from_millis_pic = JsonAta::new("$fromMillis('foo')", &arena).unwrap();
+        assert!(from_millis_pic.evaluate(None, None).unwrap().is_undefined());
+        assert_eq!(
+            from_millis_pic
+                .evaluate(Some("{}"), None)
+                .unwrap_err()
+                .code(),
+            "T0411"
+        );
 
         let arena = Bump::new();
         let bad_tz = JsonAta::new("$now('[Y0001]', 'badtz')", &arena).unwrap();
@@ -1021,6 +1018,57 @@ mod tests {
         .unwrap();
         let err = zero_hour.evaluate(None, None).unwrap_err();
         assert_eq!(err.code(), "D3136");
+    }
+
+    #[test]
+    fn number_rounds_prefixed_integers_and_rejects_overflow() {
+        let number = |s: &str| {
+            let arena = Bump::new();
+            let jsonata = JsonAta::new(&format!("$number('{s}')"), &arena).unwrap();
+            jsonata
+                .evaluate(None, None)
+                .map(|v| v.as_f64())
+                .map_err(|e| e.code().to_string())
+        };
+        let zeros = |n: usize| "0".repeat(n);
+
+        // The last hex digit is beyond the u128. An exact tie rounds to even.
+        let halfway = "0x10000000000000800000000000000000";
+        let lower = 2f64.powi(128);
+        assert_eq!(number(&format!("{halfway}0")), Ok(lower));
+        assert_eq!(number(&format!("{halfway}1")), Ok(lower.next_up()));
+
+        // Values up to f64::MAX, the largest below 2^1024, still parse.
+        assert_eq!(number(&format!("0x1{}", zeros(255))), Ok(2f64.powi(1020)));
+        assert_eq!(number(&format!("0o1{}", zeros(341))), Ok(2f64.powi(1023)));
+        assert_eq!(number(&format!("0b1{}", zeros(1023))), Ok(2f64.powi(1023)));
+        assert_eq!(
+            number(&format!("0xfffffffffffff8{}", zeros(242))),
+            Ok(f64::MAX)
+        );
+        assert_eq!(
+            number(&format!("0b{}{}", "1".repeat(53), zeros(971))),
+            Ok(f64::MAX)
+        );
+        // f64::MAX plus just under half an ulp rounds down to f64::MAX.
+        assert_eq!(
+            number(&format!("0xfffffffffffffb{}", "f".repeat(242))),
+            Ok(f64::MAX)
+        );
+
+        // 2^1024 and anything that rounds up to it overflow to infinity.
+        for s in [
+            format!("0x1{}", zeros(256)),
+            format!("0X{}", "f".repeat(256)),
+            format!("0xfffffffffffffc{}", zeros(242)),
+            format!("0o2{}", zeros(341)),
+            format!("0O{}", "7".repeat(342)),
+            format!("0b1{}", zeros(1024)),
+            format!("0B{}", "1".repeat(1024)),
+            format!("0x1{}", zeros(1000)),
+        ] {
+            assert_eq!(number(&s), Err("D3030".to_string()), "$number('{s}')");
+        }
     }
 
     #[test]
@@ -1485,6 +1533,113 @@ mod tests {
         );
 
         assert!(!value_contains_function(Value::number(&arena_bound, 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn lone_surrogates_preserve_identity_serialization_and_url_encoding() -> Result<()> {
+        let arena = Bump::new();
+        let eval =
+            |expr: &str| -> Result<&Value<'_>> { JsonAta::new(expr, &arena)?.evaluate(None, None) };
+
+        // Lone surrogates remain distinct from each other and from U+FFFD.
+        assert_eq!(eval(r#"'\uD800' = '\uDC00'"#)?, &Value::Bool(false));
+        assert_eq!(eval(r#"'\uD800' = '\uFFFD'"#)?, &Value::Bool(false));
+        assert_eq!(eval(r#"'\uD800' = '\uD800'"#)?, &Value::Bool(true));
+        assert_eq!(eval(r#"'\uD800' < '\uDC00'"#)?, &Value::Bool(true));
+
+        // Concatenation merges adjacent lead + trail surrogates into a supplementary scalar.
+        assert_eq!(
+            eval(r#"('\uD800' & '\uDC00') = '\uD800\uDC00'"#)?,
+            &Value::Bool(true)
+        );
+        assert_eq!(eval(r#"$length('\uD800' & '\uDC00')"#)?.as_f64(), 1.0);
+        assert_eq!(eval(r#"$length('\uDC00' & '\uD800')"#)?.as_f64(), 2.0);
+
+        // JSON serialization escapes lone surrogates as \uXXXX.
+        assert_eq!(
+            eval(r#"$pad('x', 5, '\uD800')"#)?.serialize(false),
+            r#""x\ud800\ud800\ud800\ud800""#
+        );
+        assert_eq!(
+            eval(r#"$substring('a😀b\uD800c', -3)"#)?.serialize(false),
+            r#""b\ud800c""#
+        );
+        assert_eq!(
+            eval(r#"$substring('\uDC00\uD800a', 0, 2)"#)?.serialize(false),
+            r#""\udc00\ud800""#
+        );
+        assert_eq!(
+            eval(r#"$pad('\uD800', 2, '\uDC00')"#)?.serialize(false),
+            "\"\u{10000}\""
+        );
+
+        // String builtins preserve lone surrogates losslessly.
+        assert_eq!(
+            eval(r#"$uppercase('a\uD800b')"#)?.serialize(false),
+            r#""A\ud800B""#
+        );
+        assert_eq!(
+            eval(r#"$lowercase('A\uDC00B')"#)?.serialize(false),
+            r#""a\udc00b""#
+        );
+        assert_eq!(
+            eval(r#"$trim('  \uD800  \uDC00  ')"#)?.serialize(false),
+            r#""\ud800 \udc00""#
+        );
+        assert_eq!(
+            eval(r#"$join(['\uD800', '\uDC00'])"#)?.serialize(false),
+            "\"\u{10000}\""
+        );
+        assert_eq!(
+            eval(r#"$substringBefore('a\uD800b', '\uD800')"#)?.as_str(),
+            "a"
+        );
+        assert_eq!(
+            eval(r#"$substringAfter('a\uD800b', '\uD800')"#)?.as_str(),
+            "b"
+        );
+        assert_eq!(
+            eval(r#"$contains('a\uD800b', '\uD800')"#)?,
+            &Value::Bool(true)
+        );
+        assert_eq!(
+            eval(r#"$contains('a\uD800b', '\uDC00')"#)?,
+            &Value::Bool(false)
+        );
+        assert_eq!(
+            eval(r#"$replace('a\uD800b', '\uD800', '\uDC00')"#)?.serialize(false),
+            r#""a\udc00b""#
+        );
+        assert_eq!(
+            eval(r#"$split('a\uD800b', '\uD800')"#)?.serialize(false),
+            r#"["a","b"]"#
+        );
+        assert_eq!(
+            eval(r#"$split('\uD800\uDC00\uD800', '')"#)?.serialize(false),
+            "[\"\u{10000}\",\"\\ud800\"]"
+        );
+        assert_eq!(
+            eval(r#"$decodeUrl('\uD800%20\uDC00')"#)?.serialize(false),
+            r#""\ud800 \udc00""#
+        );
+
+        // $encodeUrl / $encodeUrlComponent reject lone surrogates with D3140,
+        // while validly encoding U+FFFD (replacement character) to %EF%BF%BD.
+        assert_eq!(eval(r#"$encodeUrl('\uFFFD')"#)?.as_str(), "%EF%BF%BD");
+        assert_eq!(
+            eval(r#"$encodeUrlComponent('\uFFFD')"#)?.as_str(),
+            "%EF%BF%BD"
+        );
+        assert_eq!(eval(r#"$encodeUrl('\uD800')"#).unwrap_err().code(), "D3140");
+        assert_eq!(
+            eval(r#"$encodeUrlComponent('\uDC00')"#).unwrap_err().code(),
+            "D3140"
+        );
+        assert_eq!(
+            eval(r#"$eval("$encodeUrl('\uD800')")"#).unwrap_err().code(),
+            "D3121"
+        );
         Ok(())
     }
 }

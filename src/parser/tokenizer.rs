@@ -1,8 +1,7 @@
-use std::char::decode_utf16;
 use std::str::Chars;
 use std::{char, str};
 
-use crate::{Error, Result};
+use crate::{CodePoint, Error, Result, Wtf8Buf};
 
 use super::RegexLiteral;
 
@@ -64,7 +63,7 @@ pub enum TokenKind {
     // Literal values
     Null,
     Bool(bool),
-    Str(String),
+    Str(Wtf8Buf),
     Number(f64),
     Regex(Box<RegexLiteral>),
 
@@ -72,7 +71,7 @@ pub enum TokenKind {
     Name(String),
     Var(String),
     TemplateStart(&'static str),
-    TemplateText(String),
+    TemplateText(Wtf8Buf),
     TemplateEnd(&'static str),
 }
 
@@ -160,8 +159,12 @@ impl TokenKind {
                 | ForwardSlash
                 | Pipe
                 | Bind
+                | At
+                | Hash
+                | Caret
                 | And
                 | Or
+                | In
                 | Equal
                 | NotEqual
                 | LeftAngleBracket
@@ -215,7 +218,7 @@ pub struct Tokenizer<'a> {
     templates: Vec<TemplateState>,
 
     /// Internal buffer used for building strings
-    buffer: Vec<char>,
+    buffer: Wtf8Buf,
 
     /// The current bytes index into the input
     byte_index: usize,
@@ -289,7 +292,7 @@ impl<'a> Tokenizer<'a> {
             chars: input.chars(),
             previous_token_kind: TokenKind::Start,
             templates: Vec::new(),
-            buffer: Vec::with_capacity(32),
+            buffer: Wtf8Buf::with_capacity(32),
             byte_index: 0,
             char_index: 0,
             start_byte_index: 0,
@@ -354,51 +357,22 @@ impl<'a> Tokenizer<'a> {
             | self.get_hex_digit()?)
     }
 
-    fn scan_template_escape(&mut self) -> Result<char> {
+    fn scan_template_escape(&mut self) -> Result<CodePoint> {
         const TEMPLATE_ESCAPES: &[char] = &['{', '}', '<', '>', '«', '»'];
-        match self.bump() {
-            '\\' => Ok('\\'),
-            '"' => Ok('"'),
-            '/' => Ok('/'),
-            'b' => Ok('\x08'),
-            'f' => Ok('\x0c'),
-            'n' => Ok('\n'),
-            'r' => Ok('\r'),
-            't' => Ok('\t'),
-            'u' => {
-                let codepoint = self.get_codepoint()?;
-                Ok(match char::try_from(u32::from(codepoint)) {
-                    Ok(code) => code,
-                    Err(_) => {
-                        if (0xD800..=0xDBFF).contains(&codepoint)
-                            && self.peek() == '\\'
-                            && self.peek_second() == 'u'
-                        {
-                            let saved_chars = self.chars.clone();
-                            let saved_byte_index = self.byte_index;
-                            let saved_char_index = self.char_index;
-                            self.bump();
-                            self.bump();
-                            let low = self.get_codepoint()?;
-                            if let Some(Ok(code)) =
-                                decode_utf16([codepoint, low].iter().copied()).next()
-                            {
-                                code
-                            } else {
-                                self.chars = saved_chars;
-                                self.byte_index = saved_byte_index;
-                                self.char_index = saved_char_index;
-                                char::REPLACEMENT_CHARACTER
-                            }
-                        } else {
-                            char::REPLACEMENT_CHARACTER
-                        }
-                    }
-                })
-            }
-            c if TEMPLATE_ESCAPES.contains(&c) => Ok(c),
-            c => Err(Error::S0103UnsupportedEscape(self.start_char_index, c)),
-        }
+        let escaped = match self.bump() {
+            '\\' => '\\',
+            '"' => '"',
+            '/' => '/',
+            'b' => '\x08',
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => return Ok(CodePoint::from_u16(self.get_codepoint()?)),
+            c if TEMPLATE_ESCAPES.contains(&c) => c,
+            c => return Err(Error::S0103UnsupportedEscape(self.start_char_index, c)),
+        };
+        Ok(CodePoint::from_char(escaped))
     }
 
     fn is_template_close(&self, close: &str) -> bool {
@@ -426,17 +400,17 @@ impl<'a> Tokenizer<'a> {
             return Ok(TokenKind::LeftBrace);
         }
 
-        let mut text = String::new();
+        let mut text = Wtf8Buf::new();
         loop {
             match self.bump() {
                 '\\' => {
                     let escaped = self.scan_template_escape()?;
-                    text.push(escaped);
+                    text.push_code_point(escaped);
                 }
                 '}' => {
                     return Err(Error::S0108UnescapedTemplateBrace(self.char_index));
                 }
-                c => text.push(c),
+                c => text.push_char(c),
             }
             if self.eof() {
                 break;
@@ -503,6 +477,7 @@ impl<'a> Tokenizer<'a> {
                         let mut buffer = String::new();
                         let mut is_escape = false;
                         let mut in_char_class = false;
+                        let mut paren_depth: usize = 0;
 
                         // Parse the regex pattern between slashes
                         loop {
@@ -512,7 +487,7 @@ impl<'a> Tokenizer<'a> {
                                     is_escape = !is_escape;
                                     buffer.push('\\');
                                 }
-                                '/' if !is_escape && !in_char_class => {
+                                '/' if !is_escape && !in_char_class && paren_depth == 0 => {
                                     self.bump();
                                     break;
                                 }
@@ -525,6 +500,16 @@ impl<'a> Tokenizer<'a> {
                                     self.bump();
                                     in_char_class = false;
                                     buffer.push(']');
+                                }
+                                '(' if !is_escape && !in_char_class => {
+                                    self.bump();
+                                    paren_depth += 1;
+                                    buffer.push('(');
+                                }
+                                ')' if !is_escape && !in_char_class => {
+                                    self.bump();
+                                    paren_depth = paren_depth.saturating_sub(1);
+                                    buffer.push(')');
                                 }
                                 c => {
                                     if self.eof() {
@@ -720,53 +705,22 @@ impl<'a> Tokenizer<'a> {
                         match self.bump() {
                             // Supported escape sequences
                             '\\' => match self.bump() {
-                                '\\' => self.buffer.push('\\'),
-                                '"' => self.buffer.push('"'),
-                                '/' => self.buffer.push('/'),
-                                'b' => self.buffer.push('\x08'),
-                                'f' => self.buffer.push('\x0c'),
-                                'n' => self.buffer.push('\n'),
-                                'r' => self.buffer.push('\r'),
-                                't' => self.buffer.push('\t'),
+                                '\\' => self.buffer.push_char('\\'),
+                                '"' => self.buffer.push_char('"'),
+                                '/' => self.buffer.push_char('/'),
+                                'b' => self.buffer.push_char('\x08'),
+                                'f' => self.buffer.push_char('\x0c'),
+                                'n' => self.buffer.push_char('\n'),
+                                'r' => self.buffer.push_char('\r'),
+                                't' => self.buffer.push_char('\t'),
 
                                 // 2-byte hex UTF-16 escape like \u0010.
-                                // Note that UTF-16 surrogate pairs (for characters outside of the Basic Multilingual Plane)
-                                // are represented as two escape sequences which can't be directly converted to a UTF-8 char.
-                                // Example: \\uD83D\\uDE02 => 😂
+                                // Adjacent lead+trail surrogate escapes merge into a
+                                // supplementary scalar value via Wtf8Buf; lone surrogates
+                                // are preserved losslessly as WTF-8 code points.
                                 'u' => {
                                     let codepoint = self.get_codepoint()?;
-
-                                    let unicode = match char::try_from(u32::from(codepoint)) {
-                                        Ok(code) => code,
-                                        Err(_) => {
-                                            if (0xD800..=0xDBFF).contains(&codepoint)
-                                                && self.peek() == '\\'
-                                                && self.peek_second() == 'u'
-                                            {
-                                                let saved_chars = self.chars.clone();
-                                                let saved_byte_index = self.byte_index;
-                                                let saved_char_index = self.char_index;
-                                                self.bump();
-                                                self.bump();
-                                                let low = self.get_codepoint()?;
-                                                if let Some(Ok(code)) =
-                                                    decode_utf16([codepoint, low].iter().copied())
-                                                        .next()
-                                                {
-                                                    code
-                                                } else {
-                                                    self.chars = saved_chars;
-                                                    self.byte_index = saved_byte_index;
-                                                    self.char_index = saved_char_index;
-                                                    char::REPLACEMENT_CHARACTER
-                                                }
-                                            } else {
-                                                char::REPLACEMENT_CHARACTER
-                                            }
-                                        }
-                                    };
-
-                                    self.buffer.push(unicode);
+                                    self.buffer.push_code_point(CodePoint::from_u16(codepoint));
                                 }
                                 c => {
                                     return Err(Error::S0103UnsupportedEscape(
@@ -789,13 +743,12 @@ impl<'a> Tokenizer<'a> {
                                     ));
                                 }
 
-                                self.buffer.push(c);
+                                self.buffer.push_char(c);
                             }
                         }
                     }
 
-                    let s = String::from_iter(self.buffer.clone());
-                    let token = Str(s);
+                    let token = Str(self.buffer.clone());
 
                     // The buffer gets cleared for the next string
                     self.buffer.clear();
@@ -849,7 +802,14 @@ impl<'a> Tokenizer<'a> {
             }
         };
 
-        self.previous_token_kind = kind.clone();
+        self.previous_token_kind =
+            if matches!(kind, Or | In | And) && self.previous_token_kind.can_precede_regex() {
+                // When `or`, `in`, or `and` appears in prefix position it acts as a field name,
+                // so a following `/` is division (e.g. `in / 2`), not a regex literal.
+                Name(String::new())
+            } else {
+                kind.clone()
+            };
 
         let token = Token {
             kind,
@@ -1271,6 +1231,16 @@ mod tests {
             (r"/[a\/b]/", r"[a\/b]", "/"),
             (r"/\[/", r"\[", "["),
             (r"/[[/]/", r"[[/]", "/"),
+            (r"/[(]/", r"[(]", "("),
+            (r"/\{[^{]*}/", r"\{[^{]*}", "{b}"),
+            (r"/[^}]{/", r"[^}]{", "x{"),
+            (r"/\{[^}]*}/", r"\{[^}]*}", "{b}"),
+            (r"/(a/b)/", r"(a/b)", "a/b"),
+            (r"/((a/b)/c)/", r"((a/b)/c)", "a/b/c"),
+            (r"/\(/", r"\(", "("),
+            (r"/(\)/a)/", r"(\)/a)", ")/a"),
+            (r"/([)]/a)/", r"([)]/a)", ")/a"),
+            (r"/\\(a/b)/", r"\\(a/b)", r"\a/b"),
         ] {
             let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
                 panic!("Failed to tokenize regex {}: {:?}", expr, e);
@@ -1301,6 +1271,14 @@ mod tests {
         assert!(matches!(
             Tokenizer::new(r"/a\/").next_token().unwrap_err(),
             Error::S0302UnterminatedRegex(0)
+        ));
+        assert!(matches!(
+            Tokenizer::new("/(a/").next_token().unwrap_err(),
+            Error::S0302UnterminatedRegex(0)
+        ));
+        assert!(matches!(
+            Tokenizer::new("/a)/").next_token().unwrap_err(),
+            Error::S0303InvalidRegex(0, _)
         ));
     }
 
@@ -1374,6 +1352,85 @@ mod tests {
     }
 
     #[test]
+    fn regex_and_division_after_in_and_binary_operators() {
+        for expr in [
+            "1 in /a/",
+            "1 in /a/i",
+            "in in /a/",
+            "a.in in /a/",
+            "* in /a/",
+            "«x» in /a/",
+            "or or /a/",
+            "and and /a/",
+            "a @ /a/",
+            "a # /a/",
+            "a ^ /a/",
+        ] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
+                panic!("Failed to tokenize {}: {:?}", expr, e);
+            });
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(&t.kind, TokenKind::Regex(r) if r.as_pattern() == "a")),
+                "Should contain /a/ regex token in: {}",
+                expr
+            );
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::ForwardSlash)),
+                "Should not contain ForwardSlash in: {}",
+                expr
+            );
+        }
+
+        // Keyword operators in prefix position are field names, so `/` stays division
+        for expr in [
+            "in / 2",
+            "or / 2",
+            "and / 2",
+            "a.in / 2",
+            "a.or / 2",
+            "a.and / 2",
+            "1 + in / 2",
+            "1 in in / 2",
+        ] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap_or_else(|e| {
+                panic!("Failed to tokenize {}: {:?}", expr, e);
+            });
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::ForwardSlash)),
+                "Should tokenize / as ForwardSlash in: {}",
+                expr
+            );
+            assert!(
+                !tokens.iter().any(|t| matches!(t.kind, TokenKind::Regex(_))),
+                "Should not tokenize / as Regex in: {}",
+                expr
+            );
+        }
+
+        // Prefix keyword field name followed by `<<` parses `<` then template `<<...>>`
+        for expr in ["in<<<b>>", "or<<<b>>", "and<<<b>>"] {
+            let tokens = collect_tokens(Tokenizer::new(expr)).unwrap();
+            assert_eq!(tokens[1].kind, TokenKind::LeftAngleBracket, "expr: {expr}");
+            assert_eq!(
+                tokens[2].kind,
+                TokenKind::TemplateStart("<<"),
+                "expr: {expr}"
+            );
+        }
+
+        // Binary `in` followed by `<<` starts a template directly
+        let tokens = collect_tokens(Tokenizer::new(r#""b" in <<b>>"#)).unwrap();
+        assert_eq!(tokens[1].kind, TokenKind::In);
+        assert_eq!(tokens[2].kind, TokenKind::TemplateStart("<<"));
+    }
+
+    #[test]
     fn subnormal_floats_are_accepted() {
         for (expr, expected) in [("1e-308", 1e-308_f64), ("5e-324", 5e-324_f64)] {
             let tok = Tokenizer::new(expr).next_token().unwrap();
@@ -1391,19 +1448,21 @@ mod tests {
     }
 
     #[test]
-    fn lone_surrogate_escapes_emit_replacement_character() {
+    fn lone_surrogate_escapes_preserve_code_points() {
         for (input, expected) in [
-            (r#""\uD800\n""#, "\u{FFFD}\n"),
-            (r#""\uD800xu""#, "\u{FFFD}xu"),
-            (r#""\uDC00\u0041""#, "\u{FFFD}A"),
-            (r#""\uD800\u0041""#, "\u{FFFD}A"),
+            (r#""\uD800\n""#, vec![0xD800, '\n' as u32]),
+            (r#""\uD800xu""#, vec![0xD800, 'x' as u32, 'u' as u32]),
+            (r#""\uDC00\u0041""#, vec![0xDC00, 'A' as u32]),
+            (r#""\uD800\u0041""#, vec![0xD800, 'A' as u32]),
+            (r#""\uD83D\uDE02""#, vec!['😂' as u32]),
+            (r#""\uDC00\uD800""#, vec![0xDC00, 0xD800]),
         ] {
             let tok = Tokenizer::new(input).next_token().unwrap();
-            assert!(
-                matches!(tok.kind, TokenKind::Str(ref s) if s == expected),
-                "expected {expected:?} for {input}, got {:?}",
-                tok.kind
-            );
+            let TokenKind::Str(ref s) = tok.kind else {
+                panic!("expected Str token for {input}, got {:?}", tok.kind);
+            };
+            let actual: Vec<u32> = s.as_wtf8().code_points().map(CodePoint::to_u32).collect();
+            assert_eq!(actual, expected, "mismatch for {input}");
         }
     }
 
@@ -1411,19 +1470,19 @@ mod tests {
     fn template_escape_sequences_and_lone_surrogates() {
         for (input, expected) in [
             ("«\\b\\f\\r»", "\x08\x0c\r"),
-            ("«\\uD800\\n»", "\u{FFFD}\n"),
-            ("«\\uD800xu»", "\u{FFFD}xu"),
-            ("«\\uDC00\\u0041»", "\u{FFFD}A"),
-            ("«\\uD800\\u0041»", "\u{FFFD}A"),
-            ("«\\uDC00\\uD800»", "\u{FFFD}\u{FFFD}"),
+            ("«\\uD800\\n»", "\\uD800\n"),
+            ("«\\uD800xu»", "\\uD800xu"),
+            ("«\\uDC00\\u0041»", "\\uDC00A"),
+            ("«\\uD800\\u0041»", "\\uD800A"),
+            ("«\\uDC00\\uD800»", "\\uDC00\\uD800"),
         ] {
             let tokens = collect_tokens(Tokenizer::new(input)).unwrap();
             assert_eq!(tokens.len(), 4, "unexpected tokens for {input}: {tokens:?}");
             assert_eq!(tokens[0].kind, TokenKind::TemplateStart("«"));
-            assert_eq!(
-                tokens[1].kind,
-                TokenKind::TemplateText(expected.to_string())
-            );
+            let TokenKind::TemplateText(ref text) = tokens[1].kind else {
+                panic!("expected template text for {input}");
+            };
+            assert_eq!(text.as_wtf8().to_escaped_utf8(), expected, "{input}");
             assert_eq!(tokens[2].kind, TokenKind::TemplateEnd("»"));
             assert_eq!(tokens[3].kind, TokenKind::End);
         }

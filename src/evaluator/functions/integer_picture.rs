@@ -475,23 +475,19 @@ pub fn fn_format_integer<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-
-    let value_arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if value_arg.is_undefined() {
+    let (value_arg, picture) = super::arguments::number(&context, args, |a| a.text())?;
+    let Value::Number(raw) = *value_arg else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(value_arg.is_number(), context, 1);
+    };
+    let Some(picture_str) = picture else {
+        bad_arg!(context, 2);
+    };
 
-    let picture_arg = args.get(1).copied().unwrap_or_else(Value::undefined);
-    assert_arg!(picture_arg.is_string(), context, 2);
-
-    let raw = value_arg.as_f64();
     if !raw.is_finite() {
         return Err(Error::D1001NumberOfOutRange(raw));
     }
     let value = raw.floor();
-    let format = analyze_integer_picture(&picture_arg.as_str(), context.char_index)?;
+    let format = analyze_integer_picture(&picture_str.to_string_lossy(), context.char_index)?;
 
     let negative = value < 0.0;
     let abs = value.abs();
@@ -597,24 +593,22 @@ pub fn fn_parse_integer<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-
-    let value_arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if value_arg.is_undefined() {
+    let (value_arg, picture) = super::arguments::string(&context, args, |a| a.text())?;
+    let Value::String(raw) = value_arg else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(value_arg.is_string(), context, 1);
+    };
+    let Some(picture_str) = picture else {
+        bad_arg!(context, 2);
+    };
 
-    let picture_arg = args.get(1).copied().unwrap_or_else(Value::undefined);
-    assert_arg!(picture_arg.is_string(), context, 2);
-
-    let format = analyze_integer_picture(&picture_arg.as_str(), context.char_index)?;
-    let raw = value_arg.as_str();
+    let format = analyze_integer_picture(&picture_str.to_string_lossy(), context.char_index)?;
+    let raw = raw.to_string_lossy();
+    let raw = raw.as_ref();
 
     let parsed = match format.primary {
-        PrimaryFormat::Letters => letters_to_decimal(&raw, format.case == TextCase::Upper),
-        PrimaryFormat::Roman => roman_to_decimal(&raw),
-        PrimaryFormat::Words => words_to_number(&raw),
+        PrimaryFormat::Letters => letters_to_decimal(raw, format.case == TextCase::Upper),
+        PrimaryFormat::Roman => roman_to_decimal(raw),
+        PrimaryFormat::Words => words_to_number(raw),
         PrimaryFormat::Decimal {
             zero_code,
             grouping,
@@ -625,7 +619,7 @@ pub fn fn_parse_integer<'a>(
                 let keep = char_count.saturating_sub(2);
                 raw.chars().take(keep).collect::<String>()
             } else {
-                raw.into_owned()
+                raw.to_owned()
             };
 
             let sep_chars: HashSet<char> = match grouping {

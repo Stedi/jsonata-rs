@@ -1,5 +1,6 @@
 use super::matcher::Matcher;
 use super::{ArrayFlags, Error, FunctionContext, Result, Value};
+use crate::Wtf8Slice;
 
 // Keep the one-based position on failure. Trying the context form of a call
 // shouldn't allocate an error for the explicit form.
@@ -12,7 +13,7 @@ pub(super) struct Arguments<'s, 'a> {
 
 pub(super) enum Pattern<'a> {
     Undefined,
-    Text(&'a str),
+    Text(Wtf8Slice<'a>),
     Matcher(Matcher<'a>),
 }
 
@@ -34,9 +35,9 @@ impl<'a> Arguments<'_, 'a> {
         }
     }
 
-    pub(super) fn text(&mut self) -> Parsed<Option<&'a str>> {
+    pub(super) fn text(&mut self) -> Parsed<Option<Wtf8Slice<'a>>> {
         match self.next()? {
-            Value::String(s) => Ok(Some(s.as_str())),
+            Value::String(s) => Ok(Some(s.as_wtf8())),
             Value::Undefined => Ok(None),
             _ => Err(self.index),
         }
@@ -50,7 +51,7 @@ impl<'a> Arguments<'_, 'a> {
         }
     }
 
-    pub(super) fn optional_text(&mut self) -> Parsed<Option<&'a str>> {
+    pub(super) fn optional_text(&mut self) -> Parsed<Option<Wtf8Slice<'a>>> {
         if self.rest.is_empty() {
             Ok(None)
         } else {
@@ -58,9 +59,20 @@ impl<'a> Arguments<'_, 'a> {
         }
     }
 
+    pub(super) fn optional_object(&mut self) -> Parsed<Option<&'a Value<'a>>> {
+        if self.rest.is_empty() {
+            return Ok(None);
+        }
+        match self.next()? {
+            value if value.is_object() => Ok(Some(value)),
+            Value::Undefined => Ok(None),
+            _ => Err(self.index),
+        }
+    }
+
     pub(super) fn pattern(&mut self) -> Parsed<Pattern<'a>> {
         match self.next()? {
-            Value::String(text) => Ok(Pattern::Text(text.as_str())),
+            Value::String(text) => Ok(Pattern::Text(text.as_wtf8())),
             Value::Regex(regex) => Ok(Pattern::Matcher(Matcher::Regex(regex))),
             Value::Undefined => Ok(Pattern::Undefined),
             value if value.is_function() => Ok(Pattern::Matcher(Matcher::Custom(value))),
@@ -147,6 +159,14 @@ pub(super) fn string<'a, T>(
     with_context(context, args, Value::is_string, read)
 }
 
+pub(super) fn number<'a, T>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+    read: impl Fn(&mut Arguments<'_, 'a>) -> Parsed<T>,
+) -> Result<(&'a Value<'a>, T)> {
+    with_context(context, args, Value::is_number, read)
+}
+
 pub(super) fn each<'a>(
     context: &FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
@@ -164,20 +184,66 @@ pub(super) fn each<'a>(
 pub(super) fn unary<'a>(
     context: &FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
-) -> Result<Option<&'a str>> {
+) -> Result<Option<Wtf8Slice<'a>>> {
     let (input, ()) = string(context, args, |_| Ok(()))?;
     Ok(match input {
-        Value::String(text) => Some(text.as_str()),
+        Value::String(text) => Some(text.as_wtf8()),
         _ => None,
     })
+}
+
+pub(super) fn unary_number<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<Option<f64>> {
+    let (input, ()) = number(context, args, |_| Ok(()))?;
+    Ok(match input {
+        Value::Number(n) => Some(*n),
+        _ => None,
+    })
+}
+
+pub(super) fn lookup<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<(&'a Value<'a>, Option<Wtf8Slice<'a>>)> {
+    with_context(context, args, |_| true, |a| a.text())
+}
+
+pub(super) fn sift<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<(&'a Value<'a>, Option<&'a Value<'a>>)> {
+    with_context(context, args, Value::is_object, |args| {
+        if args.rest.is_empty() {
+            return Ok(None);
+        }
+        let func = args.next()?;
+        if func.is_function() {
+            Ok(Some(func))
+        } else {
+            Err(args.index)
+        }
+    })
+}
+
+pub(super) fn clone<'a>(
+    context: &FunctionContext<'a, '_>,
+    args: &[&'a Value<'a>],
+) -> Result<&'a Value<'a>> {
+    let (input, ()) = with_context(context, args, |v| v.is_object() || v.is_array(), |_| Ok(()))?;
+    Ok(input)
 }
 
 pub(super) fn join<'a>(
     context: &FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
-) -> Result<(&'a Value<'a>, &'a str)> {
+) -> Result<(&'a Value<'a>, Wtf8Slice<'a>)> {
     parse(args, 0, |args| {
-        Ok((args.next()?, args.optional_text()?.unwrap_or("")))
+        Ok((
+            args.next()?,
+            args.optional_text()?.unwrap_or(Wtf8Slice::from_str("")),
+        ))
     })
     .map_err(|index| invalid(context, index))
 }

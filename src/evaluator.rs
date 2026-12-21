@@ -7,7 +7,7 @@ use frame::Frame;
 use functions::*;
 use value::{ArrayFlags, Value};
 
-use bumpalo::collections::{String as BumpString, Vec as BumpVec};
+use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 use hashbrown::hash_map::Entry as HashEntry;
 use hashbrown::{DefaultHashBuilder, HashMap as ArenaHashMap};
@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use super::parser::ast::*;
-use crate::{Error, Result};
+use crate::{Error, Result, Wtf8String};
 
 type EvalResult<T> = std::result::Result<T, Box<Error>>;
 
@@ -68,10 +68,10 @@ fn eval_literal_cmp(
         },
         AstKind::String(ref rhs) => match lhs {
             Value::String(l) => Some(Ok(match op {
-                BinaryOp::LessThan => l.as_str() < rhs.as_str(),
-                BinaryOp::LessThanEqual => l.as_str() <= rhs.as_str(),
-                BinaryOp::GreaterThan => l.as_str() > rhs.as_str(),
-                BinaryOp::GreaterThanEqual => l.as_str() >= rhs.as_str(),
+                BinaryOp::LessThan => l.as_wtf8() < rhs.as_wtf8(),
+                BinaryOp::LessThanEqual => l.as_wtf8() <= rhs.as_wtf8(),
+                BinaryOp::GreaterThan => l.as_wtf8() > rhs.as_wtf8(),
+                BinaryOp::GreaterThanEqual => l.as_wtf8() >= rhs.as_wtf8(),
                 _ => unreachable!(),
             })),
             Value::Number(_) => Some(Err(Error::T2009BinaryOpMismatch(
@@ -92,7 +92,7 @@ fn eval_literal_eq(lhs: &Value<'_>, rhs_ast: &Ast) -> Option<bool> {
     }
     match rhs_ast.kind {
         AstKind::String(ref rhs) => {
-            Some(matches!(lhs, Value::String(l) if l.as_str() == rhs.as_str()))
+            Some(matches!(lhs, Value::String(l) if l.as_wtf8() == rhs.as_wtf8()))
         }
         AstKind::Number(rhs) => Some(matches!(lhs, Value::Number(l) if *l == rhs)),
         AstKind::Bool(rhs) => Some(matches!(lhs, Value::Bool(l) if *l == rhs)),
@@ -104,7 +104,7 @@ fn eval_literal_eq(lhs: &Value<'_>, rhs_ast: &Ast) -> Option<bool> {
 fn plain_string_literal(ast: &Ast) -> Option<&str> {
     if is_plain_ast(ast) {
         if let AstKind::String(ref s) = ast.kind {
-            return Some(s.as_str());
+            return s.as_str();
         }
     }
     None
@@ -219,7 +219,7 @@ impl<'a> Evaluator<'a> {
         let mut result = match node.kind {
             AstKind::Null => Value::null(self.arena),
             AstKind::Bool(b) => Value::bool(b),
-            AstKind::String(ref s) => Value::string(self.arena, s),
+            AstKind::String(ref s) => Value::string_wtf8(self.arena, s.as_wtf8()),
             AstKind::Template(ref parts) => self.evaluate_template(parts, input, frame)?,
             AstKind::Number(n) => Value::number(self.arena, n),
             AstKind::Block(ref exprs) => self.evaluate_block(exprs, input, frame)?,
@@ -389,10 +389,10 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
-        let mut out = String::new();
+        let mut out = Wtf8String::with_capacity_in(0, self.arena);
         for part in parts {
             match part {
-                TemplatePart::Text(text) => out.push_str(text),
+                TemplatePart::Text(text) => out.push_wtf8(text.as_wtf8()),
                 TemplatePart::Expr(expr) => {
                     let val = self.evaluate_inner(expr, input, frame)?;
                     if !val.is_undefined() {
@@ -400,12 +400,14 @@ impl<'a> Evaluator<'a> {
                             self.fn_context("string", expr.char_index, input, &frame),
                             &[val],
                         )?;
-                        out.push_str(&s.as_str());
+                        if let Value::String(text) = s {
+                            out.push_wtf8(text.as_wtf8());
+                        }
                     }
                 }
             }
         }
-        Ok(Value::string(self.arena, &out))
+        Ok(self.arena.alloc(Value::String(out)))
     }
 
     fn evaluate_block(
@@ -518,7 +520,10 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     match key {
-                        Value::String(ref s) => s.as_str(),
+                        Value::String(ref s) => match s.as_str() {
+                            Some(valid) => valid,
+                            None => self.arena.alloc_str(&s.to_string_lossy()),
+                        },
                         _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
                     }
                 };
@@ -596,7 +601,10 @@ impl<'a> Evaluator<'a> {
                         continue;
                     }
                     match key {
-                        Value::String(ref s) => s.as_str(),
+                        Value::String(ref s) => match s.as_str() {
+                            Some(valid) => valid,
+                            None => self.arena.alloc_str(&s.to_string_lossy()),
+                        },
                         _ => return Err(Error::T1003NonStringKey(char_index, key.to_string())),
                     }
                 };
@@ -997,11 +1005,18 @@ impl<'a> Evaluator<'a> {
             )
         };
         match (lhs_str, rhs_str) {
+            (Some(Value::String(ls)), Some(Value::String(rs))) => {
+                let mut result =
+                    Wtf8String::with_capacity_in(ls.len().saturating_add(rs.len()), self.arena);
+                result.push_wtf8(ls.as_wtf8());
+                result.push_wtf8(rs.as_wtf8());
+                Ok(self.arena.alloc(Value::String(result)))
+            }
             (Some(l), Some(r)) => {
                 let ls = l.as_str();
                 let rs = r.as_str();
                 let mut result =
-                    BumpString::with_capacity_in(ls.len().saturating_add(rs.len()), self.arena);
+                    Wtf8String::with_capacity_in(ls.len().saturating_add(rs.len()), self.arena);
                 result.push_str(&ls);
                 result.push_str(&rs);
                 Ok(self.arena.alloc(Value::String(result)))
@@ -2851,7 +2866,7 @@ mod tests {
     fn literal_cmp_and_eq_fast_paths_handle_all_literal_kinds() {
         let arena = Bump::new();
         let num_ast = Ast::new(AstKind::Number(5.0), 0);
-        let str_ast = Ast::new(AstKind::String("b".to_string()), 0);
+        let str_ast = Ast::new(AstKind::String(crate::Wtf8Buf::from("b")), 0);
         let bool_ast = Ast::new(AstKind::Bool(true), 0);
         let null_ast = Ast::new(AstKind::Null, 0);
         let non_plain = Ast {
@@ -2909,7 +2924,7 @@ mod tests {
 
         assert_eq!(plain_string_literal(&str_ast), Some("b"));
         assert_eq!(plain_string_literal(&num_ast), None);
-        let mut non_plain_str = Ast::new(AstKind::String("b".to_string()), 0);
+        let mut non_plain_str = Ast::new(AstKind::String(crate::Wtf8Buf::from("b")), 0);
         non_plain_str.keep_array = true;
         assert_eq!(plain_string_literal(&non_plain_str), None);
 

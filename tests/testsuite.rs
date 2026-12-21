@@ -7,12 +7,6 @@ use std::path;
 
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
 
-#[test]
-#[ignore = "run by cargo xtask sync-jsonata"]
-fn upstream_probe() {
-    test_case(&std::env::var("JSONATA_PROBE").expect("missing probe fixture path"));
-}
-
 fn test_case(resource: &str) {
     let arena = Bump::new();
     let test_jsonata = JsonAta::new(
@@ -41,8 +35,8 @@ fn test_case(resource: &str) {
         let expr = &case["expr"];
         let expr_file = &case["expr-file"];
 
-        let expr = if expr.is_string() {
-            expr.as_str().to_string()
+        let expr = if let Value::String(s) = expr {
+            s.to_escaped_utf8().into_owned()
         } else if expr_file.is_string() {
             fs::read_to_string(
                 path::Path::new(resource)

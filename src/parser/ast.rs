@@ -1,6 +1,7 @@
 // Re-export for use in evaluator.
 pub use super::expressions::RegexLiteral;
 pub use super::signature::Signature;
+use crate::Wtf8Buf;
 
 // Object constructor, represented by tuples of (key, value)
 pub type Object = Vec<(Ast, Ast)>;
@@ -76,7 +77,7 @@ impl std::fmt::Display for BinaryOp {
 
 #[derive(Debug, Clone)]
 pub enum TemplatePart {
-    Text(String),
+    Text(Wtf8Buf),
     Expr(Box<Ast>),
 }
 
@@ -85,7 +86,7 @@ pub enum AstKind {
     Empty,
     Null,
     Bool(bool),
-    String(String),
+    String(Wtf8Buf),
     Template(Vec<TemplatePart>),
     Number(f64),
     Regex(Box<RegexLiteral>),

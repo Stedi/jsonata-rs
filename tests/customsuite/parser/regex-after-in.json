@@ -1,0 +1,74 @@
+[
+  {
+    "comment": "Regex literal after binary 'in' operator",
+    "expr": "1 in /a/",
+    "result": false
+  },
+  {
+    "comment": "Regex literal with flags after binary 'in' operator",
+    "expr": "1 in /a/i",
+    "result": false
+  },
+  {
+    "comment": "Field named 'in' followed by binary 'in' operator and regex literal",
+    "expr": "in in /a/",
+    "data": { "in": 1 },
+    "result": false
+  },
+  {
+    "comment": "Field named 'in' at start followed by division",
+    "expr": "in / 2",
+    "data": { "in": 10 },
+    "result": 5
+  },
+  {
+    "comment": "Field named 'in' after dot followed by division",
+    "expr": "a.in / 2",
+    "data": { "a": { "in": 10 } },
+    "result": 5
+  },
+  {
+    "comment": "Field named 'or' at start followed by division",
+    "expr": "or / 2",
+    "data": { "or": 10 },
+    "result": 5
+  },
+  {
+    "comment": "Field named 'and' at start followed by division",
+    "expr": "and / 2",
+    "data": { "and": 10 },
+    "result": 5
+  },
+  {
+    "comment": "Binary 'in' followed by field named 'in' and division",
+    "expr": "1 in in / 2",
+    "data": { "in": 10 },
+    "result": false
+  },
+  {
+    "comment": "Regex literal after '@' reports S0214 rather than S0211",
+    "expr": "a @ /a/",
+    "code": "S0214"
+  },
+  {
+    "comment": "Regex literal after '#' reports S0214 rather than S0211",
+    "expr": "a # /a/",
+    "code": "S0214"
+  },
+  {
+    "comment": "Regex literal after '^' reports S0202",
+    "expr": "a ^ /a/",
+    "code": "S0202"
+  },
+  {
+    "comment": "Field named 'in' followed by '<' and angle-bracket template literal",
+    "expr": "in<<<b>>",
+    "data": { "in": "a" },
+    "result": true
+  },
+  {
+    "comment": "Binary 'in' followed by angle-bracket template literal",
+    "expr": "\"b\" in <<b>>",
+    "result": true
+  }
+]

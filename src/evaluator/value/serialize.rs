@@ -9,6 +9,7 @@
 use std::io::Write;
 
 use super::Value;
+use crate::wtf8::decode_surrogate_at;
 use crate::Result;
 
 const QU: u8 = b'"';
@@ -134,41 +135,67 @@ impl<T: Formatter> Serializer<T> {
     }
 
     #[inline(never)]
-    fn write_string_complex(&mut self, string: &str, mut start: usize) {
-        self.write(&string.as_bytes()[..start]);
+    fn write_wtf8_complex(&mut self, bytes: &[u8], mut start: usize) {
+        if let Some(prefix) = bytes.get(..start) {
+            self.write(prefix);
+        }
 
-        for (index, ch) in string.bytes().enumerate().skip(start) {
-            let escape = ESCAPED[ch as usize];
-            if escape > 0 {
-                self.write(&string.as_bytes()[start..index]);
+        let mut skip_until = start;
+        for (index, &ch) in bytes.iter().enumerate().skip(start) {
+            if index < skip_until {
+                continue;
+            }
+            if ch == 0xED {
+                if let Some(surrogate) = decode_surrogate_at(bytes, index) {
+                    if let Some(chunk) = bytes.get(start..index) {
+                        self.write(chunk);
+                    }
+                    let _ = write!(self.output, "\\u{surrogate:04x}");
+                    skip_until = index + 3;
+                    start = skip_until;
+                    continue;
+                }
+            }
+            let escape = ESCAPED.get(usize::from(ch)).copied().unwrap_or(0);
+            if escape != 0 {
+                if let Some(chunk) = bytes.get(start..index) {
+                    self.write(chunk);
+                }
                 self.write(&[b'\\', escape]);
+                if escape == b'u' {
+                    let _ = write!(self.output, "{ch:04x}");
+                }
                 start = index + 1;
             }
-            if escape == b'u' {
-                write!(self.output, "{:04x}", ch).unwrap();
-            }
         }
-        self.write(&string.as_bytes()[start..]);
+        if let Some(tail) = bytes.get(start..) {
+            self.write(tail);
+        }
 
         self.write_char(b'"');
     }
 
-    #[inline(always)]
-    fn write_string(&mut self, string: &str) {
+    #[inline]
+    fn write_wtf8(&mut self, bytes: &[u8]) {
         self.write_char(b'"');
 
-        for (index, ch) in string.bytes().enumerate() {
-            if ESCAPED[ch as usize] > 0 {
-                self.write_string_complex(string, index);
+        for (index, &ch) in bytes.iter().enumerate() {
+            if ESCAPED.get(usize::from(ch)).copied().unwrap_or(0) != 0 || ch == 0xED {
+                self.write_wtf8_complex(bytes, index);
                 return;
             }
         }
 
-        self.write(string.as_bytes());
+        self.write(bytes);
         self.write_char(b'"');
     }
 
-    #[inline(always)]
+    #[inline]
+    fn write_string(&mut self, string: &str) {
+        self.write_wtf8(string.as_bytes());
+    }
+
+    #[inline]
     fn write_number(&mut self, number: f64) {
         if !number.is_finite() {
             self.write(b"null");
@@ -254,7 +281,7 @@ impl<T: Formatter> Serializer<T> {
         match value {
             Value::Undefined => {}
             Value::Null => self.write(b"null"),
-            Value::String(ref string) => self.write_string(string),
+            Value::String(ref string) => self.write_wtf8(string.as_bytes()),
             Value::Number(n) => {
                 if self.fail_on_invalid_numbers && !value.is_valid_number()? {
                     self.write(b"null");

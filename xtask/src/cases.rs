@@ -11,7 +11,7 @@ const METADATA: &[&str] = &[
     "comment",
     "description",
     "function",
-    "strictExpectedError",
+    "skipReason",
 ];
 const OUTCOMES: &[&str] = &["code", "error", "result", "result_re", "undefinedResult"];
 const INPUTS: &[&str] = &[
@@ -100,20 +100,6 @@ impl Case {
         Ok((full, inputs))
     }
 
-    pub fn expected(&self) -> Result<String> {
-        let (key, outcome) = OUTCOMES
-            .iter()
-            .find_map(|&key| self.0.get(key).map(|value| (key, value)))
-            .context("Missing expected outcome")?;
-        let value = serde_json::to_string(outcome)?;
-        Ok(match key {
-            "undefinedResult" => "undefined".into(),
-            "code" | "error" => format!("error {value}"),
-            "result_re" => format!("match {value}"),
-            _ => value,
-        })
-    }
-
     pub fn unsupported(&self) -> Option<String> {
         let unknown: Vec<_> = self
             .0
@@ -136,11 +122,9 @@ impl Case {
         None
     }
 
-    pub fn require_expected_error(&mut self) {
-        if self.0.contains_key("code") || self.0.contains_key("error") {
-            self.0
-                .insert("strictExpectedError".into(), Field::Json(Value::Bool(true)));
-        }
+    pub fn record_skip(&mut self, reason: String) {
+        self.0
+            .insert("skipReason".into(), Field::Json(Value::String(reason)));
     }
 }
 

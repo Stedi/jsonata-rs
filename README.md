@@ -107,7 +107,7 @@ There are several JSONata features which are not yet implemented:
 
 ## Tests
 
-The [JSONata test suite](tests/testsuite/TESTSUITE.md#sync-upstream-releases) syncs daily.
+A [daily workflow](tests/testsuite/TESTSUITE.md#sync-upstream-releases) opens or refreshes a PR for new JSONata test suite releases.
 
 Run the reference JSONata test suite with:
 

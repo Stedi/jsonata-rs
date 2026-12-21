@@ -1,0 +1,44 @@
+[
+    {
+        "description": "?? parses rhs with binding power 0 across and/or",
+        "expr": "[a ?? b and false, missing ?? f and true, a ?? false or true, missing ?? false or true]",
+        "data": {"a": 1, "b": 2, "f": false},
+        "result": [1, false, 1, true]
+    },
+    {
+        "description": "?? is right-associative with ?: and ??",
+        "expr": "[f ?? a ?: b, missing ?? f ?: b, a ?? b ?? 99, missing ?? missing ?? 99]",
+        "data": {"a": 1, "b": 2, "f": false},
+        "result": [false, 2, 1, 99]
+    },
+    {
+        "description": "?? parses rhs with binding power 0 across ternary, apply, concat, add, equality, and bind",
+        "expr": "[a ?? false ? 10 : 20, missing ?? false ? 10 : 20, a ?? b ~> $string(), missing ?? b ~> $string(), a ?? s & '!', missing ?? s & '!', a ?? b + 3, missing ?? b + 3, a ?? b = 3, ($x := 0; a ?? $x := 2; $x), ($x := 0; missing ?? $x := 2; $x)]",
+        "data": {"a": 1, "b": 2, "s": "hi"},
+        "result": [1, 20, 1, "2", 1, "hi!", 1, 5, 1, 0, 2]
+    },
+    {
+        "description": "?: parses rhs with binding power 0 across and/or",
+        "expr": "[a ?: b and false, f ?: true and false, a ?: false or true, f ?: false or true]",
+        "data": {"a": 1, "b": 2, "f": false},
+        "result": [1, false, 1, true]
+    },
+    {
+        "description": "?: is right-associative with ?: and ??",
+        "expr": "[a ?: f ?: b, f ?: z ?: b, a ?: f ?? b, f ?: missing ?? b]",
+        "data": {"a": 1, "b": 2, "f": false, "z": 0},
+        "result": [1, 2, 1, 2]
+    },
+    {
+        "description": "?: parses rhs with binding power 0 across ternary, apply, concat, add, equality, and bind",
+        "expr": "[a ?: false ? 10 : 20, f ?: true ? 10 : 20, a ?: b ~> $string(), f ?: b ~> $string(), a ?: s & '!', f ?: s & '!', a ?: b + 3, f ?: b + 3, a ?: b = 3, ($x := 0; a ?: $x := 2; $x), ($x := 0; f ?: $x := 2; $x)]",
+        "data": {"a": 1, "b": 2, "f": false, "s": "hi"},
+        "result": [1, 10, 1, "2", 1, "hi!", 1, 5, 1, 0, 2]
+    },
+    {
+        "description": "?? and ?: retain left binding power 40",
+        "expr": "[false and missing ?? true, true or missing ?? false, false and f ?: true, true or f ?: false, 1 + 2 ?? 9, 'a' & 'b' ?: 'c', a ~> $string() ?? 'x', ($x := missing ?? 5; $x), ($x := f ?: 5; $x)]",
+        "data": {"a": 1, "f": false},
+        "result": [false, true, false, true, 3, "ab", "1", 5, 5]
+    }
+]

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+branch=automation/sync-jsonata
+title="test: sync JSONata fixtures from $UPSTREAM_TAG"
+api="repos/$GITHUB_REPOSITORY"
+body="$RUNNER_TEMP/body.md"
+base=$(git rev-parse HEAD)
+git add -- tests/testsuite
+tree=$(git write-tree)
+
+# Reuse a matching commit, including after a failed attempt to open the PR.
+previous=$(git ls-remote --heads origin "refs/heads/$branch" | cut -f1)
+parents=(-f "parents[]=$base")
+if [[ -n "$previous" ]]; then
+  old_tree=$(gh api "$api/git/commits/$previous" --jq .tree.sha)
+  # Keep refreshes fast-forward only. A concurrent push will reject our update.
+  parents+=(-f "parents[]=$previous")
+fi
+
+if [[ "$tree" != "${old_tree:-}" ]]; then
+  uploaded=$(
+    git diff --cached --name-only --no-renames -z -- tests/testsuite |
+      while IFS= read -r -d '' path; do
+        jq -cn --arg path "$path" --rawfile content "$path" \
+          '{path: $path, mode: "100644", type: "blob", content: $content}'
+      done |
+      jq -s --arg base "$(git rev-parse 'HEAD^{tree}')" '{base_tree: $base, tree: .}' |
+      gh api "$api/git/trees" --input - --jq .sha
+  )
+  if [[ "$uploaded" != "$tree" ]]; then
+    echo "::error::GitHub's tree differs from the staged fixtures"
+    exit 1
+  fi
+
+  # Omitting the author and committer lets GitHub sign as the app.
+  commit=$(gh api "$api/git/commits" -f tree="$tree" "${parents[@]}" -f message="$title" \
+    --jq 'select(.verification.verified) | .sha')
+  if [[ -z "$commit" ]]; then
+    echo "::error::GitHub did not verify the fixture commit"
+    exit 1
+  fi
+  if [[ -n "$previous" ]]; then
+    gh api --method PATCH "$api/git/refs/heads/$branch" -f sha="$commit" --silent
+  else
+    gh api "$api/git/refs" -f ref="refs/heads/$branch" -f sha="$commit" --silent
+  fi
+fi
+
+pulls="$api/pulls"
+number=$(gh api --method GET "$pulls" -f head="$GITHUB_REPOSITORY_OWNER:$branch" \
+  -f base="$GITHUB_REF_NAME" -f state=open --jq '.[0].number // empty')
+if [[ -n "$number" ]]; then
+  url=$(gh api --method PATCH "$pulls/$number" -f title="$title" -F "body=@$body" --jq .html_url)
+else
+  url=$(gh api "$pulls" -f head="$branch" -f base="$GITHUB_REF_NAME" \
+    -f title="$title" -F "body=@$body" --jq .html_url)
+fi
+{
+  cat "$body"
+  echo
+  echo "[Pending merge]($url)"
+} >> "$GITHUB_STEP_SUMMARY"

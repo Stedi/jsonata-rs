@@ -9,7 +9,7 @@ use crate::datetime;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
-use crate::{Error, Result};
+use crate::{CodePoint, Error, Result, Wtf8Slice, Wtf8String};
 
 use super::frame::Frame;
 use super::value::serialize::{DumpFormatter, PrettyFormatter, Serializer};
@@ -299,16 +299,19 @@ pub fn fn_map<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
+    max_args!(context, args, 2);
+
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
     let func = args.get(1).copied().unwrap_or_else(Value::undefined);
+    assert_arg!(func.is_function(), context, 2);
 
     if arr.is_undefined() {
         return Ok(Value::undefined());
     }
 
     let arr = Value::wrap_in_array_if_needed(context.arena, arr, ArrayFlags::empty());
-
-    assert_arg!(func.is_function(), context, 2);
 
     let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::SEQUENCE);
 
@@ -332,16 +335,19 @@ pub fn fn_filter<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
+    max_args!(context, args, 2);
+
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
     let func = args.get(1).copied().unwrap_or_else(Value::undefined);
+    assert_arg!(func.is_function(), context, 2);
 
     if arr.is_undefined() {
         return Ok(Value::undefined());
     }
 
     let arr = Value::wrap_in_array_if_needed(context.arena, arr, ArrayFlags::empty());
-
-    assert_arg!(func.is_function(), context, 2);
 
     let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
 
@@ -384,6 +390,8 @@ pub fn fn_keys<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
+    max_args!(context, args, 1);
+
     let obj = if args.is_empty() {
         context.input.unwrap_wrapped()
     } else {
@@ -493,10 +501,11 @@ pub fn fn_substring_before<'a>(
     let (Value::String(text), separator) = arguments::string(&context, args, |a| a.text())? else {
         return Ok(Value::undefined());
     };
-    let (before, _) = text
-        .split_once(separator.unwrap_or("undefined"))
-        .unwrap_or((text, text));
-    Ok(Value::string(context.arena, before))
+    let slice = text.as_wtf8();
+    let (before, _) = slice
+        .split_once_wtf8(separator.unwrap_or(Wtf8Slice::from_str("undefined")))
+        .unwrap_or((slice, slice));
+    Ok(Value::string_wtf8(context.arena, before))
 }
 
 pub fn fn_substring_after<'a>(
@@ -506,10 +515,11 @@ pub fn fn_substring_after<'a>(
     let (Value::String(text), separator) = arguments::string(&context, args, |a| a.text())? else {
         return Ok(Value::undefined());
     };
-    let (_, after) = text
-        .split_once(separator.unwrap_or("undefined"))
-        .unwrap_or((text, text));
-    Ok(Value::string(context.arena, after))
+    let slice = text.as_wtf8();
+    let (_, after) = slice
+        .split_once_wtf8(separator.unwrap_or(Wtf8Slice::from_str("undefined")))
+        .unwrap_or((slice, slice));
+    Ok(Value::string_wtf8(context.arena, after))
 }
 
 pub fn fn_not<'a>(
@@ -532,7 +542,20 @@ pub fn fn_lowercase<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    Ok(Value::string(context.arena, &text.to_lowercase()))
+    if let Some(valid) = text.as_str() {
+        return Ok(Value::string(context.arena, &valid.to_lowercase()));
+    }
+    let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
+    for cp in text.code_points() {
+        if let Some(ch) = cp.to_char() {
+            for lower in ch.to_lowercase() {
+                out.push_char(lower);
+            }
+        } else {
+            out.push_code_point(cp);
+        }
+    }
+    Ok(context.arena.alloc(Value::String(out)))
 }
 
 #[expect(
@@ -570,7 +593,20 @@ pub fn fn_uppercase<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    Ok(Value::string(context.arena, &text.to_uppercase()))
+    if let Some(valid) = text.as_str() {
+        return Ok(Value::string(context.arena, &valid.to_uppercase()));
+    }
+    let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
+    for cp in text.code_points() {
+        if let Some(ch) = cp.to_char() {
+            for upper in ch.to_uppercase() {
+                out.push_char(upper);
+            }
+        } else {
+            out.push_code_point(cp);
+        }
+    }
+    Ok(context.arena.alloc(Value::String(out)))
 }
 
 pub fn fn_trim<'a>(
@@ -580,22 +616,40 @@ pub fn fn_trim<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    let mut words = text.split_whitespace();
-    let trimmed = match words.next() {
-        None => String::new(),
-        Some(first_word) => {
-            // estimate lower bound of capacity needed
-            let (lower, _) = words.size_hint();
-            let mut result = String::with_capacity(lower);
-            result.push_str(first_word);
-            for word in words {
-                result.push(' ');
-                result.push_str(word);
+    if let Some(valid) = text.as_str() {
+        let mut words = valid.split_whitespace();
+        let trimmed = match words.next() {
+            None => String::new(),
+            Some(first_word) => {
+                // estimate lower bound of capacity needed
+                let (lower, _) = words.size_hint();
+                let mut result = String::with_capacity(lower);
+                result.push_str(first_word);
+                for word in words {
+                    result.push(' ');
+                    result.push_str(word);
+                }
+                result
             }
-            result
+        };
+        return Ok(Value::string(context.arena, &trimmed));
+    }
+    let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
+    let mut pending_space = false;
+    for cp in text.code_points() {
+        if cp.to_char().is_some_and(char::is_whitespace) {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push_char(' ');
+                pending_space = false;
+            }
+            out.push_code_point(cp);
         }
-    };
-    Ok(Value::string(context.arena, &trimmed))
+    }
+    Ok(context.arena.alloc(Value::String(out)))
 }
 
 pub fn fn_substring<'a>(
@@ -610,7 +664,7 @@ pub fn fn_substring<'a>(
     let Some(start) = start else {
         return Ok(Value::string(context.arena, ""));
     };
-    let count = text.chars().count();
+    let count = text.code_point_count();
     let start = start.max(-(count as f64));
     // JSONata calculates the end before truncating the two slice indices.
     let end = if let Some(length) = length {
@@ -636,19 +690,23 @@ pub fn fn_substring<'a>(
         return Ok(Value::string(context.arena, ""));
     }
 
-    let Some((begin, _)) = text.char_indices().nth(start) else {
+    let slice = text.as_wtf8();
+    let Some((begin, _)) = slice.code_point_indices().nth(start) else {
         return Ok(Value::string(context.arena, ""));
     };
-    let suffix = &text[begin..];
+    let Some(suffix) = slice.slice(begin..slice.len()) else {
+        return Ok(Value::string(context.arena, ""));
+    };
     let substring = if end >= count {
         suffix
     } else {
         suffix
-            .char_indices()
+            .code_point_indices()
             .nth(end - start)
-            .map_or(suffix, |(i, _)| &suffix[..i])
+            .and_then(|(i, _)| suffix.slice(0..i))
+            .unwrap_or(suffix)
     };
-    Ok(Value::string(context.arena, substring))
+    Ok(Value::string_wtf8(context.arena, substring))
 }
 
 pub fn fn_contains<'a>(
@@ -662,8 +720,10 @@ pub fn fn_contains<'a>(
     };
     Ok(Value::bool(match pattern {
         Pattern::Undefined => return Ok(Value::undefined()),
-        Pattern::Text(token) => text.contains(token),
-        Pattern::Matcher(matcher) => matcher.contains(&context, text_input, text)?,
+        Pattern::Text(token) => text.as_wtf8().contains_wtf8(token),
+        Pattern::Matcher(matcher) => {
+            matcher.contains(&context, text_input, &text.to_string_lossy())?
+        }
     }))
 }
 
@@ -679,32 +739,29 @@ pub fn fn_replace<'a>(
         return Ok(Value::undefined());
     };
     let limit_value = limit.map(|n| n.ceil() as usize);
-    let str_value = text.as_str();
     match pattern {
         Pattern::Undefined => Ok(Value::undefined()),
-        Pattern::Text("") => Err(Error::D3010EmptyPattern(context.char_index)),
+        Pattern::Text(p) if p.is_empty() => Err(Error::D3010EmptyPattern(context.char_index)),
         _ if limit.is_some_and(|n| n < 0.0) => Err(Error::D3011NegativeLimit(context.char_index)),
         Pattern::Matcher(matcher) => matcher.replace(
             &context,
             text_input,
-            str_value,
+            &text.to_string_lossy(),
             replacement_value,
             limit_value,
         ),
         Pattern::Text(pattern) => {
+            let slice = text.as_wtf8();
             let replacement = match replacement_value {
-                Value::String(s) => s.as_str(),
-                Value::Undefined => "undefined",
-                _ if limit_value == Some(0) || !str_value.contains(pattern) => {
+                Value::String(s) => s.as_wtf8(),
+                Value::Undefined => Wtf8Slice::from_str("undefined"),
+                _ if limit_value == Some(0) || !slice.contains_wtf8(pattern) => {
                     return Ok(text_input)
                 }
                 _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
             };
-            let result = match limit_value {
-                Some(limit) => str_value.replacen(pattern, replacement, limit),
-                None => str_value.replace(pattern, replacement),
-            };
-            Ok(Value::string(context.arena, &result))
+            let result = slice.replace_wtf8(pattern, replacement, limit_value);
+            Ok(Value::string_wtf8(context.arena, result.as_wtf8()))
         }
     }
 }
@@ -719,78 +776,65 @@ pub fn fn_split<'a>(
         return Ok(Value::undefined());
     };
     let negative = limit.is_some_and(|n| n < 0.0);
-    let str_value = text.as_str();
-    let substrings: Vec<String> = match separator {
-        Pattern::Undefined => return Ok(Value::undefined()),
-        _ if negative => return Err(Error::D3020NegativeLimit(context.char_index)),
-        Pattern::Matcher(matcher) => matcher.split(
-            &context,
-            text_input,
-            str_value,
-            limit.map(|n| n.ceil() as usize),
-        )?,
-        Pattern::Text("") => str_value
-            .chars()
-            .take(limit.map_or(usize::MAX, |n| n as usize))
-            .map(|c| c.to_string())
-            .collect(),
-        Pattern::Text(separator) => str_value
-            .split(separator)
-            .take(limit.map_or(usize::MAX, |n| n as usize))
-            .map(str::to_owned)
-            .collect(),
-    };
-
-    let result = Value::array_with_capacity(context.arena, substrings.len(), ArrayFlags::empty());
-    for substring in &substrings {
-        result.push(Value::string(context.arena, substring));
+    match separator {
+        Pattern::Undefined => Ok(Value::undefined()),
+        _ if negative => Err(Error::D3020NegativeLimit(context.char_index)),
+        Pattern::Matcher(matcher) => {
+            let substrings = matcher.split(
+                &context,
+                text_input,
+                &text.to_string_lossy(),
+                limit.map(|n| n.ceil() as usize),
+            )?;
+            let result =
+                Value::array_with_capacity(context.arena, substrings.len(), ArrayFlags::empty());
+            for substring in &substrings {
+                result.push(Value::string(context.arena, substring));
+            }
+            Ok(result)
+        }
+        Pattern::Text(separator) => {
+            let parts = text
+                .as_wtf8()
+                .split_wtf8(separator, limit.map(|n| n as usize));
+            let result =
+                Value::array_with_capacity(context.arena, parts.len(), ArrayFlags::empty());
+            for part in parts {
+                result.push(Value::string_wtf8(context.arena, part));
+            }
+            Ok(result)
+        }
     }
-    Ok(result)
 }
 
 pub fn fn_abs<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arg.is_undefined() {
+    let Some(n) = arguments::unary_number(&context, args)? else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(arg.is_number(), context, 1);
-
-    Ok(Value::number(context.arena, arg.as_f64().abs()))
+    };
+    Ok(Value::number(context.arena, n.abs()))
 }
 
 pub fn fn_floor<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arg.is_undefined() {
+    let Some(n) = arguments::unary_number(&context, args)? else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(arg.is_number(), context, 1);
-
-    Ok(Value::number(context.arena, arg.as_f64().floor()))
+    };
+    Ok(Value::number(context.arena, n.floor()))
 }
 
 pub fn fn_ceil<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arg.is_undefined() {
+    let Some(n) = arguments::unary_number(&context, args)? else {
         return Ok(Value::undefined());
-    }
-
-    assert_arg!(arg.is_number(), context, 1);
-
-    Ok(Value::number(context.arena, arg.as_f64().ceil()))
+    };
+    Ok(Value::number(context.arena, n.ceil()))
 }
 
 pub fn fn_lookup_internal<'a>(arena: &'a Bump, input: &'a Value<'a>, key: &str) -> &'a Value<'a> {
@@ -820,16 +864,14 @@ pub fn fn_lookup<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let (input, key) = match args {
-        [input, key] => (*input, *key),
-        [] => bad_arg!(context, 1),
-        _ => bad_arg!(context, 2),
-    };
-    if key.is_undefined() {
+    let (input, Some(key)) = arguments::lookup(&context, args)? else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(key.is_string(), context, 2);
-    Ok(fn_lookup_internal(context.arena, input, &key.as_str()))
+    };
+    Ok(fn_lookup_internal(
+        context.arena,
+        input,
+        &key.to_string_lossy(),
+    ))
 }
 
 pub fn fn_count<'a>(
@@ -947,9 +989,9 @@ pub fn fn_number<'a>(
         Value::Number(..) => Ok(arg),
         Value::Bool(true) => Ok(Value::number(context.arena, 1)),
         Value::Bool(false) => Ok(Value::number(context.arena, 0)),
-        Value::String(s) => match s.parse::<f64>() {
-            Ok(number) if number.is_finite() => Ok(Value::number(context.arena, number)),
-            _ => Err(Error::D3030NonNumericCast(
+        Value::String(s) => match s.as_str().and_then(parse_number_string) {
+            Some(result) => Ok(Value::number(context.arena, result)),
+            None => Err(Error::D3030NonNumericCast(
                 context.char_index,
                 arg.to_string(),
             )),
@@ -961,6 +1003,51 @@ pub fn fn_number<'a>(
         )),
         _ => bad_arg!(context, 1),
     }
+}
+
+fn parse_number_string(s: &str) -> Option<f64> {
+    let number = match s.split_at_checked(2) {
+        Some(("0x" | "0X", digits)) => parse_prefixed_integer(digits, 16)?,
+        Some(("0o" | "0O", digits)) => parse_prefixed_integer(digits, 8)?,
+        Some(("0b" | "0B", digits)) => parse_prefixed_integer(digits, 2)?,
+        _ => {
+            // Rust also accepts a leading plus and missing digits on either
+            // side of a decimal point. Let it validate the rest, including exponents.
+            let starts_with_digit =
+                |part: &str| part.as_bytes().first().is_some_and(u8::is_ascii_digit);
+            if !starts_with_digit(s.strip_prefix('-').unwrap_or(s))
+                || s.split_once('.')
+                    .is_some_and(|(_, fraction)| !starts_with_digit(fraction))
+            {
+                return None;
+            }
+            s.parse().ok()?
+        }
+    };
+    number.is_finite().then_some(number)
+}
+
+fn parse_prefixed_integer(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() {
+        return None;
+    }
+
+    let bits = radix.ilog2() as i32;
+    let (mut n, mut scale) = (0u128, 0i32);
+    for c in digits.chars() {
+        let digit = u128::from(c.to_digit(radix)?);
+        if n >> (128 - bits) == 0 {
+            n = (n << bits) + digit;
+        } else {
+            // Keep a sticky low bit so the cast can distinguish an exact
+            // halfway value from one with nonzero digits beyond the u128.
+            scale = scale.saturating_add(bits);
+            if digit != 0 {
+                n |= 1;
+            }
+        }
+    }
+    Some(n as f64 * 2f64.powi(scale))
 }
 
 pub fn fn_random<'a>(
@@ -1014,18 +1101,18 @@ pub fn from_millis<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 3);
-    let millis = args.first().copied().unwrap_or(context.input);
-    if millis.is_undefined() {
+    let (millis, (picture, timezone)) = arguments::number(&context, args, |a| {
+        Ok((a.optional_text()?, a.optional_text()?))
+    })?;
+    let Value::Number(millis) = millis else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(millis.is_number(), context, 1);
-    let picture = optional_string_arg!(context, args, 2);
-    let offset = match optional_string_arg!(context, args, 3) {
-        Some(zone) => datetime::parse_timezone_offset(&zone),
+    };
+    let offset = match timezone {
+        Some(zone) => datetime::parse_timezone_offset(&zone.to_string_lossy()),
         None => Some(0),
     };
-    let formatted = datetime::format_date(millis.as_f64(), picture.as_deref(), offset)?;
+    let picture = picture.map(|p| p.to_string_lossy());
+    let formatted = datetime::format_date(*millis, picture.as_deref(), offset)?;
     Ok(Value::string(context.arena, &formatted))
 }
 
@@ -1061,14 +1148,12 @@ pub fn to_millis<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-    let timestamp = args.first().copied().unwrap_or(context.input);
-    if timestamp.is_undefined() {
+    let (timestamp, picture) = arguments::string(&context, args, |a| a.optional_text())?;
+    let Value::String(timestamp) = timestamp else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(timestamp.is_string(), context, 1);
-    let picture = optional_string_arg!(context, args, 2);
-    match datetime::to_millis(&timestamp.as_str(), picture.as_deref())? {
+    };
+    let picture = picture.map(|p| p.to_string_lossy());
+    match datetime::to_millis(&timestamp.to_string_lossy(), picture.as_deref())? {
         Some(millis) => Ok(Value::number(context.arena, millis as f64)),
         None => Ok(Value::undefined()),
     }
@@ -1173,19 +1258,24 @@ pub fn fn_assert<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let condition = args.first().copied().unwrap_or_else(Value::undefined);
-    let message = args.get(1).copied().unwrap_or_else(Value::undefined);
+    let Some(&condition) = args.first() else {
+        bad_arg!(context, 1);
+    };
+    assert_arg!(condition.is_bool() || condition.is_undefined(), context, 1);
+    let message = optional_string_arg!(context, args, 2);
+    if args.len() > 2 {
+        bad_arg!(context, 3);
+    }
 
-    assert_arg!(condition.is_bool(), context, 1);
-
-    if let Value::Bool(false) = condition {
-        Err(Error::D3141Assert(if message.is_string() {
-            message.as_str().to_string()
-        } else {
-            "$assert() statement failed".to_string()
-        }))
-    } else {
+    if let Value::Bool(true) = condition {
         Ok(Value::undefined())
+    } else {
+        Err(Error::D3141Assert(
+            message
+                .as_deref()
+                .unwrap_or("$assert() statement failed")
+                .to_string(),
+        ))
     }
 }
 
@@ -1193,15 +1283,17 @@ pub fn fn_error<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    let message = args.first().copied().unwrap_or_else(Value::undefined);
+    if args.len() > 1 {
+        bad_arg!(context, 2);
+    }
+    let message = optional_string_arg!(context, args, 1);
 
-    assert_arg!(message.is_undefined() || message.is_string(), context, 1);
-
-    Err(Error::D3137Error(if message.is_string() {
-        message.as_str().to_string()
-    } else {
-        "$error() function evaluated".to_string()
-    }))
+    Err(Error::D3137Error(
+        message
+            .as_deref()
+            .unwrap_or("$error() function evaluated")
+            .to_string(),
+    ))
 }
 
 pub fn fn_length<'a>(
@@ -1211,23 +1303,17 @@ pub fn fn_length<'a>(
     let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
     };
-    Ok(Value::number(context.arena, text.chars().count() as f64))
+    Ok(Value::number(context.arena, text.code_point_count() as f64))
 }
 
 pub fn fn_sqrt<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg1 = args.first().copied().unwrap_or_else(Value::undefined);
-
-    if arg1.is_undefined() {
+    let Some(n) = arguments::unary_number(&context, args)? else {
         return Ok(Value::undefined());
-    }
+    };
 
-    assert_arg!(arg1.is_number(), context, 1);
-
-    let n = arg1.as_f64();
     if n.is_sign_negative() {
         Err(Error::D3060SqrtNegative(context.char_index, n.to_string()))
     } else {
@@ -1239,19 +1325,20 @@ pub fn fn_power<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-
-    let number = args.first().copied().unwrap_or_else(Value::undefined);
-    let exp = args.get(1).copied().unwrap_or_else(Value::undefined);
-
-    if number.is_undefined() {
+    let (input, exp) = arguments::number(&context, args, |a| a.number())?;
+    let Value::Number(number) = input else {
         return Ok(Value::undefined());
-    }
+    };
 
-    assert_arg!(number.is_number(), context, 1);
-    assert_arg!(exp.is_number(), context, 2);
+    let Some(exp) = exp else {
+        return Err(Error::D3061PowUnrepresentable(
+            context.char_index,
+            number.to_string(),
+            "undefined".to_string(),
+        ));
+    };
 
-    let result = number.as_f64().powf(exp.as_f64());
+    let result = number.powf(exp);
 
     if !result.is_finite() {
         Err(Error::D3061PowUnrepresentable(
@@ -1292,7 +1379,9 @@ pub fn fn_distinct<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arr = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&arr) = args.first() else {
+        bad_arg!(context, 1);
+    };
     if !arr.is_array() || arr.len() <= 1 {
         return Ok(arr);
     }
@@ -1320,7 +1409,7 @@ pub fn fn_join<'a>(
     }
     assert_array_of_type!(strings.is_array(), context, 1, "string");
 
-    let mut result = String::with_capacity(1024);
+    let mut result = Wtf8String::with_capacity_in(1024, context.arena);
     for (index, member) in strings.members().enumerate() {
         let Value::String(text) = member else {
             return Err(Error::T0412ArgumentMustBeArrayOfType(
@@ -1331,11 +1420,11 @@ pub fn fn_join<'a>(
             ));
         };
         if index > 0 {
-            result.push_str(separator);
+            result.push_wtf8(separator);
         }
-        result.push_str(text);
+        result.push_wtf8(text.as_wtf8());
     }
-    Ok(Value::string(context.arena, &result))
+    Ok(context.arena.alloc(Value::String(result)))
 }
 
 pub fn fn_sort<'a, 'e>(
@@ -1495,23 +1584,21 @@ pub fn fn_round<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-    let number = &args[0];
-    if number.is_undefined() {
+    let (input, precision) = arguments::number(&context, args, |a| a.optional_number())?;
+    let Value::Number(number) = input else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(number.is_number(), context, 1);
-
-    let precision = if let Some(precision) = args.get(1) {
-        assert_arg!(precision.is_integer(), context, 2);
-        precision.as_isize()
-    } else {
-        0
     };
 
-    let num = multiply_by_pow10(number.as_f64(), precision)?;
-    let num = num.round_ties_even();
-    let num = multiply_by_pow10(num, -precision)?;
+    let num = match precision {
+        None => number.round_ties_even(),
+        Some(p) if p.fract() != 0.0 => f64::NAN,
+        Some(p) => {
+            let pow = p.clamp(-1000.0, 1000.0) as i32;
+            let shifted = multiply_by_pow10(*number, pow);
+            multiply_by_pow10(shifted.round_ties_even(), -pow)
+        }
+    };
+    let num = if num == 0.0 { 0.0 } else { num };
 
     Ok(Value::number(context.arena, num))
 }
@@ -1568,13 +1655,19 @@ pub fn fn_reduce<'a>(
     Ok(accumulator)
 }
 
-// We need to do this multiplication by powers of 10 in a string to avoid
-// floating point precision errors which will affect the rounding algorithm
-fn multiply_by_pow10(num: f64, pow: isize) -> Result<f64> {
-    let num_str = format!("{}e{}", num, pow);
-    num_str
+// Shift the decimal point in base-10 scientific notation to avoid binary
+// floating-point rounding drift before round-ties-even.
+fn multiply_by_pow10(num: f64, pow: i32) -> f64 {
+    let formatted = format!("{num:e}");
+    let Some((mantissa, exp_str)) = formatted.split_once('e') else {
+        return f64::NAN;
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return f64::NAN;
+    };
+    format!("{mantissa}e{}", exp + pow)
         .parse::<f64>()
-        .map_err(|e| Error::D3137Error(e.to_string()))
+        .unwrap_or(f64::NAN)
 }
 
 pub fn fn_pad<'a>(
@@ -1587,7 +1680,7 @@ pub fn fn_pad<'a>(
         return Ok(Value::undefined());
     };
     let width = width.unwrap_or_default().trunc();
-    let pad_length = width.abs() - str_to_pad.chars().count() as f64;
+    let pad_length = width.abs() - str_to_pad.code_point_count() as f64;
     if pad_length <= 0.0 {
         return Ok(str_value);
     }
@@ -1596,20 +1689,25 @@ pub fn fn_pad<'a>(
         return Err(Error::D2016PaddingTooLong(context.char_index, pad_length));
     }
 
-    let pad_char = pad_char.filter(|c| !c.is_empty()).unwrap_or(" ");
-    let padding = pad_char
-        .chars()
-        .cycle()
-        .take(pad_length as usize)
-        .collect::<String>();
-
-    let result = if width > 0.0 {
-        format!("{}{}", str_to_pad, padding)
+    let pad_char = pad_char
+        .filter(|c| !c.is_empty())
+        .unwrap_or(Wtf8Slice::from_str(" "));
+    let pad_count = pad_length as usize;
+    let mut result =
+        Wtf8String::with_capacity_in(str_to_pad.len().saturating_add(pad_count), context.arena);
+    if width.is_sign_positive() {
+        result.push_wtf8(str_to_pad.as_wtf8());
+        for cp in pad_char.code_points().cycle().take(pad_count) {
+            result.push_code_point(cp);
+        }
     } else {
-        format!("{}{}", padding, str_to_pad)
-    };
+        for cp in pad_char.code_points().cycle().take(pad_count) {
+            result.push_code_point(cp);
+        }
+        result.push_wtf8(str_to_pad.as_wtf8());
+    }
 
-    Ok(Value::string(context.arena, &result))
+    Ok(context.arena.alloc(Value::String(result)))
 }
 
 pub fn fn_match<'a>(
@@ -1624,7 +1722,12 @@ pub fn fn_match<'a>(
     if limit.is_some_and(|n| n < 0.0) {
         return Err(Error::D3040NegativeLimit(context.char_index));
     }
-    matcher.find_matches(&context, text_input, text, limit.map(|n| n.ceil() as usize))
+    matcher.find_matches(
+        &context,
+        text_input,
+        &text.to_string_lossy(),
+        limit.map(|n| n.ceil() as usize),
+    )
 }
 
 #[expect(
@@ -1637,11 +1740,15 @@ pub fn fn_eval<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 2);
 
-    let expr = args.first().copied().unwrap_or_else(Value::undefined);
+    let Some(&expr) = args.first() else {
+        bad_arg!(context, 1);
+    };
     if expr.is_undefined() {
         return Ok(Value::undefined());
     }
-    assert_arg!(expr.is_string(), context, 1);
+    let Value::String(expr_str) = expr else {
+        bad_arg!(context, 1);
+    };
 
     let focus = args
         .get(1)
@@ -1658,7 +1765,7 @@ pub fn fn_eval<'a>(
         focus
     };
 
-    let ast = crate::parser::parse(&expr.as_str())
+    let ast = crate::parser::parse(&expr_str.to_escaped_utf8())
         .map_err(|err| Error::D3120EvalSyntaxError(context.char_index, err.to_string()))?;
 
     context
@@ -1802,29 +1909,19 @@ pub fn fn_format_base<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-
-    let value = args.first().copied().unwrap_or_else(Value::undefined);
-    if value.is_undefined() {
+    let (value, radix) = arguments::number(&context, args, |a| a.optional_number())?;
+    let Value::Number(value) = value else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(value.is_number(), context, 1);
-
-    let radix = match args.get(1).copied() {
-        None => 10.0,
-        Some(r) if r.is_undefined() => 10.0,
-        Some(r) => {
-            assert_arg!(r.is_number(), context, 2);
-            r.as_f64().round_ties_even()
-        }
     };
+
+    let radix = radix.map_or(10.0, f64::round_ties_even);
 
     if !(2.0..=36.0).contains(&radix) {
         return Err(Error::D3100InvalidRadix(context.char_index, radix));
     }
 
     let radix_u = radix as u32;
-    let rounded = value.as_f64().round_ties_even();
+    let rounded = value.round_ties_even();
     if !rounded.is_finite() {
         return Err(Error::D3001StringNotFinite(context.char_index));
     }
@@ -1868,33 +1965,17 @@ pub fn fn_sift<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 2);
-
-    let (obj, func) = match args {
-        [func] => {
-            let obj_arg = if context.input.has_flags(ArrayFlags::WRAPPED) {
-                context.input.get_member(0)
-            } else {
-                context.input
-            };
-            (obj_arg, *func)
-        }
-        [obj, func] => (*obj, *func),
-        _ => {
-            return Err(Error::T0410ArgumentNotValid(
-                context.char_index,
-                1,
-                context.name.to_string(),
-            ))
-        }
-    };
-
+    let (obj, func) = arguments::sift(&context, args)?;
     if obj.is_undefined() {
         return Ok(Value::undefined());
     }
 
-    assert_arg!(obj.is_object(), context, 1);
-    assert_arg!(func.is_function(), context, 2);
+    let Some(func) = func else {
+        if obj.entries().len() == 0 {
+            return Ok(Value::undefined());
+        }
+        bad_arg!(context, 2);
+    };
 
     let result = Value::object(context.arena);
     let max_params = func.arity().min(3);
@@ -1947,18 +2028,10 @@ pub fn fn_clone<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg = if let Some(&arg) = args.first() {
-        arg
-    } else if context.input.has_flags(ArrayFlags::WRAPPED) {
-        context.input.get_member(0)
-    } else {
-        context.input
-    };
+    let arg = arguments::clone(&context, args)?;
     if arg.is_undefined() {
         return Ok(Value::undefined());
     }
-    assert_arg!(arg.is_object() || arg.is_array(), context, 1);
     Ok(deep_clone_value(context.arena, arg))
 }
 
@@ -1983,22 +2056,22 @@ fn is_uri_reserved(b: u8) -> bool {
 }
 
 fn encode_uri_impl(
-    input: &str,
+    input: Wtf8Slice<'_>,
     encode_component: bool,
     char_index: usize,
     func_name: &str,
 ) -> Result<String> {
-    if input.contains(char::REPLACEMENT_CHARACTER) {
+    let Some(valid_utf8) = input.as_str() else {
         return Err(Error::D3140MalformedUrl(
             char_index,
             func_name.to_string(),
-            input.to_string(),
+            input.to_string_lossy().into_owned(),
         ));
-    }
+    };
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(valid_utf8.len());
     let mut buf = [0u8; 4];
-    for ch in input.chars() {
+    for ch in valid_utf8.chars() {
         if ch.is_ascii() && is_uri_unescaped(ch as u8, encode_component) {
             out.push(ch);
         } else {
@@ -2018,39 +2091,45 @@ fn encode_uri_impl(
     Ok(out)
 }
 
-fn next_hex_byte(chars: &mut std::str::Chars<'_>) -> Option<(u8, char, char)> {
-    let c1 = chars.next()?;
-    let c2 = chars.next()?;
+fn next_hex_byte(code_points: &mut crate::wtf8::CodePoints<'_>) -> Option<(u8, char, char)> {
+    let c1 = code_points.next()?.to_char()?;
+    let c2 = code_points.next()?.to_char()?;
     let hi = u8::try_from(c1.to_digit(16)?).ok()?;
     let lo = u8::try_from(c2.to_digit(16)?).ok()?;
     Some(((hi << 4) + lo, c1, c2))
 }
 
-fn decode_uri_impl(
-    input: &str,
+fn decode_uri_impl<'a>(
+    arena: &'a Bump,
+    input: Wtf8Slice<'_>,
     decode_component: bool,
     char_index: usize,
     func_name: &str,
-) -> Result<String> {
-    let malformed =
-        || Error::D3140MalformedUrl(char_index, func_name.to_string(), input.to_string());
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars();
+) -> Result<Wtf8String<'a>> {
+    let malformed = || {
+        Error::D3140MalformedUrl(
+            char_index,
+            func_name.to_string(),
+            input.to_string_lossy().into_owned(),
+        )
+    };
+    let mut out = Wtf8String::with_capacity_in(input.len(), arena);
+    let mut code_points = input.code_points();
 
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
+    while let Some(cp) = code_points.next() {
+        if cp != CodePoint::from_char('%') {
+            out.push_code_point(cp);
             continue;
         }
 
-        let (first, c1, c2) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+        let (first, c1, c2) = next_hex_byte(&mut code_points).ok_or_else(malformed)?;
         if first < 0x80 {
             if !decode_component && is_uri_reserved(first) {
-                out.push('%');
-                out.push(c1);
-                out.push(c2);
+                out.push_char('%');
+                out.push_char(c1);
+                out.push_char(c2);
             } else {
-                out.push(char::from(first));
+                out.push_char(char::from(first));
             }
             continue;
         }
@@ -2065,10 +2144,10 @@ fn decode_uri_impl(
         let mut utf8_buf = [0u8; 4];
         utf8_buf[0] = first;
         for slot in utf8_buf.get_mut(1..seq_len).ok_or_else(malformed)? {
-            if chars.next() != Some('%') {
+            if code_points.next() != Some(CodePoint::from_char('%')) {
                 return Err(malformed());
             }
-            let (cont, _, _) = next_hex_byte(&mut chars).ok_or_else(malformed)?;
+            let (cont, _, _) = next_hex_byte(&mut code_points).ok_or_else(malformed)?;
             *slot = cont;
         }
 
@@ -2088,13 +2167,10 @@ pub fn fn_encode_url<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if arg.is_undefined() {
+    let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(arg.is_string(), context, 1);
-    let encoded = encode_uri_impl(&arg.as_str(), false, context.char_index, "encodeUrl")?;
+    };
+    let encoded = encode_uri_impl(text, false, context.char_index, "encodeUrl")?;
     Ok(Value::string(context.arena, &encoded))
 }
 
@@ -2106,18 +2182,10 @@ pub fn fn_encode_url_component<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if arg.is_undefined() {
+    let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(arg.is_string(), context, 1);
-    let encoded = encode_uri_impl(
-        &arg.as_str(),
-        true,
-        context.char_index,
-        "encodeUrlComponent",
-    )?;
+    };
+    let encoded = encode_uri_impl(text, true, context.char_index, "encodeUrlComponent")?;
     Ok(Value::string(context.arena, &encoded))
 }
 
@@ -2129,14 +2197,11 @@ pub fn fn_decode_url<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if arg.is_undefined() {
+    let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(arg.is_string(), context, 1);
-    let decoded = decode_uri_impl(&arg.as_str(), false, context.char_index, "decodeUrl")?;
-    Ok(Value::string(context.arena, &decoded))
+    };
+    let decoded = decode_uri_impl(context.arena, text, false, context.char_index, "decodeUrl")?;
+    Ok(context.arena.alloc(Value::String(decoded)))
 }
 
 #[expect(
@@ -2147,19 +2212,17 @@ pub fn fn_decode_url_component<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
 ) -> Result<&'a Value<'a>> {
-    max_args!(context, args, 1);
-    let arg = args.first().copied().unwrap_or_else(Value::undefined);
-    if arg.is_undefined() {
+    let Some(text) = arguments::unary(&context, args)? else {
         return Ok(Value::undefined());
-    }
-    assert_arg!(arg.is_string(), context, 1);
+    };
     let decoded = decode_uri_impl(
-        &arg.as_str(),
+        context.arena,
+        text,
         true,
         context.char_index,
         "decodeUrlComponent",
     )?;
-    Ok(Value::string(context.arena, &decoded))
+    Ok(context.arena.alloc(Value::String(decoded)))
 }
 
 #[cfg(test)]
@@ -2436,7 +2499,7 @@ mod tests {
         ));
         assert!(matches!(
             eval_err(r#"$lookup({"a": 1}, "a", "extra")"#, Some("{}")),
-            Error::T0410ArgumentNotValid(_, 2, _)
+            Error::T0410ArgumentNotValid(_, 3, _)
         ));
         assert!(matches!(
             eval_err("$lookup(missing, 123)", Some("{}")),
@@ -2662,5 +2725,265 @@ mod url_sift_clone_tests {
             .evaluate(None, None)
             .unwrap_err();
         assert!(matches!(err, Error::D3050SecondArguement(_)));
+    }
+
+    #[test]
+    fn round_handles_context_missing_precision_overflow_and_neg_zero() {
+        let arena = Bump::new();
+        let eval = |expr: &str, data: Option<&str>| {
+            JsonAta::new(expr, &arena).unwrap().evaluate(data, None)
+        };
+
+        assert_eq!(eval("$round()", Some("3.7")).unwrap().as_f64(), 4.0);
+        assert!(eval("$round()", None).unwrap().is_undefined());
+        assert!(matches!(
+            eval("$round()", Some("{}")),
+            Err(Error::T0411IncompatibleContext(_, 1, _))
+        ));
+        assert_eq!(
+            eval("x.$round()", Some(r#"{"x": 3.74}"#)).unwrap().as_f64(),
+            4.0
+        );
+        assert_eq!(
+            eval("x.$round(1)", Some(r#"{"x": 3.74}"#))
+                .unwrap()
+                .as_f64(),
+            1.0
+        );
+        assert_eq!(
+            eval("$round(1.2345, missing)", Some("{}"))
+                .unwrap()
+                .as_f64(),
+            1.0
+        );
+        assert!(matches!(
+            eval(r#"$round(missing, "bad")"#, Some("{}")),
+            Err(Error::T0410ArgumentNotValid(_, 2, _))
+        ));
+        assert!(matches!(
+            eval("$round(1.23, 1, 2)", Some("{}")),
+            Err(Error::T0410ArgumentNotValid(_, 3, _))
+        ));
+
+        // Non-negative zero normalization (no -0.0)
+        let neg_zero = eval("$round(-0.1, 0)", None).unwrap().as_f64();
+        assert_eq!(neg_zero, 0.0);
+        assert!(!neg_zero.is_sign_negative());
+        let neg_zero_no_prec = eval("$round(-0.1)", None).unwrap().as_f64();
+        assert_eq!(neg_zero_no_prec, 0.0);
+        assert!(!neg_zero_no_prec.is_sign_negative());
+        let neg_zero_scaled = eval("$round(-0.001, 2)", None).unwrap().as_f64();
+        assert_eq!(neg_zero_scaled, 0.0);
+        assert!(!neg_zero_scaled.is_sign_negative());
+
+        // Large / extreme precision (including isize::MIN magnitude) without overflow or panic
+        assert!(eval("$round(1.23, 500)", None).unwrap().is_nan());
+        assert_eq!(eval("$round(1.23, -500)", None).unwrap().as_f64(), 0.0);
+        assert_eq!(eval("$round(0, 500)", None).unwrap().as_f64(), 0.0);
+        assert!(eval("$round(1e300, 10)", None).unwrap().is_nan());
+        assert_eq!(eval("$round(1e-300, 500)", None).unwrap().as_f64(), 1e-300);
+        assert_eq!(
+            eval("$round(1.23, -9223372036854775808)", None)
+                .unwrap()
+                .as_f64(),
+            0.0
+        );
+        assert!(eval("$round(1.23, 9223372036854775807)", None)
+            .unwrap()
+            .is_nan());
+        assert!(eval("$round(1.2345, 2.9)", None).unwrap().is_nan());
+    }
+
+    #[test]
+    fn builtins_enforce_arity_context_and_undefined_signatures() {
+        let arena = Bump::new();
+        let eval = |expr: &str, data: Option<&str>| {
+            JsonAta::new(expr, &arena).unwrap().evaluate(data, None)
+        };
+
+        // 0-arg implicit context raises T0411 on incompatible object context
+        for expr in [
+            "$abs()",
+            "$ceil()",
+            "$floor()",
+            "$sqrt()",
+            "$formatBase()",
+            "$fromMillis()",
+            "$toMillis()",
+            "$encodeUrl()",
+            "$encodeUrlComponent()",
+            "$decodeUrl()",
+            "$decodeUrlComponent()",
+            "$formatInteger(missing)",
+            "$formatNumber(missing)",
+            "$parseInteger(missing)",
+            "$power(missing)",
+        ] {
+            assert!(
+                matches!(
+                    eval(expr, Some("{}")),
+                    Err(Error::T0411IncompatibleContext(_, 1, _))
+                ),
+                "{expr} expected T0411, got {:?}",
+                eval(expr, Some("{}"))
+            );
+        }
+
+        // 0-arg / 1-arg implicit context succeeds on compatible context values
+        assert_eq!(eval("$abs()", Some("-3")).unwrap().as_f64(), 3.0);
+        assert_eq!(eval("$ceil()", Some("1.2")).unwrap().as_f64(), 2.0);
+        assert_eq!(eval("$floor()", Some("1.8")).unwrap().as_f64(), 1.0);
+        assert_eq!(eval("$sqrt()", Some("9")).unwrap().as_f64(), 3.0);
+        assert_eq!(eval("$formatBase()", Some("42")).unwrap().as_str(), "42");
+        assert_eq!(
+            eval("$fromMillis('[Y0001]')", Some("0")).unwrap().as_str(),
+            "1970"
+        );
+        assert_eq!(
+            eval("$toMillis()", Some(r#""1970-01-01T00:00:00Z""#))
+                .unwrap()
+                .as_f64(),
+            0.0
+        );
+        assert_eq!(
+            eval("$encodeUrl()", Some(r#""a b""#)).unwrap().as_str(),
+            "a%20b"
+        );
+        assert_eq!(
+            eval("$encodeUrlComponent()", Some(r#""a/b""#))
+                .unwrap()
+                .as_str(),
+            "a%2Fb"
+        );
+        assert_eq!(
+            eval("$decodeUrl()", Some(r#""a%20b""#)).unwrap().as_str(),
+            "a b"
+        );
+        assert_eq!(
+            eval("$decodeUrlComponent()", Some(r#""a%2Fb""#))
+                .unwrap()
+                .as_str(),
+            "a/b"
+        );
+        assert_eq!(
+            eval("$formatInteger('000')", Some("42")).unwrap().as_str(),
+            "042"
+        );
+        assert_eq!(
+            eval("$formatNumber('#,##0')", Some("1234"))
+                .unwrap()
+                .as_str(),
+            "1,234"
+        );
+        assert_eq!(
+            eval("$parseInteger('0')", Some(r#""42""#))
+                .unwrap()
+                .as_f64(),
+            42.0
+        );
+        assert_eq!(eval("$power(2)", Some("3")).unwrap().as_f64(), 9.0);
+        assert_eq!(
+            eval("$lookup('a')", Some(r#"{"a": 7}"#)).unwrap().as_f64(),
+            7.0
+        );
+        assert!(eval("$lookup(missing)", Some(r#"{"a": 7}"#))
+            .unwrap()
+            .is_undefined());
+
+        // $clone() raises T0411 on incompatible context, T0410 on incompatible explicit arg
+        assert!(matches!(
+            eval("$clone()", Some("42")),
+            Err(Error::T0411IncompatibleContext(_, 1, _))
+        ));
+        assert!(matches!(
+            eval("$clone(42)", Some("{}")),
+            Err(Error::T0410ArgumentNotValid(_, 1, _))
+        ));
+
+        // $sift optional predicate & context behavior
+        assert!(eval("$sift()", Some("{}")).unwrap().is_undefined());
+        assert!(eval("$sift(missing)", Some("{}")).unwrap().is_undefined());
+        assert!(matches!(
+            eval("$sift()", Some("42")),
+            Err(Error::T0411IncompatibleContext(_, 1, _))
+        ));
+        assert!(matches!(
+            eval("$sift()", Some(r#"{"a": 1}"#)),
+            Err(Error::T0410ArgumentNotValid(_, 2, _))
+        ));
+        assert!(matches!(
+            eval("$sift(missing, missing)", Some("{}")),
+            Err(Error::T0410ArgumentNotValid(_, 2, _))
+        ));
+
+        // $assert, $error, $eval, $distinct, $keys, $map, $filter arity & undefined handling
+        for (expr, expected_idx) in [
+            ("$assert()", 1),
+            ("$assert(true, 123)", 2),
+            ("$assert(true, 'ok', 'extra')", 3),
+            ("$error(missing, missing)", 2),
+            ("$eval()", 1),
+            ("$distinct()", 1),
+            ("$keys(missing, missing)", 1),
+            ("$map()", 1),
+            ("$map(missing)", 2),
+            ("$map(missing, missing)", 2),
+            ("$map([1], function($x){$x}, 1)", 2),
+            ("$filter()", 1),
+            ("$filter(missing)", 2),
+            ("$filter(missing, missing)", 2),
+            ("$filter([1], function($x){true}, 1)", 2),
+            ("$abs(missing, missing)", 2),
+            ("$ceil(missing, missing)", 2),
+            ("$floor(missing, missing)", 2),
+            ("$formatInteger()", 1),
+            ("$formatInteger(42, missing)", 2),
+            ("$formatNumber()", 1),
+            ("$formatNumber(42, missing)", 2),
+            ("$formatNumber(42, '0', 123)", 3),
+            ("$parseInteger()", 1),
+            ("$parseInteger('42', missing)", 2),
+            ("$power()", 1),
+        ] {
+            assert!(
+                matches!(
+                    eval(expr, Some("{}")),
+                    Err(Error::T0410ArgumentNotValid(_, actual, _)) if actual == expected_idx
+                ),
+                "{expr} expected T0410 at arg {expected_idx}, got {:?}",
+                eval(expr, Some("{}"))
+            );
+        }
+
+        // $assert(missing) triggers D3141 with default or custom message
+        assert!(matches!(
+            eval("$assert(missing)", Some("{}")),
+            Err(Error::D3141Assert(ref msg)) if msg == "$assert() statement failed"
+        ));
+        assert!(matches!(
+            eval("$assert(missing, 'custom')", Some("{}")),
+            Err(Error::D3141Assert(ref msg)) if msg == "custom"
+        ));
+        assert!(eval("$assert(true, missing)", Some("{}"))
+            .unwrap()
+            .is_undefined());
+
+        // $power with undefined exponent raises D3061 (even for base 1)
+        assert!(matches!(
+            eval("$power(2, missing)", Some("{}")),
+            Err(Error::D3061PowUnrepresentable(..))
+        ));
+        assert!(matches!(
+            eval("$power(1, missing)", Some("{}")),
+            Err(Error::D3061PowUnrepresentable(..))
+        ));
+
+        // $formatNumber with undefined options still formats with defaults
+        assert_eq!(
+            eval("$formatNumber(1234, '#,##0', missing)", Some("{}"))
+                .unwrap()
+                .as_str(),
+            "1,234"
+        );
     }
 }

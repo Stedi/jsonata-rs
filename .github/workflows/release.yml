@@ -22,7 +22,7 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
     steps:
       - name: Generate GitHub token
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         id: generate-token
         with:
           # The RELEASE_PLZ_* names predate the move to semantic-release; they are the
