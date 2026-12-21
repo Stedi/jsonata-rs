@@ -6,6 +6,7 @@
 - `cargo test --target wasm32-wasip1` must also pass. CI runs it
 - `cargo +nightly update -Z direct-minimal-versions && cargo test --all-features` tests against the `Cargo.toml` floors. CI runs it. Run `git checkout Cargo.lock` afterwards
 - `just fix` runs clippy fix, `cargo +nightly fmt`, `cargo shear --fix` and `cargo sort`. It needs nightly rustfmt, `cargo-shear` and `cargo-sort`. CI fails on any diff it would produce
+- `just mutants-diff` runs `cargo-mutants` on lines changed since `origin/main` (matching the CI mutation job). `just install-hooks` enables `.githooks/pre-push` to run it automatically before pushes touching `src/` (bypass with `SKIP_MUTANTS=1`)
 
 ## Tests
 
