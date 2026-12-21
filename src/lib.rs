@@ -934,11 +934,9 @@ mod tests {
     fn test_match_regex_with_jsonata() {
         let arena = Bump::new();
 
-        // Test case with a valid postal code
         let jsonata = JsonAta::new(r#"$match("123456789", /^[0-9]{9}$/)"#, &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
 
-        // Expected output: an array with a single match object for "123456789"
         let match_value: &Value = arena.alloc(Value::string(&arena, "123456789"));
         let index_value: &Value = arena.alloc(Value::number(&arena, 0.0));
         let groups_array: &Value = &*arena.alloc(Value::Array(
@@ -951,27 +949,13 @@ mod tests {
         match_obj.insert("index", index_value);
         match_obj.insert("groups", groups_array);
 
-        let expected_match: &Value = match_obj;
+        assert_eq!(result, match_obj);
 
-        assert_eq!(
-            result,
-            &*arena.alloc(Value::Array(
-                bumpalo::collections::Vec::from_iter_in([expected_match], &arena),
-                ArrayFlags::empty()
-            ))
-        );
-
-        // Test case with an invalid postal code
         let jsonata_invalid =
             JsonAta::new(r#"$match("12345-6789", /^[0-9]{9}$/)"#, &arena).unwrap();
         let result_invalid = jsonata_invalid.evaluate(None, None).unwrap();
 
-        // Expected output for invalid input: an empty array
-        let empty_array: &Value = &*arena.alloc(Value::Array(
-            bumpalo::collections::Vec::new_in(&arena), // Empty array for no matches
-            ArrayFlags::empty(),
-        ));
-        assert_eq!(result_invalid, empty_array);
+        assert!(result_invalid.is_undefined());
     }
 
     #[test]

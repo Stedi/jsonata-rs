@@ -38,7 +38,7 @@ impl<'a> Matcher<'a> {
     ) -> Result<&'a Value<'a>> {
         let limit = limit.unwrap_or(usize::MAX);
         let arena = context.arena;
-        let matches = Value::array(arena, ArrayFlags::empty());
+        let matches = Value::array(arena, ArrayFlags::SEQUENCE);
 
         match self {
             Self::Regex(regex) => {
@@ -469,5 +469,108 @@ fn evaluate_replacement_string<'b>(
 
             (State::End, _) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bumpalo::Bump;
+
+    use crate::JsonAta;
+
+    fn eval(expr: &str) -> String {
+        let arena = Bump::new();
+        let compiled = JsonAta::new(expr, &arena).unwrap();
+        let value = compiled.evaluate(None, None).unwrap();
+        if value.is_undefined() {
+            "undefined".to_string()
+        } else {
+            value.serialize(false)
+        }
+    }
+
+    #[test]
+    fn match_regex_returns_jsonata_sequence() {
+        assert_eq!(eval("$match('abc', /z/)"), "undefined");
+        assert_eq!(eval("$match('abc', /a/, 0)"), "undefined");
+        assert_eq!(
+            eval("$match('abc', /b/)"),
+            r#"{"match":"b","index":1,"groups":[]}"#
+        );
+        assert_eq!(
+            eval("$match('aba', /a/)"),
+            r#"[{"match":"a","index":0,"groups":[]},{"match":"a","index":2,"groups":[]}]"#
+        );
+        assert_eq!(eval("[$match('abc', /z/)]"), "[]");
+        assert_eq!(eval("[$match('abc', /a/, 0)]"), "[]");
+        assert_eq!(
+            eval("[$match('abc', /b/)]"),
+            r#"[{"match":"b","index":1,"groups":[]}]"#
+        );
+        assert_eq!(
+            eval("[$match('aba', /a/)]"),
+            r#"[{"match":"a","index":0,"groups":[]},{"match":"a","index":2,"groups":[]}]"#
+        );
+        assert_eq!(eval("$match('abc', /z/).match"), "undefined");
+        assert_eq!(eval("$match('abc', /b/).match"), r#""b""#);
+        assert_eq!(eval("$match('aba', /a/).match"), r#"["a","a"]"#);
+        assert_eq!(
+            eval("$map(['abc', 'def', 'aba'], $match(?, /a/)).match"),
+            r#"["a","a","a"]"#
+        );
+    }
+
+    #[test]
+    fn match_custom_matcher_returns_jsonata_sequence() {
+        let m0 = "λ($s){undefined}";
+        let m_bad = "λ($s){{'bad':true}}";
+        let m1 = "λ($s){{'match':'a','start':0,'end':1,'groups':['A'],'next':λ(){undefined}}}";
+        let m2 = "λ($s){{'match':'a','start':0,'end':1,'groups':['A'],'next':λ(){{'match':'b','start':1,'end':2,'groups':['B'],'next':λ(){undefined}}}}}";
+
+        assert_eq!(
+            eval(&format!("($m := {m0}; $match('abc', $m))")),
+            "undefined"
+        );
+        assert_eq!(
+            eval(&format!("($m := {m_bad}; $match('abc', $m, 0))")),
+            "undefined"
+        );
+        assert_eq!(
+            eval(&format!("($m := {m1}; $match('ab', $m))")),
+            r#"{"match":"a","index":0,"groups":["A"]}"#
+        );
+        assert_eq!(
+            eval(&format!("($m := {m2}; $match('ab', $m, 1))")),
+            r#"{"match":"a","index":0,"groups":["A"]}"#
+        );
+        assert_eq!(
+            eval(&format!("($m := {m2}; $match('ab', $m))")),
+            r#"[{"match":"a","index":0,"groups":["A"]},{"match":"b","index":1,"groups":["B"]}]"#
+        );
+        assert_eq!(eval(&format!("($m := {m0}; [$match('abc', $m)])")), "[]");
+        assert_eq!(
+            eval(&format!("($m := {m_bad}; [$match('abc', $m, 0)])")),
+            "[]"
+        );
+        assert_eq!(
+            eval(&format!("($m := {m1}; [$match('ab', $m)])")),
+            r#"[{"match":"a","index":0,"groups":["A"]}]"#
+        );
+        assert_eq!(
+            eval(&format!("($m := {m2}; [$match('ab', $m)])")),
+            r#"[{"match":"a","index":0,"groups":["A"]},{"match":"b","index":1,"groups":["B"]}]"#
+        );
+        assert_eq!(
+            eval(&format!("($m := {m0}; $match('abc', $m).match)")),
+            "undefined"
+        );
+        assert_eq!(
+            eval(&format!("($m := {m1}; $match('ab', $m).match)")),
+            r#""a""#
+        );
+        assert_eq!(
+            eval(&format!("($m := {m2}; $match('ab', $m).match)")),
+            r#"["a","b"]"#
+        );
     }
 }
