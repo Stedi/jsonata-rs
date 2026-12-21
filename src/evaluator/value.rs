@@ -1,6 +1,6 @@
 use std::borrow::Cow;
+use std::ops::{BitAnd, BitOr, BitOrAssign};
 
-use bitflags::bitflags;
 use bumpalo::boxed::Box;
 use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
@@ -23,14 +23,54 @@ use self::range::Range;
 use self::serialize::{DumpFormatter, PrettyFormatter, Serializer};
 pub use iterator::MemberIterator;
 
-bitflags! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct ArrayFlags: u8 {
-        const SEQUENCE     = 0b00000001;
-        const SINGLETON    = 0b00000010;
-        const CONS         = 0b00000100;
-        const WRAPPED      = 0b00001000;
-        const TUPLE_STREAM = 0b00010000;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct ArrayFlags(u8);
+
+impl ArrayFlags {
+    pub const SEQUENCE: Self = Self(0b0000_0001);
+    pub const SINGLETON: Self = Self(0b0000_0010);
+    pub const CONS: Self = Self(0b0000_0100);
+    pub const WRAPPED: Self = Self(0b0000_1000);
+    pub const TUPLE_STREAM: Self = Self(0b0001_0000);
+
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+impl BitOr for ArrayFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for ArrayFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for ArrayFlags {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
     }
 }
 
@@ -762,5 +802,24 @@ mod tests {
         assert_ne!(*Value::string(&arena, "hello"), "world");
         assert_ne!(*Value::number(&arena, 1), "1");
         assert_ne!(*Value::undefined(), "");
+    }
+
+    #[test]
+    fn array_flags_bit_operations() {
+        let mut flags = ArrayFlags::empty();
+        assert_eq!(flags.bits(), 0);
+        assert!(flags.contains(ArrayFlags::empty()));
+        assert!(!flags.contains(ArrayFlags::SEQUENCE));
+
+        flags |= ArrayFlags::SEQUENCE;
+        assert_eq!(flags.bits(), 0b0000_0001);
+        let combined = flags | ArrayFlags::SINGLETON;
+        assert_eq!(combined.bits(), 0b0000_0011);
+        assert_eq!(combined, ArrayFlags::SEQUENCE.union(ArrayFlags::SINGLETON));
+        assert!(combined.contains(ArrayFlags::SEQUENCE));
+        assert!(combined.contains(ArrayFlags::SINGLETON));
+        assert!(!combined.contains(ArrayFlags::CONS));
+        assert_eq!(combined & ArrayFlags::SINGLETON, ArrayFlags::SINGLETON);
+        assert_eq!(combined & ArrayFlags::WRAPPED, ArrayFlags::empty());
     }
 }
