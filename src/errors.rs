@@ -376,31 +376,30 @@ impl Error {
 
     /// The token associated with this error, matching JSONata JS `error.token`.
     pub fn token(&self) -> Option<&str> {
-        use Error::*;
         match *self {
-            S0201SyntaxError(_, ref t)
-            | S0203ExpectedTokenBeforeEnd(_, ref t)
-            | S0204UnknownOperator(_, ref t)
-            | S0208InvalidFunctionParam(_, ref t)
-            | S0211InvalidUnary(_, ref t)
-            | S0213InvalidStep(_, ref t)
-            | S0214ExpectedVarRight(_, ref t)
-            | T0410ArgumentNotValid(_, _, ref t, _)
-            | T0411IncompatibleContext(_, _, ref t)
-            | T0412ArgumentMustBeArrayOfType(_, _, ref t, _)
-            | T1005InvokedNonFunctionSuggest(_, ref t)
-            | T1007PartialNonFunctionSuggest(_, ref t)
-            | T1010InvalidMatcher(_, ref t)
-            | T2001LeftSideNotNumber(_, ref t)
-            | T2002RightSideNotNumber(_, ref t)
-            | T2009BinaryOpMismatch(_, _, _, ref t)
-            | T2010BinaryOpTypes(_, ref t) => Some(t.as_str()),
-            S0202UnexpectedToken(_, _, ref actual) => Some(actual.as_str()),
-            D1001NumberOfOutRange(_, _, ref t) => t.as_deref(),
-            D3137Error(..) => Some("error"),
-            D3140MalformedUrl(_, ref func, _) => Some(func.as_str()),
-            D3141Assert(..) => Some("assert"),
-            T1006InvokedNonFunction(_, ref t) if !t.is_empty() => Some(t.as_str()),
+            Self::S0201SyntaxError(_, ref t)
+            | Self::S0203ExpectedTokenBeforeEnd(_, ref t)
+            | Self::S0204UnknownOperator(_, ref t)
+            | Self::S0208InvalidFunctionParam(_, ref t)
+            | Self::S0211InvalidUnary(_, ref t)
+            | Self::S0213InvalidStep(_, ref t)
+            | Self::S0214ExpectedVarRight(_, ref t)
+            | Self::T0410ArgumentNotValid(_, _, ref t, _)
+            | Self::T0411IncompatibleContext(_, _, ref t)
+            | Self::T0412ArgumentMustBeArrayOfType(_, _, ref t, _)
+            | Self::T1005InvokedNonFunctionSuggest(_, ref t)
+            | Self::T1007PartialNonFunctionSuggest(_, ref t)
+            | Self::T1010InvalidMatcher(_, ref t)
+            | Self::T2001LeftSideNotNumber(_, ref t)
+            | Self::T2002RightSideNotNumber(_, ref t)
+            | Self::T2009BinaryOpMismatch(_, _, _, ref t)
+            | Self::T2010BinaryOpTypes(_, ref t) => Some(t.as_str()),
+            Self::S0202UnexpectedToken(_, _, ref actual) => Some(actual.as_str()),
+            Self::D1001NumberOfOutRange(_, _, ref t) => t.as_deref(),
+            Self::D3137Error(..) => Some("error"),
+            Self::D3140MalformedUrl(_, ref func, _) => Some(func.as_str()),
+            Self::D3141Assert(..) => Some("assert"),
+            Self::T1006InvokedNonFunction(_, ref t) if !t.is_empty() => Some(t.as_str()),
             _ => None,
         }
     }
@@ -445,220 +444,217 @@ impl Error {
         Message(self).to_string()
     }
 
-    #[allow(clippy::many_single_char_names)]
     fn fmt_message(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use Error::*;
-
         // These messages come from the Javascript implementation:
         // <https://github.com/jsonata-js/jsonata/blob/9e6b8e6d081e34fbd72fe24ccd703afa9248fec5/src/jsonata.js#L1941>
         match *self {
             // Compile time errors
-            S0101UnterminatedStringLiteral(_) =>
+            Self::S0101UnterminatedStringLiteral(_) =>
                 write!(f, "String literal must be terminated by a matching quote"),
-            S0102LexedNumberOutOfRange(_, ref n) =>
+            Self::S0102LexedNumberOutOfRange(_, ref n) =>
                 write!(f, "Number out of range: {n}"),
-            S0103UnsupportedEscape(_, ref c) =>
+            Self::S0103UnsupportedEscape(_, ref c) =>
                 write!(f, "Unsupported escape sequence: \\{c}"),
-            S0104InvalidUnicodeEscape(_) =>
+            Self::S0104InvalidUnicodeEscape(_) =>
                 write!(f, "The escape sequence \\u must be followed by 4 hex digits"),
-            S0105UnterminatedQuoteProp(_) =>
+            Self::S0105UnterminatedQuoteProp(_) =>
                 write!(f, "Quoted property name must be terminated with a backquote (`)"),
-            S0106UnterminatedComment(_) =>
+            Self::S0106UnterminatedComment(_) =>
                 write!(f, "Comment has no closing tag"),
-            S0107UnterminatedTemplate(_, ref d) =>
+            Self::S0107UnterminatedTemplate(_, ref d) =>
                 write!(f, "Template literal must be terminated by `{d}`"),
-            S0108UnescapedTemplateBrace(_) =>
+            Self::S0108UnescapedTemplateBrace(_) =>
                 write!(f, "Unescaped `}}` in template literal"),
-            S0201SyntaxError(_, ref t) =>
+            Self::S0201SyntaxError(_, ref t) =>
                 write!(f, "Syntax error `{t}`"),
-            S0202UnexpectedToken(_, ref e, ref a) =>
+            Self::S0202UnexpectedToken(_, ref e, ref a) =>
                 write!(f, "Expected `{e}`, got `{a}`"),
-            S0203ExpectedTokenBeforeEnd(_, ref t) =>
+            Self::S0203ExpectedTokenBeforeEnd(_, ref t) =>
                 write!(f, "Expected `{t}` before end of expression"),
-            S0204UnknownOperator(_, ref t) =>
+            Self::S0204UnknownOperator(_, ref t) =>
                 write!(f, "Unknown operator: `{t}`"),
-            S0207UnexpectedEnd(_) =>
+            Self::S0207UnexpectedEnd(_) =>
                 write!(f, "Unexpected end of expression"),
-            S0208InvalidFunctionParam(_, ref k) =>
+            Self::S0208InvalidFunctionParam(_, ref k) =>
                 write!(f, "Parameter `{k}` of function definition must be a variable name (start with $)"),
-            S0209InvalidPredicate(_) =>
+            Self::S0209InvalidPredicate(_) =>
                 write!(f, "A predicate cannot follow a grouping expression in a step"),
-            S0210MultipleGroupBy(_) =>
+            Self::S0210MultipleGroupBy(_) =>
                 write!(f, "Each step can only have one grouping expression"),
-            S0211InvalidUnary(_, ref k) =>
+            Self::S0211InvalidUnary(_, ref k) =>
                 write!(f, "The symbol `{k}` cannot be used as a unary operator"),
-            S0212ExpectedVarLeft(_) =>
+            Self::S0212ExpectedVarLeft(_) =>
                 write!(f, "The left side of `:=` must be a variable name (start with $)"),
-            S0213InvalidStep(_, ref k) =>
+            Self::S0213InvalidStep(_, ref k) =>
                 write!(f, "The literal value `{k}` cannot be used as a step within a path expression"),
-            S0214ExpectedVarRight(_, ref k) =>
+            Self::S0214ExpectedVarRight(_, ref k) =>
                 write!(f, "The right side of `{k}` must be a variable name (start with $)"),
-            S0215BindingAfterPredicates(_) =>
+            Self::S0215BindingAfterPredicates(_) =>
                 write!(f, "A context variable binding must precede any predicates on a step"),
-            S0216BindingAfterSort(_) =>
+            Self::S0216BindingAfterSort(_) =>
                 write!(f, "A context variable binding must precede the 'order-by' clause on a step"),
-            S0217InvalidParent(_) =>
+            Self::S0217InvalidParent(_) =>
                 write!(f, "The object representing the 'parent' cannot be derived from this expression"),
-            S0301EmptyRegex(_) =>
+            Self::S0301EmptyRegex(_) =>
                 write!(f, "Empty regular expressions are not allowed"),
-            S0302UnterminatedRegex(_) =>
+            Self::S0302UnterminatedRegex(_) =>
                 write!(f, "No terminating / in regular expression"),
-            S0303InvalidRegex(_, ref message) =>
+            Self::S0303InvalidRegex(_, ref message) =>
                 write!(f, "{message}"),
-            S0401InvalidTypeParameter(_, _) =>
+            Self::S0401InvalidTypeParameter(_, _) =>
                 write!(f, "Type parameters can only be applied to functions and arrays"),
-            S0402ChoiceWithParameterizedType(_, _) =>
+            Self::S0402ChoiceWithParameterizedType(_, _) =>
                 write!(f, "Choice groups containing parameterized types are not supported"),
 
             // Runtime errors
-            D1001NumberOfOutRange(ref n, _, _) => write!(f, "Number out of range: {n}"),
-            D1002NegatingNonNumeric(_, ref v) =>
+            Self::D1001NumberOfOutRange(ref n, _, _) => write!(f, "Number out of range: {n}"),
+            Self::D1002NegatingNonNumeric(_, ref v) =>
                 write!(f, "Cannot negate a non-numeric value `{v}`"),
-            D1004ZeroLengthMatch(_) =>
+            Self::D1004ZeroLengthMatch(_) =>
                 write!(f, "Regular expression matches zero length string"),
-            D1009MultipleKeys(_, ref k) =>
+            Self::D1009MultipleKeys(_, ref k) =>
                 write!(f, "Multiple key definitions evaluate to same key: {k}"),
-            D1014TransformOutsideCopy(_) =>
+            Self::D1014TransformOutsideCopy(_) =>
                 write!(f, "The location in a transform expression can only match objects in the copy that is being transformed"),
-            D2014RangeOutOfBounds(_, ref s) =>
+            Self::D2014RangeOutOfBounds(_, ref s) =>
                 write!(f, "The size of the sequence allocated by the range operator (..) must not exceed 1e7.  Attempted to allocate {s}"),
-            D2016PaddingTooLong(_, ref s) =>
+            Self::D2016PaddingTooLong(_, ref s) =>
                 write!(f, "The size of the string requested by the $pad function must not exceed 1e7.  Attempted to allocate {s}."),
-            D3001StringNotFinite(_) =>
+            Self::D3001StringNotFinite(_) =>
                 write!(f, "Attempting to invoke string function on Infinity or NaN"),
-            D3010EmptyPattern(_) =>
+            Self::D3010EmptyPattern(_) =>
                 write!(f, "Second argument of replace function cannot be an empty string"),
-            D3011NegativeLimit(_) =>
+            Self::D3011NegativeLimit(_) =>
                 write!(f, "Fourth argument of replace function must evaluate to a positive number"),
-            D3012InvalidReplacementType(_) =>
+            Self::D3012InvalidReplacementType(_) =>
                 write!(f, "Attempted to replace a matched string with a non-string value"),
-            D3020NegativeLimit(_) =>
+            Self::D3020NegativeLimit(_) =>
                 write!(f, "Third argument of split function must evaluate to a positive number"),
-            D3030NonNumericCast(_, ref n) =>
+            Self::D3030NonNumericCast(_, ref n) =>
                 write!(f, "Unable to cast value to a number: {n}"),
-            D3040NegativeLimit(_) =>
+            Self::D3040NegativeLimit(_) =>
                 write!(f, "Third argument of match function must evaluate to a positive number"),
-            D3050SecondArguement(_) =>
+            Self::D3050SecondArguement(_) =>
                 write!(f, "The second argument of reduce function must be a function with at least two arguments"),
-            D3060SqrtNegative(_, ref n) =>
+            Self::D3060SqrtNegative(_, ref n) =>
                 write!(f, "The sqrt function cannot be applied to a negative number: {n}"),
-            D3061PowUnrepresentable(_, ref b, ref e) =>
+            Self::D3061PowUnrepresentable(_, ref b, ref e) =>
                 write!(f, "The power function has resulted in a value that cannot be represented as a JSON number: base={b}, exponent={e}"),
-            D3070InvalidDefaultSort(_) =>
+            Self::D3070InvalidDefaultSort(_) =>
                 write!(f, "The single argument form of the sort function can only be applied to an array of strings or an array of numbers.  Use the second argument to specify a comparison function"),
-            D3080PictureTooManySubpictures(_) =>
+            Self::D3080PictureTooManySubpictures(_) =>
                 write!(f, "The picture string must only contain a maximum of two sub-pictures"),
-            D3081MultipleDecimalSeparators(_) =>
+            Self::D3081MultipleDecimalSeparators(_) =>
                 write!(f, "The sub-picture must not contain more than one instance of the 'decimal-separator' character"),
-            D3082MultiplePercent(_) =>
+            Self::D3082MultiplePercent(_) =>
                 write!(f, "The sub-picture must not contain more than one instance of the 'percent' character"),
-            D3083MultiplePerMille(_) =>
+            Self::D3083MultiplePerMille(_) =>
                 write!(f, "The sub-picture must not contain more than one instance of the 'per-mille' character"),
-            D3084PercentAndPerMille(_) =>
+            Self::D3084PercentAndPerMille(_) =>
                 write!(f, "The sub-picture must not contain both a 'percent' and a 'per-mille' character"),
-            D3085NoMantissaDigits(_) =>
+            Self::D3085NoMantissaDigits(_) =>
                 write!(f, "The mantissa part of a sub-picture must contain at least one character that is either an 'optional digit character' or a member of the 'decimal digit family'"),
-            D3086PassiveBetweenActive(_) =>
+            Self::D3086PassiveBetweenActive(_) =>
                 write!(f, "The sub-picture must not contain a passive character that is preceded by an active character and that is followed by another active character"),
-            D3087GroupingAdjacentDecimal(_) =>
+            Self::D3087GroupingAdjacentDecimal(_) =>
                 write!(f, "The sub-picture must not contain a 'grouping-separator' character that appears adjacent to a 'decimal-separator' character"),
-            D3088GroupingAtEndOfInteger(_) =>
+            Self::D3088GroupingAtEndOfInteger(_) =>
                 write!(f, "The sub-picture must not contain a 'grouping-separator' at the end of the integer part"),
-            D3089AdjacentGroupingSeparators(_) =>
+            Self::D3089AdjacentGroupingSeparators(_) =>
                 write!(f, "The sub-picture must not contain two adjacent instances of the 'grouping-separator' character"),
-            D3090IntegerDigitFollowedByOptional(_) =>
+            Self::D3090IntegerDigitFollowedByOptional(_) =>
                 write!(f, "The integer part of the sub-picture must not contain a member of the 'decimal digit family' that is followed by an instance of the 'optional digit character'"),
-            D3091FractionOptionalFollowedByDigit(_) =>
+            Self::D3091FractionOptionalFollowedByDigit(_) =>
                 write!(f, "The fractional part of the sub-picture must not contain an instance of the 'optional digit character' that is followed by a member of the 'decimal digit family'"),
-            D3092PercentWithExponent(_) =>
+            Self::D3092PercentWithExponent(_) =>
                 write!(f, "A sub-picture that contains a 'percent' or 'per-mille' character must not contain a character treated as an 'exponent-separator'"),
-            D3093InvalidExponentDigits(_) =>
+            Self::D3093InvalidExponentDigits(_) =>
                 write!(f, "The exponent part of the sub-picture must comprise only of one or more characters that are members of the 'decimal digit family'"),
-            D3100InvalidRadix(_, ref v) =>
+            Self::D3100InvalidRadix(_, ref v) =>
                 write!(f, "The radix of the formatBase function must be between 2 and 36.  It was given {v}"),
-            D3110InvalidTimestamp(ref m) =>
+            Self::D3110InvalidTimestamp(ref m) =>
                 write!(f, "The argument of the toMillis function must be an ISO 8601 formatted timestamp. Given {m}"),
-            D3120EvalSyntaxError(_, ref v) =>
+            Self::D3120EvalSyntaxError(_, ref v) =>
                 write!(f, "Syntax error in expression passed to function eval: {v}"),
-            D3121EvalDynamicError(_, ref v) =>
+            Self::D3121EvalDynamicError(_, ref v) =>
                 write!(f, "Dynamic error evaluating the expression passed to function eval: {v}"),
-            D3130UnsupportedSequence(ref m) =>
+            Self::D3130UnsupportedSequence(ref m) =>
                 write!(f, "Formatting or parsing an integer as a sequence starting with {m} is not supported by this implementation"),
-            D3130UnsupportedIntegerSequence(_, ref v) =>
+            Self::D3130UnsupportedIntegerSequence(_, ref v) =>
                 write!(f, "Formatting or parsing an integer as a sequence starting with {v} is not supported by this implementation"),
-            D3131MixedDigitFamilies | D3131MixedDecimalDigitGroups(_) =>
+            Self::D3131MixedDigitFamilies | Self::D3131MixedDecimalDigitGroups(_) =>
                 write!(f, "In a decimal digit pattern, all digits must be from the same decimal group"),
-            D3132UnknownComponent(ref m) =>
+            Self::D3132UnknownComponent(ref m) =>
                 write!(f, "Unknown component specifier {m} in date/time picture string"),
-            D3136MissingDateComponents =>
+            Self::D3136MissingDateComponents =>
                 write!(f, "The date/time picture string is missing specifiers required to parse the timestamp"),
-            D3142WidthExceeded(ref m) =>
+            Self::D3142WidthExceeded(ref m) =>
                 write!(f, "A width modifier in a date/time picture string cannot be greater than 100: {m}"),
-            D3133PictureStringNameModifierError(ref m) =>
+            Self::D3133PictureStringNameModifierError(ref m) =>
                 write!(f, "The 'name' modifier can only be applied to months and days in the date/time picture string, not {m}"),
-            D3134TooManyTzDigits(_) =>
+            Self::D3134TooManyTzDigits(_) =>
                 write!(f, "The timezone integer format specifier cannot have more than four digits"),
-            D3135PictureStringNoClosingBracketError(_) =>
+            Self::D3135PictureStringNoClosingBracketError(_) =>
                 write!(f, "No matching closing bracket ']' in date/time picture string"),
-            D3140MalformedUrl(_, ref func, ref v) =>
+            Self::D3140MalformedUrl(_, ref func, ref v) =>
                 write!(f, "Malformed URL passed to ${func}(): {}", serialize_wtf8_json(v.as_wtf8().as_bytes())),
-            D3141Assert(_, ref m) | D3137Error(_, ref m) =>
+            Self::D3141Assert(_, ref m) | Self::D3137Error(_, ref m) =>
                 write!(f, "{m}"),
-            D3138Error(_) =>
+            Self::D3138Error(_) =>
                 write!(f, "The $single() function expected exactly 1 matching result.  Instead it matched more."),
-            D3139Error(_) =>
+            Self::D3139Error(_) =>
                 write!(f, "The $single() function expected exactly 1 matching result.  Instead it matched 0."),
             // Type errors
-            T0410ArgumentNotValid(_, ref i, ref t, _) =>
+            Self::T0410ArgumentNotValid(_, ref i, ref t, _) =>
                 write!(f, "Argument {i} of function \"{t}\" does not match function signature"),
-            T0411IncompatibleContext(_, ref i, ref t) =>
+            Self::T0411IncompatibleContext(_, ref i, ref t) =>
                 write!(f, "Context value is not a compatible type with argument {i} of function {t}"),
-            T0412ArgumentMustBeArrayOfType(_, ref i, ref t, ref ty) =>
+            Self::T0412ArgumentMustBeArrayOfType(_, ref i, ref t, ref ty) =>
                 write!(f, "Argument {i} of function {t} must be an array of {ty}"),
-            T1003NonStringKey(_, ref v) =>
+            Self::T1003NonStringKey(_, ref v) =>
                 write!(f, "Key in object structure must evaluate to a string; got: {v}"),
-            T1005InvokedNonFunctionSuggest(_, ref t) =>
+            Self::T1005InvokedNonFunctionSuggest(_, ref t) =>
                 write!(f, "Attempted to invoke a non-function. Did you mean ${t}?"),
-            T1006InvokedNonFunction(..) =>
+            Self::T1006InvokedNonFunction(..) =>
                 write!(f, "Attempted to invoke a non-function"),
-            T1007PartialNonFunctionSuggest(_, ref t) =>
+            Self::T1007PartialNonFunctionSuggest(_, ref t) =>
                 write!(f, "Attempted to partially apply a non-function. Did you mean ${t}?"),
-            T1008PartialNonFunction(_) =>
+            Self::T1008PartialNonFunction(_) =>
                 write!(f, "Attempted to partially apply a non-function"),
-            T1010InvalidMatcher(_, ref t) =>
+            Self::T1010InvalidMatcher(_, ref t) =>
                 write!(f, "The matcher function argument passed to function {t} does not return the correct object structure"),
-            T2001LeftSideNotNumber(_, ref o) =>
+            Self::T2001LeftSideNotNumber(_, ref o) =>
                 write!(f, "The left side of the \"{o}\" operator must evaluate to a number"),
-            T2002RightSideNotNumber(_, ref o) =>
+            Self::T2002RightSideNotNumber(_, ref o) =>
                 write!(f, "The right side of the \"{o}\" operator must evaluate to a number"),
-            T2003LeftSideNotInteger(_) =>
+            Self::T2003LeftSideNotInteger(_) =>
                 write!(f, "The left side of the range operator (..) must evaluate to an integer"),
-            T2004RightSideNotInteger(_) =>
+            Self::T2004RightSideNotInteger(_) =>
                 write!(f, "The right side of the range operator (..) must evaluate to an integer"),
-            T2006RightSideNotFunction(_) =>
+            Self::T2006RightSideNotFunction(_) =>
                 write!(f, "The right side of the function application operator ~> must be a function"),
-            T2007CompareTypeMismatch(_, ref a, ref b) =>
+            Self::T2007CompareTypeMismatch(_, ref a, ref b) =>
                 write!(f, "Type mismatch when comparing values {a} and {b} in order-by clause"),
-            T2008InvalidOrderBy(_) =>
+            Self::T2008InvalidOrderBy(_) =>
                 write!(f, "The expressions within an order-by clause must evaluate to numeric or string values"),
-            T2009BinaryOpMismatch(_, ref l, ref r, ref o) =>
+            Self::T2009BinaryOpMismatch(_, ref l, ref r, ref o) =>
                 write!(f, "The values {l} and {r} either side of operator {o} must be of the same data type"),
-            T2010BinaryOpTypes(_, ref o) =>
+            Self::T2010BinaryOpTypes(_, ref o) =>
                 write!(f, "The expressions either side of operator `{o}` must evaluate to numeric or string values"),
-            T2011UpdateNotObject(_, ref v) =>
+            Self::T2011UpdateNotObject(_, ref v) =>
                 write!(f, "The insert/update clause of the transform expression must evaluate to an object: {v}"),
-            T2012DeleteNotStrings(_, ref v) =>
+            Self::T2012DeleteNotStrings(_, ref v) =>
                 write!(f, "The delete clause of the transform expression must evaluate to a string or array of strings: {v}"),
-            T2013BadClone(_) =>
+            Self::T2013BadClone(_) =>
                 write!(f, "The transform expression clones the input object using the $clone() function.  This has been overridden in the current scope by a non-function."),
             // Expression timebox/depth errors
-            U1001StackOverflow =>
+            Self::U1001StackOverflow =>
                 write!(f, "Stack overflow error: Check for non-terminating recursive function.  Consider rewriting as tail-recursive."),
-            U1001Timeout =>
+            Self::U1001Timeout =>
                 write!(f, "Expression evaluation timeout: Check for infinite loop"),
-            U2000PartialApplicationUnsupported(_) =>
+            Self::U2000PartialApplicationUnsupported(_) =>
                 write!(f, "Partial function application is not supported"),
-            InvalidJson(ref msg) =>
+            Self::InvalidJson(ref msg) =>
                 write!(f, "Invalid JSON input: {msg}"),
         }
     }

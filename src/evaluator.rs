@@ -1980,7 +1980,10 @@ impl<'a> Evaluator<'a> {
         Ok(Value::lambda(self.arena, &lambda_ast, input, partial_frame))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "function evaluation forwards call-site location, invocation flags, and optional context"
+    )]
     fn evaluate_function(
         &self,
         char_index: usize,
