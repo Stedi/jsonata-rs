@@ -25,11 +25,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       - parallel:
           - name: Install Rust toolchain
             run: rustc --version
-          - uses: ./.github/actions/setup-kache
+          - uses: $/.github/actions/setup-kache
             with:
               key-prefix: tests
       - env:
@@ -43,11 +43,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       - parallel:
           - name: Install Rust toolchain and WASI target
             run: rustup target add wasm32-wasip1
-          - uses: ./.github/actions/setup-kache
+          - uses: $/.github/actions/setup-kache
             with:
               key-prefix: wasm
               mise-tools: wasmtime
@@ -64,7 +64,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           # The first parent includes the preceding layer for native stacks.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
@@ -72,7 +72,7 @@ jobs:
       - parallel:
           - name: Install Rust toolchain
             run: rustc --version
-          - uses: ./.github/actions/setup-kache
+          - uses: $/.github/actions/setup-kache
             with:
               key-prefix: lint
               mise-tools: github:Boshen/cargo-shear github:jdx/arbitre shellcheck
@@ -119,7 +119,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       - name: Update Cargo.lock to direct minimal versions
         run: |
           rustup toolchain install nightly --profile minimal
@@ -127,7 +127,7 @@ jobs:
       - parallel:
           - name: Install Rust toolchain
             run: rustc --version
-          - uses: ./.github/actions/setup-kache
+          - uses: $/.github/actions/setup-kache
             with:
               key-prefix: minimal
       - env:
@@ -143,7 +143,7 @@ jobs:
     runs-on: ubuntu-latest-16-cores
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           # The first parent includes the preceding layer for native stacks.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
@@ -151,7 +151,7 @@ jobs:
       - parallel:
           - name: Install Rust toolchain
             run: rustc --version
-          - uses: ./.github/actions/setup-kache
+          - uses: $/.github/actions/setup-kache
             with:
               key-prefix: mutants
               mise-tools: github:sourcefrog/cargo-mutants
@@ -196,6 +196,6 @@ jobs:
       group: update-testsuite-badge
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
       - name: Publish test suite badge JSON
         run: ./scripts/testsuite-badge --publish-branch badges
