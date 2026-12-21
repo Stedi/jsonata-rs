@@ -73,5 +73,15 @@
     "comment": "A decimal period specifier is still matched as am/pm and does not fix the preceding field width",
     "expr": "[$toMillis('2018-01-01 12pm', '[Y]-[M]-[D] [h1][P1]'), $toMillis('2018-01-01 12:30:45.12pm', '[Y]-[M]-[D] [h]:[m]:[s].[f001][P1]'), $toMillis('2018-01-01 12:30+1pm', '[Y]-[M]-[D] [h]:[m][Z01][P1]')]",
     "result": [1514808000000, 1514809845120, 1514806200000]
+  },
+  {
+    "comment": "Timezone offset pushing a boundary timestamp past MAX_MILLIS returns undefined",
+    "expr": "$toMillis('275760-09-13T00:00:00-00:01', '[Y]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01]')",
+    "undefinedResult": true
+  },
+  {
+    "comment": "Timezone offset pulling a timestamp back onto MAX_MILLIS succeeds",
+    "expr": "$toMillis('275760-09-13T00:01:00+00:01', '[Y]-[M01]-[D01]T[H01]:[m01]:[s01][Z01:01]')",
+    "result": 8640000000000000
   }
 ]

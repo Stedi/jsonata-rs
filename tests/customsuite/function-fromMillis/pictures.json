@@ -38,5 +38,25 @@
     "comment": "A period is formatted as a name whatever its presentation",
     "expr": "$fromMillis(1521801216617, '[P1]|[PN]|[PI]', '+1400')",
     "result": "am|AM|am"
+  },
+  {
+    "comment": "Timezone offsets with minutes >= 60 are rejected as invalid offsets",
+    "expr": "['+0060', '-0060', '+0099', '+2299'].$fromMillis(0, undefined, $)",
+    "result": [
+      "0NaN-NaN-NaNTNaN:NaN:NaN.NaN+0N:aN",
+      "0NaN-NaN-NaNTNaN:NaN:NaN.NaN+0N:aN",
+      "0NaN-NaN-NaNTNaN:NaN:NaN.NaN+0N:aN",
+      "0NaN-NaN-NaNTNaN:NaN:NaN.NaN+0N:aN"
+    ]
+  },
+  {
+    "comment": "$now rejects timezone offsets with minutes >= 60",
+    "expr": "$now('[Y0001]', '+0060')",
+    "code": "T0410"
+  },
+  {
+    "comment": "A trailing separator in a decimal picture does not create a zero repeat interval",
+    "expr": "[$fromMillis(0, '[Y0001,]'), $fromMillis(0, '[Y0001:]')]",
+    "result": ["1970", "1970"]
   }
 ]
