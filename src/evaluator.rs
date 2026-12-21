@@ -19,6 +19,8 @@ use std::time::Instant;
 use super::parser::ast::*;
 use crate::{Error, Result};
 
+type EvalResult<T> = std::result::Result<T, Box<Error>>;
+
 static CHAIN_AST: OnceLock<Ast> = OnceLock::new();
 
 fn chain_ast() -> Result<&'static Ast> {
@@ -174,7 +176,7 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn check_limits(&self, inc_or_dec: bool) -> Result<()> {
+    fn check_limits(&self, inc_or_dec: bool) -> EvalResult<()> {
         if !self.has_limits {
             return Ok(());
         }
@@ -186,12 +188,12 @@ impl<'a> Evaluator<'a> {
         };
         if let (Some(started_at), Some(time_limit)) = (internal.started_at, internal.time_limit) {
             if started_at.elapsed().as_millis() >= time_limit as u128 {
-                return Err(Error::U1001Timeout);
+                return Err(Box::new(Error::U1001Timeout));
             }
         }
         if let Some(max_depth) = internal.max_depth {
             if internal.depth > max_depth {
-                return Err(Error::U1001StackOverflow);
+                return Err(Box::new(Error::U1001StackOverflow));
             }
         }
         Ok(())
@@ -203,36 +205,45 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
+        self.evaluate_inner(node, input, *frame).map_err(|e| *e)
+    }
+
+    fn evaluate_inner(
+        &self,
+        node: &Ast,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
         self.check_limits(true)?;
 
         let mut result = match node.kind {
             AstKind::Null => Value::null(self.arena),
             AstKind::Bool(b) => Value::bool(b),
             AstKind::String(ref s) => Value::string(self.arena, s),
-            AstKind::Template(ref parts) => self.evaluate_template(parts, input, *frame)?,
+            AstKind::Template(ref parts) => self.evaluate_template(parts, input, frame)?,
             AstKind::Number(n) => Value::number(self.arena, n),
             AstKind::Block(ref exprs) => self.evaluate_block(exprs, input, frame)?,
-            AstKind::Unary(ref op) => self.evaluate_unary_op(node, op, input, frame)?,
+            AstKind::Unary(ref op) => self.evaluate_unary_op_boxed(node, op, input, frame)?,
             AstKind::Binary(ref op, ref lhs, ref rhs) => {
                 self.evaluate_binary_op(node, op, lhs, rhs, input, frame)?
             }
-            AstKind::Var(ref name) => self.evaluate_var(name, input, frame)?,
+            AstKind::Var(ref name) => self.evaluate_var_boxed(name, input, frame)?,
             AstKind::Ternary {
                 ref cond,
                 ref truthy,
                 ref falsy,
             } => self.evaluate_ternary(cond, truthy, falsy.as_deref(), input, frame)?,
-            AstKind::Path(ref steps) => self.evaluate_path(node, steps, input, frame)?,
+            AstKind::Path(ref steps) => self.evaluate_path_boxed(node, steps, input, frame)?,
             AstKind::Name(ref name) => fn_lookup_internal(self.arena, input, name),
-            AstKind::Lambda { .. } => Value::lambda(self.arena, node, input, *frame),
+            AstKind::Lambda { .. } => Value::lambda(self.arena, node, input, frame),
             AstKind::Function {
                 ref proc,
                 ref args,
                 is_partial,
                 ..
             } => self.evaluate_function(input, proc, args, is_partial, frame, None)?,
-            AstKind::Wildcard => self.evaluate_wildcard(input)?,
-            AstKind::Descendent => self.evaluate_descendants(input)?,
+            AstKind::Wildcard => self.evaluate_wildcard_boxed(input)?,
+            AstKind::Descendent => self.evaluate_descendants_boxed(input)?,
             AstKind::Parent(ref ancestor) => ancestor
                 .as_deref()
                 .and_then(|label| frame.lookup(label))
@@ -242,27 +253,18 @@ impl<'a> Evaluator<'a> {
                 ref update,
                 ref delete,
             } => Value::transformer(self.arena, pattern, update, delete),
-            AstKind::Regex(ref regex_literal) => {
-                // Wrap the regex literal in a `Value::Regex` and return it
-                self.arena.alloc(Value::Regex(regex_literal.clone()))
-            }
-            AstKind::PartialArg => {
-                return Err(Error::U2000PartialApplicationUnsupported(node.char_index))
-            }
+            AstKind::Regex(ref regex_literal) => self.evaluate_regex(regex_literal),
+            AstKind::PartialArg => return Self::err_partial_arg(node.char_index),
             _ => unimplemented!("TODO: node kind not yet supported: {:#?}", node.kind),
         };
 
         if let Some(filters) = &node.predicates {
-            for filter in filters {
-                if let AstKind::Filter(ref expr) = filter.kind {
-                    result = self.evaluate_filter(expr, result, frame)?
-                }
-            }
+            result = self.apply_node_predicates(filters, result, frame)?;
         }
 
         if !matches!(node.kind, AstKind::Path(..)) {
             if let Some((char_index, ref object)) = node.group_by {
-                result = self.evaluate_group_expression(char_index, object, result, frame)?;
+                result = self.evaluate_group_expression_boxed(char_index, object, result, frame)?;
             }
         }
 
@@ -295,18 +297,104 @@ impl<'a> Evaluator<'a> {
     }
 
     #[inline(never)]
+    fn evaluate_unary_op_boxed(
+        &self,
+        node: &Ast,
+        op: &UnaryOp,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        self.evaluate_unary_op(node, op, input, &frame)
+            .map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn evaluate_var_boxed(
+        &self,
+        name: &str,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        self.evaluate_var(name, input, &frame).map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn evaluate_path_boxed(
+        &self,
+        node: &Ast,
+        steps: &[Ast],
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        self.evaluate_path(node, steps, input, &frame)
+            .map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn evaluate_wildcard_boxed(&self, input: &'a Value<'a>) -> EvalResult<&'a Value<'a>> {
+        self.evaluate_wildcard(input).map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn evaluate_descendants_boxed(&self, input: &'a Value<'a>) -> EvalResult<&'a Value<'a>> {
+        self.evaluate_descendants(input).map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn evaluate_group_expression_boxed(
+        &self,
+        char_index: usize,
+        object: &[(Ast, Ast)],
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        self.evaluate_group_expression(char_index, object, input, &frame)
+            .map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn err_partial_arg(char_index: usize) -> EvalResult<&'a Value<'a>> {
+        Err(Box::new(Error::U2000PartialApplicationUnsupported(
+            char_index,
+        )))
+    }
+
+    #[inline(never)]
+    fn evaluate_regex(&self, regex_literal: &RegexLiteral) -> &'a Value<'a> {
+        self.arena
+            .alloc(Value::Regex(Box::new(regex_literal.clone())))
+    }
+
+    #[inline(never)]
+    fn apply_node_predicates(
+        &self,
+        filters: &[Ast],
+        mut result: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        for filter in filters {
+            if let AstKind::Filter(ref expr) = filter.kind {
+                result = self
+                    .evaluate_filter(expr, result, &frame)
+                    .map_err(Box::new)?;
+            }
+        }
+        Ok(result)
+    }
+
+    #[inline(never)]
     fn evaluate_template(
         &self,
         parts: &[TemplatePart],
         input: &'a Value<'a>,
         frame: Frame<'a>,
-    ) -> Result<&'a Value<'a>> {
+    ) -> EvalResult<&'a Value<'a>> {
         let mut out = String::new();
         for part in parts {
             match part {
                 TemplatePart::Text(text) => out.push_str(text),
                 TemplatePart::Expr(expr) => {
-                    let val = self.evaluate(expr, input, &frame)?;
+                    let val = self.evaluate_inner(expr, input, frame)?;
                     if !val.is_undefined() {
                         let s = fn_string(
                             self.fn_context("string", expr.char_index, input, &frame),
@@ -324,16 +412,16 @@ impl<'a> Evaluator<'a> {
         &self,
         exprs: &[Ast],
         input: &'a Value<'a>,
-        frame: &Frame<'a>,
-    ) -> Result<&'a Value<'a>> {
-        let frame = Frame::new_with_parent(frame);
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        let frame = Frame::new_with_parent(&frame);
         if exprs.is_empty() {
             return Ok(Value::undefined());
         }
 
         let mut result = Value::undefined();
         for expr in exprs {
-            result = self.evaluate(expr, input, &frame)?;
+            result = self.evaluate_inner(expr, input, frame)?;
         }
 
         Ok(result)
@@ -616,11 +704,11 @@ impl<'a> Evaluator<'a> {
         lhs_ast: &Ast,
         rhs_ast: &Ast,
         input: &'a Value<'a>,
-        frame: &Frame<'a>,
-    ) -> Result<&'a Value<'a>> {
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
         if *op == BinaryOp::Bind {
             if let AstKind::Var(ref name) = lhs_ast.kind {
-                let rhs = self.evaluate(rhs_ast, input, frame)?;
+                let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
                 frame.bind(name, rhs);
                 return Ok(rhs);
             }
@@ -629,7 +717,7 @@ impl<'a> Evaluator<'a> {
 
         // NOTE: rhs is not evaluated until absolutely necessary to support short circuiting
         // of boolean expressions.
-        let lhs = self.evaluate(lhs_ast, input, frame)?;
+        let lhs = self.evaluate_inner(lhs_ast, input, frame)?;
 
         match op {
             BinaryOp::Add
@@ -637,41 +725,9 @@ impl<'a> Evaluator<'a> {
             | BinaryOp::Multiply
             | BinaryOp::Divide
             | BinaryOp::Modulus => {
-                let rhs = self.evaluate(rhs_ast, input, frame)?;
-
-                if !lhs.is_undefined() && !lhs.is_valid_number()? {
-                    return Err(Error::T2001LeftSideNotNumber(
-                        node.char_index,
-                        op.to_string(),
-                    ));
-                }
-
-                if !rhs.is_undefined() && !rhs.is_valid_number()? {
-                    return Err(Error::T2002RightSideNotNumber(
-                        node.char_index,
-                        op.to_string(),
-                    ));
-                }
-
-                if lhs.is_undefined() || rhs.is_undefined() {
-                    return Ok(Value::undefined());
-                }
-
-                let lhs = lhs.as_f64();
-                let rhs = rhs.as_f64();
-
-                let result = match op {
-                    BinaryOp::Add => lhs + rhs,
-                    BinaryOp::Subtract => lhs - rhs,
-                    BinaryOp::Multiply => lhs * rhs,
-                    BinaryOp::Divide => lhs / rhs,
-                    BinaryOp::Modulus => lhs % rhs,
-                    _ => unreachable!(),
-                };
-
-                Ok(Value::number(self.arena, result))
+                let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
+                self.finish_arithmetic_op(node.char_index, op, lhs, rhs)
             }
-
             BinaryOp::LessThan
             | BinaryOp::LessThanEqual
             | BinaryOp::GreaterThan
@@ -682,55 +738,15 @@ impl<'a> Evaluator<'a> {
                     {
                         return Ok(Value::undefined());
                     }
-                } else if let Some(res) = eval_literal_cmp(op, lhs, rhs_ast, node.char_index) {
+                } else if let Some(res) =
+                    Self::eval_literal_cmp_boxed(op, lhs, rhs_ast, node.char_index)
+                {
                     return Ok(Value::bool(res?));
                 }
 
-                let rhs = self.evaluate(rhs_ast, input, frame)?;
-
-                for operand in [lhs, rhs] {
-                    if !matches!(
-                        operand,
-                        Value::Number(_) | Value::String(_) | Value::Undefined
-                    ) {
-                        return Err(Error::T2010BinaryOpTypes(node.char_index, op.to_string()));
-                    }
-                }
-
-                if lhs.is_undefined() || rhs.is_undefined() {
-                    return Ok(Value::undefined());
-                }
-
-                if lhs.is_number() && rhs.is_number() {
-                    let lhs = lhs.as_f64();
-                    let rhs = rhs.as_f64();
-                    return Ok(Value::bool(match op {
-                        BinaryOp::LessThan => lhs < rhs,
-                        BinaryOp::LessThanEqual => lhs <= rhs,
-                        BinaryOp::GreaterThan => lhs > rhs,
-                        BinaryOp::GreaterThanEqual => lhs >= rhs,
-                        _ => unreachable!(),
-                    }));
-                }
-
-                if let (Value::String(ref lhs), Value::String(ref rhs)) = (lhs, rhs) {
-                    return Ok(Value::bool(match op {
-                        BinaryOp::LessThan => lhs < rhs,
-                        BinaryOp::LessThanEqual => lhs <= rhs,
-                        BinaryOp::GreaterThan => lhs > rhs,
-                        BinaryOp::GreaterThanEqual => lhs >= rhs,
-                        _ => unreachable!(),
-                    }));
-                }
-
-                Err(Error::T2009BinaryOpMismatch(
-                    node.char_index,
-                    lhs.to_string(),
-                    rhs.to_string(),
-                    op.to_string(),
-                ))
+                let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
+                self.finish_comparison_op(node.char_index, op, lhs, rhs)
             }
-
             BinaryOp::Equal | BinaryOp::NotEqual => {
                 if lhs.is_undefined() {
                     if is_plain_ast(rhs_ast)
@@ -744,7 +760,7 @@ impl<'a> Evaluator<'a> {
                     {
                         return Ok(Value::bool(false));
                     }
-                    let _ = self.evaluate(rhs_ast, input, frame)?;
+                    let _ = self.evaluate_inner(rhs_ast, input, frame)?;
                     return Ok(Value::bool(false));
                 }
 
@@ -756,181 +772,313 @@ impl<'a> Evaluator<'a> {
                     }));
                 }
 
-                let rhs = self.evaluate(rhs_ast, input, frame)?;
+                let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
 
                 if rhs.is_undefined() {
                     return Ok(Value::bool(false));
                 }
-
                 Ok(Value::bool(match op {
                     BinaryOp::Equal => lhs == rhs,
                     BinaryOp::NotEqual => lhs != rhs,
                     _ => unreachable!(),
                 }))
             }
-
             BinaryOp::Range => {
-                let rhs = self.evaluate(rhs_ast, input, frame)?;
-
-                if !lhs.is_undefined() && !lhs.is_integer() {
-                    return Err(Error::T2003LeftSideNotInteger(node.char_index));
-                };
-
-                if !rhs.is_undefined() && !rhs.is_integer() {
-                    return Err(Error::T2004RightSideNotInteger(node.char_index));
-                }
-
-                if lhs.is_undefined() || rhs.is_undefined() {
-                    return Ok(Value::undefined());
-                }
-
-                let lhs_f = lhs.as_f64();
-                let rhs_f = rhs.as_f64();
-
-                if lhs_f > rhs_f {
-                    return Ok(Value::undefined());
-                }
-
-                let size_f = rhs_f - lhs_f + 1.0;
-                if size_f > 10_000_000.0 {
-                    return Err(Error::D2014RangeOutOfBounds(
-                        node.char_index,
-                        size_f as isize,
-                    ));
-                }
-
-                let lhs = isize::try_from(lhs_f as i128)
-                    .map_err(|_| Error::D1001NumberOfOutRange(lhs_f))?;
-                let rhs = isize::try_from(rhs_f as i128)
-                    .map_err(|_| Error::D1001NumberOfOutRange(rhs_f))?;
-
-                Ok(Value::range(self.arena, lhs, rhs))
+                let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
+                self.finish_range_op(node.char_index, lhs, rhs)
             }
-
             BinaryOp::Concat => {
-                let rhs = self.evaluate(rhs_ast, input, frame)?;
-                let lhs_str = if lhs.is_undefined() {
-                    None
-                } else if lhs.is_string() {
-                    Some(lhs)
-                } else {
-                    Some(fn_string(
-                        self.fn_context("string", node.char_index, input, frame),
-                        &[lhs],
-                    )?)
-                };
-                let rhs_str = if rhs.is_undefined() {
-                    None
-                } else if rhs.is_string() {
-                    Some(rhs)
-                } else {
-                    Some(fn_string(
-                        self.fn_context("string", node.char_index, input, frame),
-                        &[rhs],
-                    )?)
-                };
-                match (lhs_str, rhs_str) {
-                    (Some(l), Some(r)) => {
-                        let ls = l.as_str();
-                        let rs = r.as_str();
-                        let mut result = BumpString::with_capacity_in(
-                            ls.len().saturating_add(rs.len()),
-                            self.arena,
-                        );
-                        result.push_str(&ls);
-                        result.push_str(&rs);
-                        Ok(self.arena.alloc(Value::String(result)))
-                    }
-                    (Some(l), None) => Ok(l),
-                    (None, Some(r)) => Ok(r),
-                    (None, None) => Ok(Value::string(self.arena, "")),
-                }
+                let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
+                self.finish_concat_op(node.char_index, lhs, rhs, input, frame)
             }
-
             BinaryOp::And => Ok(Value::bool(
-                lhs.is_truthy() && self.evaluate(rhs_ast, input, frame)?.is_truthy(),
+                lhs.is_truthy() && self.evaluate_inner(rhs_ast, input, frame)?.is_truthy(),
             )),
-
             BinaryOp::Or => Ok(Value::bool(
-                lhs.is_truthy() || self.evaluate(rhs_ast, input, frame)?.is_truthy(),
+                lhs.is_truthy() || self.evaluate_inner(rhs_ast, input, frame)?.is_truthy(),
             )),
-
             BinaryOp::Coalesce => {
                 if lhs.is_undefined() {
-                    self.evaluate(rhs_ast, input, frame)
+                    self.evaluate_inner(rhs_ast, input, frame)
                 } else {
                     Ok(lhs)
                 }
             }
-
             BinaryOp::Default => {
                 if lhs.is_truthy() {
                     Ok(lhs)
                 } else {
-                    self.evaluate(rhs_ast, input, frame)
+                    self.evaluate_inner(rhs_ast, input, frame)
                 }
             }
-
-            BinaryOp::Apply => {
-                if let AstKind::Function {
-                    ref proc,
-                    ref args,
-                    is_partial: false,
-                    ..
-                } = rhs_ast.kind
-                {
-                    // Function invocation with lhs as the first argument
-                    Ok(self.evaluate_function(input, proc, args, false, frame, Some(lhs))?)
-                } else {
-                    let rhs = self.evaluate(rhs_ast, input, frame)?;
-
-                    if !rhs.is_function() {
-                        return Err(Error::T2006RightSideNotFunction(rhs_ast.char_index));
-                    }
-
-                    if lhs.is_function() {
-                        // Apply function chaining
-                        let chain = self.evaluate(chain_ast()?, Value::undefined(), frame)?;
-
-                        Ok(self.apply_function(
-                            lhs_ast.char_index,
-                            Value::undefined(),
-                            chain,
-                            &[lhs, rhs],
-                            frame,
-                        )?)
-                    } else {
-                        let result = self.apply_function(
-                            rhs_ast.char_index,
-                            Value::undefined(),
-                            rhs,
-                            &[lhs],
-                            frame,
-                        )?;
-                        self.trampoline_evaluate_value(result, Value::undefined(), frame)
-                    }
-                }
-            }
-
+            BinaryOp::Apply => self.evaluate_apply_op(lhs_ast, rhs_ast, lhs, input, frame),
             BinaryOp::In => {
-                let rhs = self.evaluate(rhs_ast, input, frame)?;
+                let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
+                Ok(Self::finish_in_op(lhs, rhs))
+            }
+            _ => unimplemented!("TODO: binary op not supported yet: {:#?}", *op),
+        }
+    }
 
-                if lhs.is_undefined() || rhs.is_undefined() {
-                    return Ok(Value::bool(false));
-                }
+    #[inline(never)]
+    fn finish_arithmetic_op(
+        &self,
+        char_index: usize,
+        op: &BinaryOp,
+        lhs: &'a Value<'a>,
+        rhs: &'a Value<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        if !lhs.is_undefined() && !lhs.is_valid_number().map_err(Box::new)? {
+            return Err(Box::new(Error::T2001LeftSideNotNumber(
+                char_index,
+                op.to_string(),
+            )));
+        }
 
-                let rhs = Value::wrap_in_array_if_needed(self.arena, rhs, ArrayFlags::empty());
+        if !rhs.is_undefined() && !rhs.is_valid_number().map_err(Box::new)? {
+            return Err(Box::new(Error::T2002RightSideNotNumber(
+                char_index,
+                op.to_string(),
+            )));
+        }
 
-                for item in rhs.members() {
-                    if Self::strict_eq(item, lhs) {
-                        return Ok(Value::bool(true));
-                    }
-                }
+        if lhs.is_undefined() || rhs.is_undefined() {
+            return Ok(Value::undefined());
+        }
 
-                Ok(Value::bool(false))
+        let lhs = lhs.as_f64();
+        let rhs = rhs.as_f64();
+
+        let result = match op {
+            BinaryOp::Add => lhs + rhs,
+            BinaryOp::Subtract => lhs - rhs,
+            BinaryOp::Multiply => lhs * rhs,
+            BinaryOp::Divide => lhs / rhs,
+            BinaryOp::Modulus => lhs % rhs,
+            _ => unreachable!(),
+        };
+
+        Ok(Value::number(self.arena, result))
+    }
+
+    #[inline(never)]
+    fn eval_literal_cmp_boxed(
+        op: &BinaryOp,
+        lhs: &Value<'_>,
+        rhs_ast: &Ast,
+        char_index: usize,
+    ) -> Option<EvalResult<bool>> {
+        eval_literal_cmp(op, lhs, rhs_ast, char_index).map(|res| res.map_err(Box::new))
+    }
+
+    #[inline(never)]
+    fn finish_comparison_op(
+        &self,
+        char_index: usize,
+        op: &BinaryOp,
+        lhs: &'a Value<'a>,
+        rhs: &'a Value<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        for operand in [lhs, rhs] {
+            if !matches!(
+                operand,
+                Value::Number(_) | Value::String(_) | Value::Undefined
+            ) {
+                return Err(Box::new(Error::T2010BinaryOpTypes(
+                    char_index,
+                    op.to_string(),
+                )));
+            }
+        }
+
+        if lhs.is_undefined() || rhs.is_undefined() {
+            return Ok(Value::undefined());
+        }
+
+        if lhs.is_number() && rhs.is_number() {
+            let lhs = lhs.as_f64();
+            let rhs = rhs.as_f64();
+            return Ok(Value::bool(match op {
+                BinaryOp::LessThan => lhs < rhs,
+                BinaryOp::LessThanEqual => lhs <= rhs,
+                BinaryOp::GreaterThan => lhs > rhs,
+                BinaryOp::GreaterThanEqual => lhs >= rhs,
+                _ => unreachable!(),
+            }));
+        }
+
+        if let (Value::String(ref lhs), Value::String(ref rhs)) = (lhs, rhs) {
+            return Ok(Value::bool(match op {
+                BinaryOp::LessThan => lhs < rhs,
+                BinaryOp::LessThanEqual => lhs <= rhs,
+                BinaryOp::GreaterThan => lhs > rhs,
+                BinaryOp::GreaterThanEqual => lhs >= rhs,
+                _ => unreachable!(),
+            }));
+        }
+
+        Err(Box::new(Error::T2009BinaryOpMismatch(
+            char_index,
+            lhs.to_string(),
+            rhs.to_string(),
+            op.to_string(),
+        )))
+    }
+
+    #[inline(never)]
+    fn finish_range_op(
+        &self,
+        char_index: usize,
+        lhs: &'a Value<'a>,
+        rhs: &'a Value<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        if !lhs.is_undefined() && !lhs.is_integer() {
+            return Err(Box::new(Error::T2003LeftSideNotInteger(char_index)));
+        }
+
+        if !rhs.is_undefined() && !rhs.is_integer() {
+            return Err(Box::new(Error::T2004RightSideNotInteger(char_index)));
+        }
+
+        if lhs.is_undefined() || rhs.is_undefined() {
+            return Ok(Value::undefined());
+        }
+
+        let lhs_f = lhs.as_f64();
+        let rhs_f = rhs.as_f64();
+
+        if lhs_f > rhs_f {
+            return Ok(Value::undefined());
+        }
+
+        let size_f = rhs_f - lhs_f + 1.0;
+        if size_f > 10_000_000.0 {
+            return Err(Box::new(Error::D2014RangeOutOfBounds(
+                char_index,
+                size_f as isize,
+            )));
+        }
+
+        let lhs = isize::try_from(lhs_f as i128)
+            .map_err(|_| Box::new(Error::D1001NumberOfOutRange(lhs_f)))?;
+        let rhs = isize::try_from(rhs_f as i128)
+            .map_err(|_| Box::new(Error::D1001NumberOfOutRange(rhs_f)))?;
+
+        Ok(Value::range(self.arena, lhs, rhs))
+    }
+
+    #[inline(never)]
+    fn finish_concat_op(
+        &self,
+        char_index: usize,
+        lhs: &'a Value<'a>,
+        rhs: &'a Value<'a>,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        let lhs_str = if lhs.is_undefined() {
+            None
+        } else if lhs.is_string() {
+            Some(lhs)
+        } else {
+            Some(
+                fn_string(self.fn_context("string", char_index, input, &frame), &[lhs])
+                    .map_err(Box::new)?,
+            )
+        };
+        let rhs_str = if rhs.is_undefined() {
+            None
+        } else if rhs.is_string() {
+            Some(rhs)
+        } else {
+            Some(
+                fn_string(self.fn_context("string", char_index, input, &frame), &[rhs])
+                    .map_err(Box::new)?,
+            )
+        };
+        match (lhs_str, rhs_str) {
+            (Some(l), Some(r)) => {
+                let ls = l.as_str();
+                let rs = r.as_str();
+                let mut result =
+                    BumpString::with_capacity_in(ls.len().saturating_add(rs.len()), self.arena);
+                result.push_str(&ls);
+                result.push_str(&rs);
+                Ok(self.arena.alloc(Value::String(result)))
+            }
+            (Some(l), None) => Ok(l),
+            (None, Some(r)) => Ok(r),
+            (None, None) => Ok(Value::string(self.arena, "")),
+        }
+    }
+
+    #[inline(never)]
+    fn evaluate_apply_op(
+        &self,
+        lhs_ast: &Ast,
+        rhs_ast: &Ast,
+        lhs: &'a Value<'a>,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        if let AstKind::Function {
+            ref proc,
+            ref args,
+            is_partial: false,
+            ..
+        } = rhs_ast.kind
+        {
+            // Function invocation with lhs as the first argument
+            self.evaluate_function(input, proc, args, false, frame, Some(lhs))
+        } else {
+            let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
+
+            if !rhs.is_function() {
+                return Err(Box::new(Error::T2006RightSideNotFunction(
+                    rhs_ast.char_index,
+                )));
             }
 
-            _ => unimplemented!("TODO: binary op not supported yet: {:#?}", *op),
+            if lhs.is_function() {
+                // Apply function chaining
+                let chain =
+                    self.evaluate_inner(chain_ast().map_err(Box::new)?, Value::undefined(), frame)?;
+
+                self.apply_function_inner(
+                    lhs_ast.char_index,
+                    Value::undefined(),
+                    chain,
+                    &[lhs, rhs],
+                    frame,
+                )
+            } else {
+                let result = self.apply_function_inner(
+                    rhs_ast.char_index,
+                    Value::undefined(),
+                    rhs,
+                    &[lhs],
+                    frame,
+                )?;
+                self.trampoline_evaluate_value_inner(result)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn finish_in_op(lhs: &'a Value<'a>, rhs: &'a Value<'a>) -> &'a Value<'a> {
+        if lhs.is_undefined() {
+            return Value::bool(false);
+        }
+
+        if rhs.is_array() {
+            for item in rhs.members() {
+                if Self::strict_eq(item, lhs) {
+                    return Value::bool(true);
+                }
+            }
+            Value::bool(false)
+        } else {
+            Value::bool(Self::strict_eq(rhs, lhs))
         }
     }
 
@@ -951,13 +1099,13 @@ impl<'a> Evaluator<'a> {
         truthy: &Ast,
         falsy: Option<&Ast>,
         input: &'a Value<'a>,
-        frame: &Frame<'a>,
-    ) -> Result<&'a Value<'a>> {
-        let cond = self.evaluate(cond, input, frame)?;
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        let cond = self.evaluate_inner(cond, input, frame)?;
         if cond.is_truthy() {
-            self.evaluate(truthy, input, frame)
+            self.evaluate_inner(truthy, input, frame)
         } else if let Some(falsy) = falsy {
-            self.evaluate(falsy, input, frame)
+            self.evaluate_inner(falsy, input, frame)
         } else {
             Ok(Value::undefined())
         }
@@ -1785,27 +1933,18 @@ impl<'a> Evaluator<'a> {
         proc: &Ast,
         args: &[Ast],
         is_partial: bool,
-        frame: &Frame<'a>,
+        frame: Frame<'a>,
         context: Option<&'a Value<'a>>,
-    ) -> Result<&'a Value<'a>> {
+    ) -> EvalResult<&'a Value<'a>> {
         if is_partial {
-            return self.evaluate_partial_application(input, proc, args, frame);
+            return self.evaluate_partial_application_boxed(input, proc, args, frame);
         }
 
-        let evaluated_proc = self.evaluate(proc, input, frame)?;
+        let evaluated_proc = self.evaluate_inner(proc, input, frame)?;
 
         // Help the user out if they forgot a '$'
         if evaluated_proc.is_undefined() {
-            if let AstKind::Path(ref steps) = proc.kind {
-                if let AstKind::Name(ref name) = steps[0].kind {
-                    if frame.lookup(name).is_some() || lookup_builtin(name).is_some() {
-                        return Err(Error::T1005InvokedNonFunctionSuggest(
-                            proc.char_index,
-                            name.clone(),
-                        ));
-                    }
-                }
-            }
+            Self::check_missing_var_sigil(proc, frame)?;
         }
 
         let mut total_args = args.len();
@@ -1821,10 +1960,10 @@ impl<'a> Evaluator<'a> {
                 }
             }
             for (slot, arg) in dst.zip(args) {
-                *slot = self.evaluate(arg, input, frame)?;
+                *slot = self.evaluate_inner(arg, input, frame)?;
             }
 
-            self.apply_function(proc.char_index, input, evaluated_proc, arg_slice, frame)?
+            self.apply_function_inner(proc.char_index, input, evaluated_proc, arg_slice, frame)?
         } else {
             let mut evaluated_args = BumpVec::with_capacity_in(total_args, self.arena);
 
@@ -1833,10 +1972,10 @@ impl<'a> Evaluator<'a> {
             }
 
             for arg in args {
-                evaluated_args.push(self.evaluate(arg, input, frame)?);
+                evaluated_args.push(self.evaluate_inner(arg, input, frame)?);
             }
 
-            self.apply_function(
+            self.apply_function_inner(
                 proc.char_index,
                 input,
                 evaluated_proc,
@@ -1845,24 +1984,53 @@ impl<'a> Evaluator<'a> {
             )?
         };
 
-        let result = self.trampoline_evaluate_value(result, input, frame)?;
+        self.trampoline_evaluate_value_inner(result)
+    }
 
-        Ok(result)
+    #[inline(never)]
+    fn evaluate_partial_application_boxed(
+        &self,
+        input: &'a Value<'a>,
+        proc: &Ast,
+        args: &[Ast],
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        self.evaluate_partial_application(input, proc, args, &frame)
+            .map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn check_missing_var_sigil(proc: &Ast, frame: Frame<'a>) -> EvalResult<()> {
+        if let AstKind::Path(ref steps) = proc.kind {
+            if let Some(first) = steps.first() {
+                if let AstKind::Name(ref name) = first.kind {
+                    if frame.lookup(name).is_some() || lookup_builtin(name).is_some() {
+                        return Err(Box::new(Error::T1005InvokedNonFunctionSuggest(
+                            proc.char_index,
+                            name.clone(),
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Iteratively evaluate a function until a non-function value is returned.
-    fn trampoline_evaluate_value(
+    fn trampoline_evaluate_value(&self, result: &'a Value<'a>) -> Result<&'a Value<'a>> {
+        self.trampoline_evaluate_value_inner(result).map_err(|e| *e)
+    }
+
+    fn trampoline_evaluate_value_inner(
         &self,
         mut result: &'a Value<'a>,
-        _input: &'a Value<'a>,
-        _frame: &Frame<'a>,
-    ) -> Result<&'a Value<'a>> {
+    ) -> EvalResult<&'a Value<'a>> {
         // Trampoline loop for tail-call optimization
         // TODO: This loop needs help
         while let Value::Lambda {
             ref ast,
             input: lambda_input,
-            frame: ref lambda_frame,
+            frame: lambda_frame,
             ..
         } = result
         {
@@ -1876,30 +2044,34 @@ impl<'a> Evaluator<'a> {
                     ref proc, ref args, ..
                 } = body.kind
                 {
-                    let next = self.evaluate(proc, lambda_input, lambda_frame)?;
+                    let next = self.evaluate_inner(proc, lambda_input, *lambda_frame)?;
                     let mut stack_args = [Value::undefined(); 8];
                     if let Some(arg_slice) = stack_args.get_mut(..args.len()) {
                         for (slot, arg) in arg_slice.iter_mut().zip(args) {
-                            *slot = self.evaluate(arg, lambda_input, lambda_frame)?;
+                            *slot = self.evaluate_inner(arg, lambda_input, *lambda_frame)?;
                         }
-                        result = self.apply_function(
+                        result = self.apply_function_inner(
                             proc.char_index,
                             lambda_input,
                             next,
                             arg_slice,
-                            lambda_frame,
+                            *lambda_frame,
                         )?;
                     } else {
                         let mut evaluated_args = BumpVec::with_capacity_in(args.len(), self.arena);
                         for arg in args {
-                            evaluated_args.push(self.evaluate(arg, lambda_input, lambda_frame)?);
+                            evaluated_args.push(self.evaluate_inner(
+                                arg,
+                                lambda_input,
+                                *lambda_frame,
+                            )?);
                         }
-                        result = self.apply_function(
+                        result = self.apply_function_inner(
                             proc.char_index,
                             lambda_input,
                             next,
                             &evaluated_args,
-                            lambda_frame,
+                            *lambda_frame,
                         )?;
                     }
                 } else {
@@ -1921,92 +2093,183 @@ impl<'a> Evaluator<'a> {
         evaluated_args: &[&'a Value<'a>],
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
+        self.apply_function_inner(char_index, input, evaluated_proc, evaluated_args, *frame)
+            .map_err(|e| *e)
+    }
+
+    fn apply_function_inner(
+        &self,
+        char_index: usize,
+        input: &'a Value<'a>,
+        evaluated_proc: &'a Value<'a>,
+        evaluated_args: &[&'a Value<'a>],
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
         match evaluated_proc {
             Value::Lambda {
                 ref ast,
-                ref frame,
+                frame: lambda_frame,
                 input: lambda_input,
                 ..
             } => {
                 if let AstKind::Lambda {
-                    ref name,
                     ref body,
                     ref args,
                     ref signature,
                     ..
                 } = ast.kind
                 {
-                    let validated;
-                    let bound_args: &[&'a Value<'a>] = if let Some(sig) = signature.as_deref() {
-                        validated =
-                            sig.validate(self.arena, char_index, name, evaluated_args, input)?;
-                        validated.as_slice()
+                    let frame = if signature.is_some() {
+                        self.bind_validated_lambda_args(
+                            ast,
+                            char_index,
+                            evaluated_args,
+                            input,
+                            *lambda_frame,
+                        )?
                     } else {
-                        evaluated_args
+                        Self::bind_lambda_args(args, evaluated_args, *lambda_frame)
                     };
 
-                    // Create a new frame for use in the lambda, so it can have locals
-                    let frame = Frame::new_with_parent(frame);
-
-                    // Bind the arguments to their respective names
-                    for (index, arg) in args.iter().enumerate() {
-                        if let AstKind::Var(ref name) = arg.kind {
-                            frame.bind(
-                                name,
-                                bound_args
-                                    .get(index)
-                                    .copied()
-                                    .unwrap_or_else(Value::undefined),
-                            );
-                        } else {
-                            unreachable!()
-                        }
-                    }
-
-                    // Evaluate the lambda!
-                    self.evaluate(body, lambda_input, &frame)
+                    self.evaluate_inner(body, lambda_input, frame)
                 } else {
                     unreachable!()
                 }
             }
             Value::NativeFn { name, func, .. } => {
-                let context = self.fn_context(name, char_index, input, frame);
-                func(context, evaluated_args)
+                self.call_native_fn(name, *func, char_index, input, evaluated_args, frame)
             }
             Value::Transformer {
                 ref pattern,
                 ref update,
                 ref delete,
-            } => {
-                let input = match evaluated_args {
-                    [] => {
-                        return Err(Error::T0410ArgumentNotValid(
-                            char_index,
-                            1,
-                            "transform".to_string(),
-                        ));
-                    }
-                    [input] => input,
-                    _ => {
-                        return Err(Error::T0410ArgumentNotValid(
-                            char_index,
-                            2,
-                            "transform".to_string(),
-                        ));
-                    }
-                };
-                self.apply_transformer(input, pattern, update, delete, frame)
-            }
+            } => self.call_transformer(char_index, evaluated_args, pattern, update, delete, frame),
             Value::Regex(ref regex_literal) => {
-                self.apply_regex(char_index, regex_literal, evaluated_args)
+                self.apply_regex_boxed(char_index, regex_literal, evaluated_args)
             }
             Value::RegexNext {
                 ref regex,
                 ref text,
                 offset,
-            } => self.build_regex_match(char_index, regex, text.as_str(), *offset, true),
-            _ => Err(Error::T1006InvokedNonFunction(char_index)),
+            } => self.build_regex_match_boxed(char_index, regex, text.as_str(), *offset, true),
+            _ => Err(Box::new(Error::T1006InvokedNonFunction(char_index))),
         }
+    }
+
+    #[inline(never)]
+    fn bind_lambda_args(
+        args: &[Ast],
+        bound_args: &[&'a Value<'a>],
+        parent: Frame<'a>,
+    ) -> Frame<'a> {
+        let frame = Frame::new_with_parent(&parent);
+        for (index, arg) in args.iter().enumerate() {
+            if let AstKind::Var(ref name) = arg.kind {
+                frame.bind(
+                    name,
+                    bound_args
+                        .get(index)
+                        .copied()
+                        .unwrap_or_else(Value::undefined),
+                );
+            } else {
+                unreachable!()
+            }
+        }
+        frame
+    }
+
+    #[inline(never)]
+    fn bind_validated_lambda_args(
+        &self,
+        ast: &Ast,
+        char_index: usize,
+        evaluated_args: &[&'a Value<'a>],
+        input: &'a Value<'a>,
+        parent: Frame<'a>,
+    ) -> EvalResult<Frame<'a>> {
+        let AstKind::Lambda {
+            ref name,
+            ref args,
+            signature: Some(ref sig),
+            ..
+        } = ast.kind
+        else {
+            unreachable!()
+        };
+        let validated = sig
+            .validate(self.arena, char_index, name, evaluated_args, input)
+            .map_err(Box::new)?;
+        Ok(Self::bind_lambda_args(args, validated.as_slice(), parent))
+    }
+
+    #[inline(never)]
+    fn call_native_fn(
+        &self,
+        name: &'a str,
+        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
+        char_index: usize,
+        input: &'a Value<'a>,
+        evaluated_args: &[&'a Value<'a>],
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        let context = self.fn_context(name, char_index, input, &frame);
+        func(context, evaluated_args).map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn call_transformer(
+        &self,
+        char_index: usize,
+        evaluated_args: &[&'a Value<'a>],
+        pattern: &Ast,
+        update: &Ast,
+        delete: &Option<Box<Ast>>,
+        frame: Frame<'a>,
+    ) -> EvalResult<&'a Value<'a>> {
+        let input = match evaluated_args {
+            [] => {
+                return Err(Box::new(Error::T0410ArgumentNotValid(
+                    char_index,
+                    1,
+                    "transform".to_string(),
+                )));
+            }
+            [input] => input,
+            _ => {
+                return Err(Box::new(Error::T0410ArgumentNotValid(
+                    char_index,
+                    2,
+                    "transform".to_string(),
+                )));
+            }
+        };
+        self.apply_transformer(input, pattern, update, delete, &frame)
+            .map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn apply_regex_boxed(
+        &self,
+        char_index: usize,
+        regex_literal: &RegexLiteral,
+        evaluated_args: &[&'a Value<'a>],
+    ) -> EvalResult<&'a Value<'a>> {
+        self.apply_regex(char_index, regex_literal, evaluated_args)
+            .map_err(Box::new)
+    }
+
+    #[inline(never)]
+    fn build_regex_match_boxed(
+        &self,
+        char_index: usize,
+        regex_literal: &RegexLiteral,
+        text: &str,
+        offset: usize,
+        is_next: bool,
+    ) -> EvalResult<&'a Value<'a>> {
+        self.build_regex_match(char_index, regex_literal, text, offset, is_next)
+            .map_err(Box::new)
     }
 
     fn apply_regex(
@@ -2557,6 +2820,11 @@ mod tests {
             (r#"-0 in [0]"#, "{}", "true"),
             (r#"null in [null]"#, "{}", "true"),
             (r#"1 in [1..3]"#, "{}", "true"),
+            (r#"missing in missing"#, "{}", "false"),
+            (r#"missing in [1, 2]"#, "{}", "false"),
+            (r#"1 in missing"#, "{}", "false"),
+            (r#"1 in 1"#, "{}", "true"),
+            (r#"1 in 2"#, "{}", "false"),
         ] {
             let expr = JsonAta::new(expr_src, &arena).unwrap();
             let out = expr.evaluate(Some(input), None).unwrap();
@@ -2619,6 +2887,17 @@ mod tests {
         ));
         assert!(eval_literal_cmp(&BinaryOp::LessThan, num_val, &non_plain, 0).is_none());
         assert!(eval_literal_cmp(&BinaryOp::LessThan, num_val, &bool_ast, 0).is_none());
+        assert!(matches!(
+            Evaluator::eval_literal_cmp_boxed(&BinaryOp::LessThanEqual, num_val, &num_ast, 0),
+            Some(Ok(true))
+        ));
+        assert!(matches!(
+            Evaluator::eval_literal_cmp_boxed(&BinaryOp::LessThan, str_val, &num_ast, 0),
+            Some(Err(err)) if matches!(*err, Error::T2009BinaryOpMismatch(..))
+        ));
+        assert!(
+            Evaluator::eval_literal_cmp_boxed(&BinaryOp::LessThan, num_val, &var_ast, 0).is_none()
+        );
 
         assert_eq!(eval_literal_eq(num_val, &num_ast), Some(true));
         assert_eq!(eval_literal_eq(str_val, &str_ast), Some(true));
@@ -2642,5 +2921,65 @@ mod tests {
         assert_eq!(plain_filter_var(&empty_var, false), None);
         assert_eq!(plain_filter_var(&non_plain_var, false), None);
         assert_eq!(plain_filter_var(&num_ast, false), None);
+    }
+
+    #[test]
+    fn partial_arg_outside_function_call_returns_u2000() {
+        let arena = Bump::new();
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+        let frame = Frame::new_in(&arena);
+        let ast = Ast::new(AstKind::PartialArg, 7);
+        let err = evaluator
+            .evaluate(&ast, Value::undefined(), &frame)
+            .unwrap_err();
+        assert!(matches!(err, Error::U2000PartialApplicationUnsupported(7)));
+    }
+
+    #[test]
+    fn comparison_and_boolean_operators_with_non_literal_operands() {
+        let arena = Bump::new();
+        for (expr_src, expected) in [
+            // Non-literal numeric comparisons bypass eval_literal_cmp and hit finish_comparison_op
+            ("($a := 1; $b := 2; $a < $b)", "true"),
+            ("($a := 2; $b := 2; $a < $b)", "false"),
+            ("($a := 3; $b := 2; $a < $b)", "false"),
+            ("($a := 1; $b := 2; $a <= $b)", "true"),
+            ("($a := 2; $b := 2; $a <= $b)", "true"),
+            ("($a := 3; $b := 2; $a <= $b)", "false"),
+            ("($a := 1; $b := 2; $a > $b)", "false"),
+            ("($a := 2; $b := 2; $a > $b)", "false"),
+            ("($a := 3; $b := 2; $a > $b)", "true"),
+            ("($a := 1; $b := 2; $a >= $b)", "false"),
+            ("($a := 2; $b := 2; $a >= $b)", "true"),
+            ("($a := 3; $b := 2; $a >= $b)", "true"),
+            // Non-literal string comparisons hit finish_comparison_op
+            (r#"($a := "a"; $b := "b"; $a < $b)"#, "true"),
+            (r#"($a := "b"; $b := "b"; $a < $b)"#, "false"),
+            (r#"($a := "c"; $b := "b"; $a < $b)"#, "false"),
+            (r#"($a := "a"; $b := "b"; $a <= $b)"#, "true"),
+            (r#"($a := "b"; $b := "b"; $a <= $b)"#, "true"),
+            (r#"($a := "c"; $b := "b"; $a <= $b)"#, "false"),
+            (r#"($a := "a"; $b := "b"; $a > $b)"#, "false"),
+            (r#"($a := "b"; $b := "b"; $a > $b)"#, "false"),
+            (r#"($a := "c"; $b := "b"; $a > $b)"#, "true"),
+            (r#"($a := "a"; $b := "b"; $a >= $b)"#, "false"),
+            (r#"($a := "b"; $b := "b"; $a >= $b)"#, "true"),
+            (r#"($a := "c"; $b := "b"; $a >= $b)"#, "true"),
+            // Boolean short-circuiting and arithmetic subtraction
+            ("true and true", "true"),
+            ("true and false", "false"),
+            ("false and true", "false"),
+            ("false and false", "false"),
+            ("false and (1 + \"x\")", "false"),
+            ("true or false", "true"),
+            ("false or true", "true"),
+            ("false or false", "false"),
+            ("true or (1 + \"x\")", "true"),
+            ("5 - 3", "2"),
+        ] {
+            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let out = expr.evaluate(None, None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+        }
     }
 }
