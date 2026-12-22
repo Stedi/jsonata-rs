@@ -484,25 +484,19 @@ fn evaluate_replacement_string<'b>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Error, Expression};
 
     fn eval(expr: &str) -> String {
-        let arena = Bump::new();
-        let compiled = JsonAta::new(expr, &arena).unwrap();
-        let value = compiled.evaluate(None, None).unwrap();
-        if value.is_undefined() {
-            "undefined".to_string()
-        } else {
-            value.serialize(false)
-        }
+        let compiled = Expression::parse(expr).unwrap();
+        compiled
+            .evaluate_empty()
+            .unwrap()
+            .unwrap_or_else(|| "undefined".to_string())
     }
 
     fn eval_err(expr: &str) -> Error {
-        let arena = Bump::new();
-        let compiled = JsonAta::new(expr, &arena).unwrap();
-        compiled.evaluate(None, None).unwrap_err()
+        let compiled = Expression::parse(expr).unwrap();
+        compiled.evaluate_empty().unwrap_err()
     }
 
     #[test]

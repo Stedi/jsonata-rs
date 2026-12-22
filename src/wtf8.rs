@@ -432,9 +432,9 @@ impl PartialEq<&str> for Wtf8Buf {
     }
 }
 
-/// Arena-allocated WTF-8 string backing [`crate::Value::String`].
+/// Arena-allocated WTF-8 string backing `Value::String`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Wtf8String<'a>(BumpVec<'a, u8>);
+pub(crate) struct Wtf8String<'a>(BumpVec<'a, u8>);
 
 impl<'a> Wtf8String<'a> {
     pub fn with_capacity_in(capacity: usize, arena: &'a Bump) -> Self {
@@ -479,14 +479,6 @@ impl<'a> Wtf8String<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
-    }
-
-    pub fn code_points(&self) -> CodePoints<'_> {
-        self.as_wtf8().code_points()
-    }
-
-    pub fn code_point_indices(&self) -> CodePointIndices<'_> {
-        self.as_wtf8().code_point_indices()
     }
 
     pub fn code_point_count(&self) -> usize {

@@ -606,21 +606,18 @@ fn fit_table(atoms: &[ParamSpec], symbols: &[u8], to_end: bool) -> Vec<Vec<bool>
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Context, Error, Expression};
 
     #[test]
     fn t0410_reports_exact_argument_index() {
-        let arena = Bump::new();
         let cases = [
             ("(function($a, $b)<n+s:a>{[$a, $b]})(1, 2, true)", 3),
             ("(function($a)<s:s>{$a})(1)", 1),
             ("(function($a, $b)<sn?:s>{$a})('x', 1, 2)", 3),
         ];
         for (expr, expected_idx) in cases {
-            let parsed = JsonAta::new(expr, &arena).expect("valid expression");
-            let err = parsed.evaluate(None, None).expect_err("should fail");
+            let parsed = Expression::parse(expr).expect("valid expression");
+            let err = parsed.evaluate_empty().expect_err("should fail");
             match err {
                 Error::T0410ArgumentNotValid(_, idx, _, _) => {
                     assert_eq!(idx, expected_idx, "{expr}")
@@ -632,7 +629,6 @@ mod tests {
 
     #[test]
     fn t0412_reports_array_element_type_names() {
-        let arena = Bump::new();
         let cases = [
             ("λ($a)<a<a>>{$a}(1)", "arrays"),
             ("λ($a)<a<b>>{$a}(1)", "booleans"),
@@ -642,8 +638,8 @@ mod tests {
             ("λ($a)<a<s>>{$a}(1)", "strings"),
         ];
         for (expr, expected_type) in cases {
-            let parsed = JsonAta::new(expr, &arena).expect("valid expression");
-            let err = parsed.evaluate(None, None).expect_err("should fail");
+            let parsed = Expression::parse(expr).expect("valid expression");
+            let err = parsed.evaluate_empty().expect_err("should fail");
             match err {
                 Error::T0412ArgumentMustBeArrayOfType(_, 1, _, ref ty) => {
                     assert_eq!(ty, expected_type, "{expr}");
@@ -655,78 +651,84 @@ mod tests {
 
     #[test]
     fn signature_error_positions_lazy_quantifiers_and_heap_spillover() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         assert!(matches!(
-            JsonAta::new("λ($a)<n<n>>{$a}", &arena),
+            Expression::parse("λ($a)<n<n>>{$a}"),
             Err(Error::S0401InvalidTypeParameter(8, ref label)) if label == "n"
         ));
 
         assert!(matches!(
-            JsonAta::new("λ($a)<n(sa<n>)>{$a}", &arena),
+            Expression::parse("λ($a)<n(sa<n>)>{$a}"),
             Err(Error::S0402ChoiceWithParameterizedType(8, ref choice)) if choice == "sa<n>"
         ));
 
-        let parsed = JsonAta::new("λ($f,$b)<f<a<n>s:n>b>{$b}(λ($x){$x}, true)", &arena)
+        let parsed = Expression::parse("λ($f,$b)<f<a<n>s:n>b>{$b}(λ($x){$x}, true)")
             .expect("nested angle brackets in function subtype");
-        assert!(parsed.evaluate(None, None).expect("ok").as_bool());
+        assert_eq!(
+            ctx.evaluate_empty(&parsed).expect("ok").as_bool(),
+            Some(true)
+        );
 
-        let parsed = JsonAta::new("λ($a,$b,$c)<sn+?n-:a>{[$a,$b,$c]}('x', 1)", &arena)
+        let parsed = Expression::parse("λ($a,$b,$c)<sn+?n-:a>{[$a,$b,$c]}('x', 1)")
             .expect("lazy min before context param");
         assert_eq!(
-            parsed
-                .evaluate(Some("99"), None)
-                .expect("ok")
-                .serialize(false),
-            "[\"x\",1,99]"
+            parsed.evaluate_json("99").expect("ok").as_deref(),
+            Some("[\"x\",1,99]")
         );
 
-        let parsed = JsonAta::new("λ($a,$b,$c,$d)<n+?a+s:a>{$b}(1, 2, 3, 'x')", &arena)
+        let parsed = Expression::parse("λ($a,$b,$c,$d)<n+?a+s:a>{$b}(1, 2, 3, 'x')")
             .expect("lazy quantifier during backtracking");
-        assert_eq!(
-            parsed.evaluate(None, None).expect("ok").serialize(false),
-            "[2]"
-        );
+        assert_eq!(parsed.evaluate_empty().expect("ok").as_deref(), Some("[2]"));
 
-        let parsed = JsonAta::new("λ($a,$b)<ns->{$b}(1)", &arena).expect("valid");
-        let err = parsed.evaluate(Some("1"), None).expect_err("T0411");
+        let parsed = Expression::parse("λ($a,$b)<ns->{$b}(1)").expect("valid");
+        let err = parsed.evaluate_json("1").expect_err("T0411");
         assert!(matches!(err, Error::T0411IncompatibleContext(_, 2, _)));
 
-        let parsed = JsonAta::new("λ($a)<n+?>{$a}()", &arena).expect("valid");
+        let parsed = Expression::parse("λ($a)<n+?>{$a}()").expect("valid");
         assert!(matches!(
-            parsed.evaluate(None, None),
+            parsed.evaluate_empty(),
             Err(Error::T0410ArgumentNotValid(_, 1, _, _))
         ));
 
-        let parsed = JsonAta::new("λ($a,$b)<a<a<n>>s>{$b}([[1]], 'hi')", &arena).expect("valid");
-        assert_eq!(parsed.evaluate(None, None).expect("ok").as_str(), "hi");
-
-        let parsed = JsonAta::new("λ($a,$b)<n(sb)>{$b}(1, true)", &arena).expect("valid");
-        assert!(parsed.evaluate(None, None).expect("ok").as_bool());
-
-        let parsed =
-            JsonAta::new("λ($a,$b,$c)<sn+?n:a>{[$a,$b,$c]}('x', 1, 2)", &arena).expect("valid");
+        let parsed = Expression::parse("λ($a,$b)<a<a<n>>s>{$b}([[1]], 'hi')").expect("valid");
         assert_eq!(
-            parsed.evaluate(None, None).expect("ok").serialize(false),
-            "[\"x\",1,2]"
+            ctx.evaluate_empty(&parsed).expect("ok").as_str(),
+            Some("hi")
         );
 
-        let parsed = JsonAta::new(
-            "λ($a,$b,$c,$d,$e,$f,$g,$h,$i,$j)<nnnnnnnnnn:n>{$a+$b+$c+$d+$e+$f+$g+$h+$i+$j}(1,2,3,4,5,6,7,8,9,10)",
-            &arena,
-        )
-        .expect("valid");
-        assert_eq!(parsed.evaluate(None, None).expect("ok").as_f64(), 55.0);
-
-        let parsed = JsonAta::new(
-            "λ($a,$b,$c,$d,$e,$f,$g,$h,$i)<nnnnnnnnn-:n>{$i}(1,2,3,4,5,6,7,8)",
-            &arena,
-        )
-        .expect("valid");
-        assert_eq!(parsed.evaluate(Some("9"), None).expect("ok").as_f64(), 9.0);
+        let parsed = Expression::parse("λ($a,$b)<n(sb)>{$b}(1, true)").expect("valid");
+        assert_eq!(
+            ctx.evaluate_empty(&parsed).expect("ok").as_bool(),
+            Some(true)
+        );
 
         let parsed =
-            JsonAta::new(r#"(λ($f)<f>{$f().match})((/a/("abac")).next)"#, &arena).expect("valid");
-        assert_eq!(parsed.evaluate(None, None).expect("ok").as_str(), "a");
+            Expression::parse("λ($a,$b,$c)<sn+?n:a>{[$a,$b,$c]}('x', 1, 2)").expect("valid");
+        assert_eq!(
+            parsed.evaluate_empty().expect("ok").as_deref(),
+            Some("[\"x\",1,2]")
+        );
+
+        let parsed = Expression::parse(
+            "λ($a,$b,$c,$d,$e,$f,$g,$h,$i,$j)<nnnnnnnnnn:n>{$a+$b+$c+$d+$e+$f+$g+$h+$i+$j}(1,2,3,4,5,6,7,8,9,10)",
+        )
+        .expect("valid");
+        assert_eq!(
+            ctx.evaluate_empty(&parsed).expect("ok").as_f64(),
+            Some(55.0)
+        );
+
+        let parsed =
+            Expression::parse("λ($a,$b,$c,$d,$e,$f,$g,$h,$i)<nnnnnnnnn-:n>{$i}(1,2,3,4,5,6,7,8)")
+                .expect("valid");
+        assert_eq!(
+            ctx.evaluate_json(&parsed, "9").expect("ok").as_f64(),
+            Some(9.0)
+        );
+
+        let parsed =
+            Expression::parse(r#"(λ($f)<f>{$f().match})((/a/("abac")).next)"#).expect("valid");
+        assert_eq!(ctx.evaluate_empty(&parsed).expect("ok").as_str(), Some("a"));
     }
 
     #[test]

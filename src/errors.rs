@@ -1,7 +1,7 @@
 use std::{char, error, fmt};
 
 use crate::evaluator::value::serialize::serialize_wtf8_json;
-use crate::Wtf8Buf;
+use crate::wtf8::Wtf8Buf;
 
 /// User-facing error codes and messages. These codes are defined in the Javascript implementation here:
 /// <https://github.com/jsonata-js/jsonata/blob/9e6b8e6d081e34fbd72fe24ccd703afa9248fec5/src/jsonata.js#L1941>
@@ -676,17 +676,14 @@ impl fmt::Display for Error {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
     use super::Error;
-    use crate::JsonAta;
+    use crate::Expression;
 
     #[test]
     fn error_accessors_cover_location_token_message_index_function_and_value() {
-        let arena = Bump::new();
         let eval_err = |expr: &str| {
-            JsonAta::new(expr, &arena)
-                .and_then(|e| e.evaluate(None, None))
+            Expression::parse(expr)
+                .and_then(|e| e.evaluate_empty())
                 .unwrap_err()
         };
 

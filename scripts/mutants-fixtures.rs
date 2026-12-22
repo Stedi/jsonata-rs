@@ -1,8 +1,8 @@
-use bumpalo::Bump;
-use jsonata_rs::{ArrayFlags, JsonAta, Value};
+use jsonata_rs::{Context, Error, Expression, ValueRef};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const SLOW_SUFFIXES: [&str; 4] = [
     "testsuite/groups/range-operator/case021.json",
@@ -78,20 +78,139 @@ fn load_dataset<'a>(
     })
 }
 
+fn assert_error(resource: &Path, case: ValueRef<'_>, error: &Error, expr: &str) {
+    let expected_code = case
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .or_else(|| case.get("code"))
+        .and_then(ValueRef::as_str);
+    assert_eq!(
+        expected_code,
+        Some(error.code()),
+        "error mismatch in {} ({expr}): {error}",
+        resource.display()
+    );
+
+    if let Some(token) = case.get("token") {
+        assert_eq!(
+            Some(token.as_str_lossy().expect("token must be string").as_ref()),
+            error.token(),
+            "error.token mismatch in {} ({expr}): {error:?}",
+            resource.display()
+        );
+    }
+
+    if let Some(err_obj) = case.get("error").filter(|e| e.is_object()) {
+        for (key, expected) in err_obj.entries() {
+            match key {
+                "code" => {
+                    assert_eq!(
+                        expected.as_str(),
+                        Some(error.code()),
+                        "error.code mismatch in {} ({expr}): {error:?}",
+                        resource.display()
+                    );
+                }
+                "token" => {
+                    assert_eq!(
+                        Some(
+                            expected
+                                .as_str_lossy()
+                                .expect("error.token must be string")
+                                .as_ref()
+                        ),
+                        error.token(),
+                        "error.token mismatch in {} ({expr}): {error:?}",
+                        resource.display()
+                    );
+                }
+                "position" => {
+                    assert_eq!(
+                        Some(
+                            usize::try_from(
+                                expected.as_u64().expect("error.position must be integer")
+                            )
+                            .expect("error.position must fit in usize")
+                        ),
+                        error.position(),
+                        "error.position mismatch in {} ({expr}): {error:?}",
+                        resource.display()
+                    );
+                }
+                "message" => {
+                    assert_eq!(
+                        expected
+                            .as_str_lossy()
+                            .expect("error.message must be string")
+                            .as_ref(),
+                        error.message(),
+                        "error.message mismatch in {} ({expr}): {error:?}",
+                        resource.display()
+                    );
+                }
+                "index" => {
+                    assert_eq!(
+                        Some(
+                            usize::try_from(
+                                expected.as_u64().expect("error.index must be integer")
+                            )
+                            .expect("error.index must fit in usize")
+                        ),
+                        error.index(),
+                        "error.index mismatch in {} ({expr}): {error:?}",
+                        resource.display()
+                    );
+                }
+                "functionName" => {
+                    assert_eq!(
+                        Some(
+                            expected
+                                .as_str_lossy()
+                                .expect("error.functionName must be string")
+                                .as_ref()
+                        ),
+                        error.function_name(),
+                        "error.functionName mismatch in {} ({expr}): {error:?}",
+                        resource.display()
+                    );
+                }
+                "value" => {
+                    assert_eq!(
+                        expected.to_json(),
+                        error.value_json(),
+                        "error.value mismatch in {} ({expr}): {error:?}",
+                        resource.display()
+                    );
+                }
+                other => {
+                    panic!(
+                        "Unsupported error assertion field `{other}` in {} ({expr})",
+                        resource.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn run_fixture(
     tests_dir: &Path,
     resource: &Path,
     dataset_cache: &mut HashMap<(String, String), String>,
 ) {
-    let arena = Bump::new();
+    let mut fixture_ctx = Context::new();
     let content = fs::read_to_string(resource)
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", resource.display()));
-    let test_jsonata = JsonAta::new(&content, &arena)
+    let fixture_expr = Expression::parse(&content)
         .unwrap_or_else(|e| panic!("fixture parse failed for {}: {e}", resource.display()));
-    let test = test_jsonata
-        .evaluate(None, None)
+    let test = fixture_ctx
+        .evaluate_empty(&fixture_expr)
         .unwrap_or_else(|e| panic!("fixture eval failed for {}: {e}", resource.display()));
-    let test = Value::wrap_in_array_if_needed(&arena, test, ArrayFlags::empty());
+    let cases: Vec<ValueRef<'_>> = if test.is_array() {
+        test.members().collect()
+    } else {
+        vec![test]
+    };
 
     let rel_str = resource
         .strip_prefix(tests_dir)
@@ -103,83 +222,82 @@ fn run_fixture(
         "testsuite"
     };
 
-    for case in test.members() {
-        let timelimit = &case["timelimit"];
-        let timelimit = if timelimit.is_integer() {
-            Some(timelimit.as_usize())
-        } else {
-            None
-        };
+    let mut eval_ctx = Context::new();
+    for case in cases {
+        let timelimit = case
+            .get("timelimit")
+            .and_then(ValueRef::as_u64)
+            .map(Duration::from_millis);
+        let depth = case
+            .get("depth")
+            .and_then(ValueRef::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
 
-        let depth = &case["depth"];
-        let depth = if depth.is_integer() {
-            Some(depth.as_usize())
-        } else {
-            None
-        };
-
-        let expr = &case["expr"];
-        let expr_file = &case["expr-file"];
-
-        let expr = if let Value::String(s) = expr {
-            s.to_escaped_utf8().into_owned()
-        } else if expr_file.is_string() {
-            fs::read_to_string(
-                resource
-                    .parent()
-                    .unwrap()
-                    .join(expr_file.as_str().to_string()),
-            )
-            .unwrap()
+        let expr = if let Some(expr) = case.get("expr").and_then(ValueRef::as_wtf8) {
+            expr.to_escaped_utf8().into_owned()
+        } else if let Some(expr_file) = case.get("expr-file").and_then(ValueRef::as_str) {
+            fs::read_to_string(resource.parent().unwrap().join(expr_file)).unwrap()
         } else {
             panic!("No expression in {}", resource.display())
         };
 
-        let data = &case["data"];
-        let dataset = &case["dataset"];
-
         let owned_data;
-        let data_opt: Option<&str> = if dataset.is_string() {
-            let s = load_dataset(tests_dir, subdir, &dataset.as_str(), dataset_cache);
-            if s.is_empty() {
-                None
+        let data_opt: Option<&str> =
+            if let Some(dataset) = case.get("dataset").and_then(ValueRef::as_str) {
+                let s = load_dataset(tests_dir, subdir, dataset, dataset_cache);
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            } else if let Some(serialized) = case.get("data").and_then(ValueRef::to_json) {
+                owned_data = serialized;
+                if owned_data.is_empty() {
+                    None
+                } else {
+                    Some(owned_data.as_str())
+                }
             } else {
-                Some(s)
-            }
-        } else if data.is_undefined() {
-            None
-        } else {
-            owned_data = data.serialize(false);
-            if owned_data.is_empty() {
                 None
-            } else {
-                Some(owned_data.as_str())
-            }
-        };
+            };
 
-        let jsonata = JsonAta::new(&expr, &arena);
+        let expected_code = case
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .or_else(|| case.get("code"))
+            .and_then(ValueRef::as_str);
 
-        match jsonata {
-            Ok(jsonata) => {
-                if case["bindings"].is_object() {
-                    for (key, value) in case["bindings"].entries() {
-                        jsonata.assign_var(key, value);
+        match Expression::parse(&expr) {
+            Ok(expression) => {
+                eval_ctx.clear();
+                eval_ctx.set_max_depth(depth).set_time_limit(timelimit);
+                if let Some(bindings) = case.get("bindings").filter(|b| b.is_object()) {
+                    for (key, value) in bindings.entries() {
+                        eval_ctx.bind(key, value);
                     }
                 }
 
-                let result = jsonata.evaluate_timeboxed(data_opt, depth, timelimit);
+                let result = match data_opt {
+                    Some(input) => eval_ctx.evaluate_json(&expression, input),
+                    None => eval_ctx.evaluate_empty(&expression),
+                };
 
                 match result {
                     Ok(result) => {
-                        let expected_result = &case["result"];
+                        assert!(
+                            expected_code.is_none(),
+                            "expected error {expected_code:?} in {} ({expr}), got {result:?}",
+                            resource.display()
+                        );
 
-                        if case["undefinedResult"] == true {
+                        if case.get("undefinedResult").and_then(ValueRef::as_bool) == Some(true) {
                             assert!(
                                 result.is_undefined(),
                                 "expected undefined in {} ({expr}), got {result}",
                                 resource.display()
                             );
-                        } else if case["unordered"] == true {
+                        } else if case.get("unordered").and_then(ValueRef::as_bool) == Some(true) {
+                            let expected_result = case.get("result").expect("missing result");
                             assert!(
                                 expected_result.is_array(),
                                 "expected array in {} ({expr})",
@@ -198,52 +316,39 @@ fn run_fixture(
                                     resource.display()
                                 );
                             }
-                        } else if case["result_re"].is_string() {
-                            let regex_pattern =
-                                regress::Regex::with_flags(case["result_re"].as_str().as_ref(), "")
-                                    .expect("Should have a valid regex expression");
-
+                        } else if let Some(pattern) =
+                            case.get("result_re").and_then(ValueRef::as_str)
+                        {
+                            let regex_pattern = regress::Regex::with_flags(pattern, "")
+                                .expect("Should have a valid regex expression");
+                            let text = result.as_str().expect("expected string result");
                             assert!(
-                                regex_pattern.find(&result.as_str()).is_some(),
+                                regex_pattern.find(text).is_some(),
                                 "Value: {result:?}, did not match expected result_re in {} ({expr})",
                                 resource.display()
                             );
-                        } else {
+                        } else if let Some(expected_result) = case.get("result") {
                             assert_eq!(
                                 expected_result,
                                 result,
                                 "mismatch in {} ({expr})",
                                 resource.display()
                             );
+                        } else {
+                            assert!(
+                                result.is_undefined(),
+                                "expected undefined in {} ({expr}), got {result}",
+                                resource.display()
+                            );
                         }
                     }
                     Err(error) => {
-                        let expected_code = if !case["error"].is_undefined() {
-                            &case["error"]["code"]
-                        } else {
-                            &case["code"]
-                        };
-                        assert_eq!(
-                            *expected_code,
-                            error.code(),
-                            "error mismatch in {} ({expr}): {error}",
-                            resource.display()
-                        );
+                        assert_error(resource, case, &error, &expr);
                     }
                 }
             }
             Err(error) => {
-                let code = if !case["error"].is_undefined() {
-                    &case["error"]["code"]
-                } else {
-                    &case["code"]
-                };
-                assert_eq!(
-                    *code,
-                    error.code(),
-                    "parse error mismatch in {} ({expr}): {error}",
-                    resource.display()
-                );
+                assert_error(resource, case, &error, &expr);
             }
         }
     }

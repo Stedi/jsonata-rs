@@ -35,6 +35,7 @@ impl RegexLiteral {
     }
 
     /// Check if the regex pattern matches a given text.
+    #[cfg(test)]
     pub fn is_match(&self, text: &str) -> bool {
         self.regex.find(text).is_some()
     }

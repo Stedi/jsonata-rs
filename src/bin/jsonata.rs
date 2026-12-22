@@ -1,8 +1,7 @@
-use bumpalo::Bump;
 use clap::Parser;
 use std::path::PathBuf;
 
-use jsonata_rs::JsonAta;
+use jsonata_rs::Expression;
 
 /// A command line JSON processor using JSONata
 #[derive(Parser, Debug)]
@@ -27,6 +26,7 @@ struct Opt {
     input: Option<String>,
 }
 
+#[expect(clippy::print_stdout, reason = "CLI writes formatted output to stdout")]
 fn main() {
     let opt = Opt::parse();
 
@@ -38,13 +38,10 @@ fn main() {
         None => opt.expr.expect("No JSONata expression provided"),
     };
 
-    let arena = Bump::new();
-    let jsonata = JsonAta::new(&expr, &arena);
-
-    match jsonata {
-        Ok(jsonata) => {
+    match Expression::parse(&expr) {
+        Ok(expression) => {
             if opt.ast {
-                println!("{:#?}", jsonata.ast());
+                println!("{}", expression.format_ast());
                 return;
             }
 
@@ -55,11 +52,11 @@ fn main() {
                 None => opt.input.unwrap_or_else(|| "{}".to_string()),
             };
 
-            match jsonata.evaluate(Some(&input), None) {
-                Ok(result) => println!("{}", result.serialize(true)),
-                Err(error) => println!("{}", error),
+            match expression.evaluate_json_pretty(&input) {
+                Ok(result) => println!("{}", result.unwrap_or_default()),
+                Err(error) => println!("{error}"),
             }
         }
-        Err(error) => println!("{}", error),
+        Err(error) => println!("{error}"),
     }
 }

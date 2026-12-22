@@ -549,7 +549,21 @@ mod tests {
     use bumpalo::Bump;
 
     use super::{builtin_uses_implicit_ctx, has_modifiers, FieldMask};
-    use crate::{Expression, Value};
+    use crate::evaluator::frame::Frame;
+    use crate::evaluator::value::{ArrayFlags, Value};
+    use crate::evaluator::Evaluator;
+    use crate::Expression;
+
+    fn eval_value<'a>(arena: &'a Bump, expr: &Expression, input: &'a Value<'a>) -> &'a Value<'a> {
+        let input = if input.is_array() && !input.has_flags(ArrayFlags::WRAPPED) {
+            Value::wrap_in_array(arena, input, ArrayFlags::WRAPPED)
+        } else {
+            input
+        };
+        let evaluator = Evaluator::new(arena, input, None, None);
+        let frame = Frame::new_in(arena);
+        evaluator.evaluate(expr.ast(), input, &frame).unwrap()
+    }
 
     fn assert_projected_matches_full(expr_str: &str, json: &str) {
         let expr = Expression::parse(expr_str).unwrap();
@@ -557,11 +571,11 @@ mod tests {
 
         let arena_full = Bump::new();
         let full_input = Value::from_json_str(&arena_full, json).unwrap();
-        let full_res = expr.evaluate(&arena_full, full_input).unwrap();
+        let full_res = eval_value(&arena_full, &expr, full_input);
 
         let arena_proj = Bump::new();
         let proj_input = Value::from_json_str_projected(&arena_proj, json, mask.as_ref()).unwrap();
-        let proj_res = expr.evaluate(&arena_proj, proj_input).unwrap();
+        let proj_res = eval_value(&arena_proj, &expr, proj_input);
 
         assert_eq!(
             proj_res, full_res,
@@ -895,14 +909,14 @@ mod tests {
         ] {
             assert_projected_matches_full(expr, doc);
 
-            // Also exercise Expression::evaluate_json (above PROJECTION_MIN_BYTES).
+            // Also exercise Context::evaluate_json (above PROJECTION_MIN_BYTES).
             let compiled = Expression::parse(expr).unwrap();
-            let arena_a = Bump::new();
+            let mut ctx = crate::Context::new();
+            let via_eval_json = ctx.evaluate_json(&compiled, doc).unwrap();
             let arena_b = Bump::new();
-            let via_eval_json = compiled.evaluate_json(&arena_a, doc).unwrap();
             let full_val = Value::from_json_str(&arena_b, doc).unwrap();
-            let via_full = compiled.evaluate(&arena_b, full_val).unwrap();
-            assert_eq!(via_eval_json, via_full);
+            let via_full = eval_value(&arena_b, &compiled, full_val);
+            assert_eq!(via_eval_json.0, via_full);
         }
     }
 
@@ -956,8 +970,8 @@ mod tests {
         let expr_a = Expression::parse("a").unwrap();
         let mask_a = FieldMask::from_ast(expr_a.ast());
         assert_eq!(
-            expr_a.evaluate_json(&arena, &long_finite).unwrap().as_f64(),
-            1.0
+            expr_a.evaluate_json(&long_finite).unwrap().as_deref(),
+            Some("1")
         );
         assert!(Value::from_json_str_projected(&arena, &long_finite, mask_a.as_ref()).is_ok());
 
@@ -1040,21 +1054,20 @@ mod tests {
         ] {
             assert_projected_matches_full(expr, &doc);
             let compiled = Expression::parse(expr).unwrap();
-            let arena_a = Bump::new();
+            let mut ctx = crate::Context::new();
+            let via_eval_json = ctx.evaluate_json(&compiled, &doc).unwrap();
             let arena_b = Bump::new();
-            let via_eval_json = compiled.evaluate_json(&arena_a, &doc).unwrap();
             let full_val = Value::from_json_str(&arena_b, &doc).unwrap();
-            let via_full = compiled.evaluate(&arena_b, full_val).unwrap();
+            let via_full = eval_value(&arena_b, &compiled, full_val);
             assert_eq!(
-                via_eval_json, via_full,
+                via_eval_json.0, via_full,
                 "evaluate_json mismatch for `{expr}`"
             );
         }
 
         // Predicate error inside $count((items)[...]) must not be suppressed.
         let err_expr = Expression::parse(r#"$count((items)[price < "bad"])"#).unwrap();
-        let arena = Bump::new();
-        assert!(err_expr.evaluate_json(&arena, &doc).is_err());
+        assert!(err_expr.evaluate_json(&doc).is_err());
 
         // Non-last block expression is consumed as Full; 2-arg $each does not use implicit ctx.
         let block_expr = Expression::parse("$count((a; b))").unwrap();
@@ -1075,68 +1088,28 @@ mod tests {
         let idx_expr = Expression::parse("items#$i[$i = 1].id").unwrap();
         assert!(FieldMask::from_ast(idx_expr.ast()).is_none());
 
-        // User-registered callbacks and assign_var shadowing/functions disable projection on JsonAta.
+        // User-registered callbacks and builtin-shadowing bindings disable projection on Context.
         let cb_doc = format!(r#"{{"secret": "found", "pad": "{pad}"}}"#);
-        let inspect_fn = Value::nativefn(&arena, "inspect", 1, |ctx, _| {
-            Ok(ctx.input.get_entry("secret"))
+        let inspect_expr = Expression::parse("$map([1], $inspect)").unwrap();
+        let mut ctx = crate::Context::new();
+        ctx.register_function("inspect", 1, |ctx, _| {
+            Ok(ctx.input().get("secret").unwrap_or_else(|| ctx.undefined()))
         });
-
-        let jsonata = crate::JsonAta::new("$map([1], $inspect)", &arena).unwrap();
-        jsonata.register_function("inspect", 1, |ctx, _| Ok(ctx.input.get_entry("secret")));
         assert_eq!(
-            jsonata
-                .evaluate(Some(&cb_doc), None)
-                .unwrap()
-                .as_str()
-                .as_ref(),
-            "found"
+            ctx.evaluate_json(&inspect_expr, &cb_doc).unwrap().as_str(),
+            Some("found")
         );
 
-        let direct_var = crate::JsonAta::new("$map([1], $cb)", &arena).unwrap();
-        direct_var.assign_var("cb", inspect_fn);
+        let shadow_expr = Expression::parse("$count").unwrap();
+        let mut shadow_ctx = crate::Context::new();
+        shadow_ctx.bind_json("count", "99").unwrap();
         assert_eq!(
-            direct_var
-                .evaluate(Some(&cb_doc), None)
+            shadow_ctx
+                .evaluate_json(&shadow_expr, &doc)
                 .unwrap()
-                .as_str()
-                .as_ref(),
-            "found"
+                .as_f64(),
+            Some(99.0)
         );
-
-        let arr_val = Value::array(&arena, crate::evaluator::value::ArrayFlags::empty());
-        arr_val.push(inspect_fn);
-        let arr_var = crate::JsonAta::new("$map([1], $cbs[0])", &arena).unwrap();
-        arr_var.assign_var("cbs", arr_val);
-        assert_eq!(
-            arr_var
-                .evaluate(Some(&cb_doc), None)
-                .unwrap()
-                .as_str()
-                .as_ref(),
-            "found"
-        );
-
-        let obj_val = Value::object(&arena);
-        obj_val.insert("f", inspect_fn);
-        let obj_var = crate::JsonAta::new("$map([1], $bag.f)", &arena).unwrap();
-        obj_var.assign_var("bag", obj_val);
-        assert_eq!(
-            obj_var
-                .evaluate(Some(&cb_doc), None)
-                .unwrap()
-                .as_str()
-                .as_ref(),
-            "found"
-        );
-
-        let shadow = crate::JsonAta::new("$count(a)", &arena).unwrap();
-        shadow.assign_var(
-            "count",
-            Value::nativefn(&arena, "count", 1, |_ctx, args| {
-                Ok(args[0].get_entry("secret"))
-            }),
-        );
-        assert_eq!(shadow.evaluate(Some(&doc), None).unwrap().as_f64(), 42.0);
 
         // Lambda parameter shadowing a builtin ($count / $exists) must bail to full parse
         let param_doc = format!(r#"{{"a":{{"secret":42}},"b":1,"pad":"{pad}"}}"#);
@@ -1147,8 +1120,8 @@ mod tests {
             assert_projected_matches_full(expr, &param_doc);
             let compiled = Expression::parse(expr).unwrap();
             assert_eq!(
-                compiled.evaluate_json(&arena, &param_doc).unwrap().as_f64(),
-                42.0,
+                compiled.evaluate_json(&param_doc).unwrap().as_deref(),
+                Some("42"),
                 "for {expr}"
             );
         }

@@ -475,9 +475,9 @@ fn write_ecmascript_number(output: &mut Vec<u8>, number: f64) {
 mod tests {
     use bumpalo::Bump;
 
+    use super::super::ArrayFlags;
     use super::*;
     use crate::parser::ast::RegexLiteral;
-    use crate::ArrayFlags;
 
     fn serialize_number(n: f64) -> String {
         let arena = Bump::new();

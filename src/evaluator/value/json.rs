@@ -260,29 +260,6 @@ impl<'a> Value<'a> {
             None => Self::from_json_str(arena, input),
         }
     }
-
-    pub fn from_serde_json(arena: &'a Bump, json_value: &serde_json::Value) -> &'a Value<'a> {
-        match json_value {
-            serde_json::Value::Null => Value::null(arena),
-            serde_json::Value::Bool(b) => Value::bool(*b),
-            serde_json::Value::Number(n) => Value::number(arena, n.as_f64().unwrap_or(0.0)),
-            serde_json::Value::String(s) => Value::string(arena, s),
-            serde_json::Value::Array(a) => {
-                let array = Value::array_with_capacity(arena, a.len(), ArrayFlags::empty());
-                for v in a.iter() {
-                    array.push(Value::from_serde_json(arena, v));
-                }
-                array
-            }
-            serde_json::Value::Object(o) => {
-                let object = Value::object_with_capacity(arena, o.len());
-                for (k, v) in o.iter() {
-                    object.insert(k, Value::from_serde_json(arena, v));
-                }
-                object
-            }
-        }
-    }
 }
 
 #[cfg(test)]

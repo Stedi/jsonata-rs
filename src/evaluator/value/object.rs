@@ -40,7 +40,7 @@ impl<'a> ObjectIndex<'a> {
 /// Entries are stored contiguously in insertion order. Small objects use linear
 /// scan with zero hash table overhead; objects exceeding `INDEX_THRESHOLD`
 /// entries lazily build a bump-allocated hash index for O(1) lookups.
-pub struct ObjectMap<'a> {
+pub(crate) struct ObjectMap<'a> {
     entries: BumpVec<'a, (BumpString<'a>, &'a Value<'a>)>,
     index: Option<Box<'a, ObjectIndex<'a>>>,
     arena: &'a Bump,
@@ -163,10 +163,6 @@ impl<'a> ObjectMap<'a> {
     pub fn keys(&self) -> ObjectKeys<'_, 'a> {
         ObjectKeys(self.entries.iter())
     }
-
-    pub fn values(&self) -> ObjectValues<'_, 'a> {
-        ObjectValues(self.entries.iter())
-    }
 }
 
 impl fmt::Debug for ObjectMap<'_> {
@@ -177,13 +173,13 @@ impl fmt::Debug for ObjectMap<'_> {
     }
 }
 
-impl PartialEq for ObjectMap<'_> {
-    fn eq(&self, other: &Self) -> bool {
+impl<'a, 'b> PartialEq<ObjectMap<'b>> for ObjectMap<'a> {
+    fn eq(&self, other: &ObjectMap<'b>) -> bool {
         self.len() == other.len()
             && self
                 .entries
                 .iter()
-                .all(|(k, v)| other.get(k.as_str()) == Some(v))
+                .all(|(k, v)| other.get(k.as_str()).is_some_and(|ov| **v == **ov))
     }
 }
 
@@ -209,7 +205,7 @@ impl<'i, 'a> IntoIterator for &'i ObjectMap<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub struct ObjectIter<'i, 'a>(slice::Iter<'i, (BumpString<'a>, &'a Value<'a>)>);
+pub(crate) struct ObjectIter<'i, 'a>(slice::Iter<'i, (BumpString<'a>, &'a Value<'a>)>);
 
 impl<'i, 'a> Iterator for ObjectIter<'i, 'a> {
     type Item = (&'i BumpString<'a>, &'i &'a Value<'a>);
@@ -236,7 +232,7 @@ impl ExactSizeIterator for ObjectIter<'_, '_> {
 }
 
 #[derive(Clone, Debug)]
-pub struct ObjectKeys<'i, 'a>(slice::Iter<'i, (BumpString<'a>, &'a Value<'a>)>);
+pub(crate) struct ObjectKeys<'i, 'a>(slice::Iter<'i, (BumpString<'a>, &'a Value<'a>)>);
 
 impl<'i, 'a> Iterator for ObjectKeys<'i, 'a> {
     type Item = &'i BumpString<'a>;
@@ -257,33 +253,6 @@ impl DoubleEndedIterator for ObjectKeys<'_, '_> {
 }
 
 impl ExactSizeIterator for ObjectKeys<'_, '_> {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct ObjectValues<'i, 'a>(slice::Iter<'i, (BumpString<'a>, &'a Value<'a>)>);
-
-impl<'i, 'a> Iterator for ObjectValues<'i, 'a> {
-    type Item = &'i &'a Value<'a>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|(_, v)| v)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl DoubleEndedIterator for ObjectValues<'_, '_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(|(_, v)| v)
-    }
-}
-
-impl ExactSizeIterator for ObjectValues<'_, '_> {
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -433,15 +402,6 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_eq!(keys.next_back().map(BumpString::as_str), Some("a"));
         assert_eq!(keys.len(), 1);
-
-        let mut values = map.values();
-        assert_eq!(values.size_hint(), (2, Some(2)));
-        assert_eq!(values.len(), 2);
-        assert_eq!(
-            values.next_back().copied(),
-            Some(&*Value::number(&arena, 2))
-        );
-        assert_eq!(values.len(), 1);
     }
 
     #[test]

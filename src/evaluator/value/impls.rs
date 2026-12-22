@@ -5,25 +5,30 @@ use std::{
 
 use rand::RngExt;
 
-use super::Value;
+use super::{Range, Value, ValueRef};
 
-impl<'a> PartialEq<Value<'a>> for Value<'a> {
-    fn eq(&self, other: &Value<'a>) -> bool {
+fn range_eq_array(r: &Range<'_>, a: &[&Value<'_>]) -> bool {
+    r.len() == a.len()
+        && a.iter()
+            .enumerate()
+            .all(|(i, elem)| **elem == Value::Number((r.start() + i as isize) as f64))
+}
+
+impl<'a, 'b> PartialEq<Value<'b>> for Value<'a> {
+    fn eq(&self, other: &Value<'b>) -> bool {
         match (self, other) {
             (Value::Undefined, Value::Undefined) => true,
             (Value::Null, Value::Null) => true,
             (Value::Number(l), Value::Number(r)) => *l == *r,
             (Value::Bool(l), Value::Bool(r)) => *l == *r,
-            (Value::String(l), Value::String(r)) => *l == *r,
-            (Value::Array(l, ..), Value::Array(r, ..)) => *l == *r,
+            (Value::String(l), Value::String(r)) => l.as_wtf8() == r.as_wtf8(),
+            (Value::Array(l, ..), Value::Array(r, ..)) => {
+                l.len() == r.len() && l.iter().zip(r.iter()).all(|(a, b)| **a == **b)
+            }
             (Value::Object(l), Value::Object(r)) => *l == *r,
             (Value::Range(l), Value::Range(r)) => *l == *r,
-            (Value::Range(r), Value::Array(a, _)) | (Value::Array(a, _), Value::Range(r)) => {
-                r.len() == a.len()
-                    && a.iter()
-                        .enumerate()
-                        .all(|(i, elem)| **elem == Value::Number((r.start() + i as isize) as f64))
-            }
+            (Value::Range(r), Value::Array(a, _)) => range_eq_array(r, a),
+            (Value::Array(a, _), Value::Range(r)) => range_eq_array(r, a),
             (Value::Regex(l), Value::Regex(r)) => l == r,
             _ => false,
         }
@@ -171,6 +176,56 @@ impl Hash for Value<'_> {
 
 impl Eq for Value<'_> {}
 
+impl std::fmt::Debug for ValueRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Display for ValueRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Hash for ValueRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<'b> PartialEq<ValueRef<'b>> for ValueRef<'_> {
+    fn eq(&self, other: &ValueRef<'b>) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+impl Eq for ValueRef<'_> {}
+
+impl PartialEq<bool> for ValueRef<'_> {
+    fn eq(&self, other: &bool) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<&str> for ValueRef<'_> {
+    fn eq(&self, other: &&str) -> bool {
+        *self.0 == *other
+    }
+}
+
+impl PartialEq<u64> for ValueRef<'_> {
+    fn eq(&self, other: &u64) -> bool {
+        self.as_u64() == Some(*other)
+    }
+}
+
+impl PartialEq<i64> for ValueRef<'_> {
+    fn eq(&self, other: &i64) -> bool {
+        self.as_i64() == Some(*other)
+    }
+}
+
 fn generate_random_hash<H: Hasher>(state: &mut H) {
     let random_number: u64 = rand::rng().random();
     random_number.hash(state);
@@ -183,8 +238,8 @@ mod tests {
 
     use bumpalo::Bump;
 
+    use super::super::ArrayFlags;
     use super::*;
-    use crate::ArrayFlags;
 
     fn hash_of(v: &Value<'_>) -> u64 {
         let mut h = DefaultHasher::new();
@@ -318,10 +373,36 @@ mod tests {
             hash_of(Value::string(&arena, "b"))
         );
         assert_eq!(format!("{:?}", Value::number(&arena, 1.0)), "1.0");
-        let next_fn = crate::JsonAta::new(r#"(/a/("abac")).next"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
-            .unwrap();
+        let mut ctx = crate::Context::new();
+        let expr = crate::Expression::parse(r#"(/a/("abac")).next"#).unwrap();
+        let next_fn = ctx.evaluate_empty(&expr).unwrap();
         assert_eq!(format!("{:?}", next_fn), "<regex-next>");
+
+        // Direct cross-arena Value::Range equality and inequality.
+        let arena2 = Bump::new();
+        assert_eq!(Value::range(&arena, 1, 3), Value::range(&arena2, 1, 3));
+        assert_ne!(Value::range(&arena, 1, 3), Value::range(&arena2, 1, 4));
+    }
+
+    #[test]
+    fn value_ref_partial_eq_u64_and_i64() {
+        let arena = Bump::new();
+        let n = ValueRef(Value::number(&arena, 42.0));
+        let neg = ValueRef(Value::number(&arena, -7.0));
+        let frac = ValueRef(Value::number(&arena, 1.5));
+        let s = ValueRef(Value::string(&arena, "42"));
+
+        assert_eq!(n, 42_u64);
+        assert_ne!(n, 41_u64);
+        assert_ne!(neg, 0_u64);
+        assert_ne!(frac, 1_u64);
+        assert_ne!(s, 42_u64);
+
+        assert_eq!(n, 42_i64);
+        assert_ne!(n, 41_i64);
+        assert_eq!(neg, -7_i64);
+        assert_ne!(neg, 7_i64);
+        assert_ne!(frac, 1_i64);
+        assert_ne!(s, 42_i64);
     }
 }

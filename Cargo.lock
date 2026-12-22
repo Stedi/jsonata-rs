@@ -378,7 +378,6 @@ dependencies = [
  "memchr",
  "rand 0.10.5",
  "regress",
- "serde_json",
  "stateright",
  "test-case",
  "uuid",

@@ -1,6 +1,6 @@
 use super::matcher::Matcher;
 use super::{ArrayFlags, Error, FunctionContext, Result, Value};
-use crate::Wtf8Slice;
+use crate::wtf8::Wtf8Slice;
 
 // Keep the one-based position on failure. Trying the context form of a call
 // shouldn't allocate an error for the explicit form.
@@ -277,13 +277,10 @@ pub(super) fn stringify<'a>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Error, Expression};
 
     #[test]
     fn excess_and_invalid_arguments_report_one_based_position() {
-        let arena = Bump::new();
         for (expr, expected) in [
             ("$lowercase(1)", 1),
             ("$uppercase('a', 'b')", 2),
@@ -292,9 +289,7 @@ mod tests {
             ("$match('abc', 'b')", 2),
             ("$each({}, function($v) { $v }, 'extra')", 3),
         ] {
-            let result = JsonAta::new(expr, &arena)
-                .unwrap()
-                .evaluate(Some("\"abc\""), None);
+            let result = Expression::parse(expr).unwrap().evaluate_json("\"abc\"");
             assert!(
                 matches!(result, Err(Error::T0410ArgumentNotValid(_, actual, _, _)) if actual == expected),
                 "{expr} expected T0410 at argument {expected}, got {result:?}"

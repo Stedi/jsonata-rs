@@ -1,6 +1,7 @@
 use base64::Engine;
 use rand::RngExt;
 use std::collections::HashSet;
+use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -9,11 +10,12 @@ use crate::datetime;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
-use crate::{CodePoint, Error, Result, Wtf8Buf, Wtf8Slice, Wtf8String};
+use crate::wtf8::{CodePoint, Wtf8Buf, Wtf8Slice, Wtf8String};
+use crate::{Error, Result};
 
 use super::frame::Frame;
 use super::value::serialize::{DumpFormatter, PrettyFormatter, Serializer};
-use super::value::{ArrayFlags, Value};
+use super::value::{ArrayFlags, Value, ValueRef};
 use super::Evaluator;
 
 mod arguments;
@@ -102,20 +104,118 @@ mod integer_picture;
 pub use format_number::fn_format_number;
 pub use integer_picture::{fn_format_integer, fn_parse_integer};
 
+/// Trait object signature for custom Rust functions registered on a [`Context`](crate::Context).
+pub(crate) type UserFn = dyn for<'a, 'e> Fn(&FunctionContext<'a, 'e>, &[ValueRef<'a>]) -> Result<ValueRef<'a>>
+    + Send
+    + Sync
+    + 'static;
+
+/// Execution context passed to custom functions registered on a [`Context`](crate::Context).
 #[derive(Clone)]
 pub struct FunctionContext<'a, 'e> {
-    pub name: &'a str,
-    pub char_index: usize,
-    pub input: &'a Value<'a>,
-    pub frame: Frame<'a>,
-    pub evaluator: &'e Evaluator<'a>,
-    pub arena: &'a Bump,
+    pub(crate) name: &'a str,
+    pub(crate) char_index: usize,
+    pub(crate) input: &'a Value<'a>,
+    pub(crate) frame: Frame<'a>,
+    pub(crate) evaluator: &'e Evaluator<'a>,
+    pub(crate) arena: &'a Bump,
 }
 
-pub(crate) type NativeFn<'a> =
+impl fmt::Debug for FunctionContext<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FunctionContext")
+            .field("name", &self.name)
+            .field("char_index", &self.char_index)
+            .field("input", &self.input)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> FunctionContext<'a, '_> {
+    /// Returns the name of the invoked function.
+    #[must_use]
+    pub fn name(&self) -> &'a str {
+        self.name
+    }
+
+    /// Returns the character index of the call expression in the JSONata source.
+    #[must_use]
+    pub fn char_index(&self) -> usize {
+        self.char_index
+    }
+
+    /// Returns the current focus input value for this call.
+    #[must_use]
+    pub fn input(&self) -> ValueRef<'a> {
+        ValueRef(self.input.unwrap_wrapped())
+    }
+
+    /// Returns the JSONata `undefined` value.
+    #[must_use]
+    pub fn undefined(&self) -> ValueRef<'a> {
+        ValueRef(Value::undefined())
+    }
+
+    /// Returns a JSON `null` value.
+    #[must_use]
+    pub fn null(&self) -> ValueRef<'a> {
+        ValueRef(Value::null(self.arena))
+    }
+
+    /// Returns a JSON boolean value.
+    #[must_use]
+    pub fn bool(&self, value: bool) -> ValueRef<'a> {
+        ValueRef(Value::bool(value))
+    }
+
+    /// Allocates a JSON number value in the active evaluation context.
+    #[must_use]
+    pub fn number(&self, value: impl Into<f64>) -> ValueRef<'a> {
+        ValueRef(Value::number(self.arena, value))
+    }
+
+    /// Allocates a JSON string value in the active evaluation context.
+    #[must_use]
+    pub fn string(&self, value: &str) -> ValueRef<'a> {
+        ValueRef(Value::string(self.arena, value))
+    }
+
+    /// Allocates a JSON string value from a WTF-8 slice in the active evaluation context.
+    #[must_use]
+    pub fn string_wtf8(&self, value: Wtf8Slice<'_>) -> ValueRef<'a> {
+        ValueRef(Value::string_wtf8(self.arena, value))
+    }
+
+    /// Allocates a JSON array value from an iterator of [`ValueRef`] items.
+    #[must_use]
+    pub fn array(&self, items: impl IntoIterator<Item = ValueRef<'a>>) -> ValueRef<'a> {
+        let iter = items.into_iter();
+        let array = Value::array_with_capacity(self.arena, iter.size_hint().0, ArrayFlags::empty());
+        for item in iter {
+            array.push(item.0);
+        }
+        ValueRef(array)
+    }
+
+    /// Allocates a JSON object value from an iterator of `(key, value)` pairs.
+    #[must_use]
+    pub fn object<'k>(
+        &self,
+        entries: impl IntoIterator<Item = (&'k str, ValueRef<'a>)>,
+    ) -> ValueRef<'a> {
+        let iter = entries.into_iter();
+        let object = Value::object_with_capacity(self.arena, iter.size_hint().0);
+        for (key, value) in iter {
+            object.insert(key, value.0);
+        }
+        ValueRef(object)
+    }
+}
+
+pub(crate) type BuiltinFn<'a> =
     fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>;
 
-pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, NativeFn<'a>)> {
+pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, BuiltinFn<'a>)> {
     Some(match name {
         "abs" => ("abs", 1, fn_abs),
         "append" => ("append", 2, fn_append),
@@ -189,7 +289,7 @@ pub(crate) fn lookup_builtin<'a>(name: &str) -> Option<(&'static str, usize, Nat
 
 #[allow(clippy::needless_lifetimes)]
 impl<'a, 'e> FunctionContext<'a, 'e> {
-    pub fn evaluate_function(
+    pub(crate) fn evaluate_function(
         &self,
         proc: &'a Value<'a>,
         args: &[&'a Value<'a>],
@@ -198,7 +298,7 @@ impl<'a, 'e> FunctionContext<'a, 'e> {
             .apply_function(self.char_index, self.input, proc, args, &self.frame)
     }
 
-    pub fn trampoline_evaluate_value(&self, value: &'a Value<'a>) -> Result<&'a Value<'a>> {
+    pub(crate) fn trampoline_evaluate_value(&self, value: &'a Value<'a>) -> Result<&'a Value<'a>> {
         self.evaluator.trampoline_evaluate_value(value)
     }
 
@@ -2237,96 +2337,98 @@ pub fn fn_decode_url_component<'a>(
 
 #[cfg(test)]
 mod eval_tests {
-    use bumpalo::Bump;
+    use crate::{Context, Expression};
 
-    use crate::JsonAta;
+    fn eval_json(expr: &str, input: &str) -> Option<String> {
+        Expression::parse(expr)
+            .unwrap()
+            .evaluate_json(input)
+            .unwrap()
+    }
 
     #[test]
     fn eval_with_explicit_undefined_focus_uses_context_input() {
-        let arena = Bump::new();
-        let expr = JsonAta::new(r#"$eval("a", missing)"#, &arena).unwrap();
-        let out = expr.evaluate(Some(r#"{"a": 10}"#), None).unwrap();
-        assert_eq!(out.serialize(false), "10");
+        assert_eq!(
+            eval_json(r#"$eval("a", missing)"#, r#"{"a": 10}"#).as_deref(),
+            Some("10")
+        );
     }
 
     #[test]
     fn eval_with_non_array_focus_preserves_scalar_context() {
-        let arena = Bump::new();
-        let expr = JsonAta::new(r#"$eval("$length()", "hello")"#, &arena).unwrap();
-        let out = expr.evaluate(Some("{}"), None).unwrap();
-        assert_eq!(out.serialize(false), "5");
-
-        let expr = JsonAta::new(r#"$eval("$string()", {"a": 1})"#, &arena).unwrap();
-        let out = expr.evaluate(Some("{}"), None).unwrap();
-        assert_eq!(out.serialize(false), r#""{\"a\":1}""#);
+        assert_eq!(
+            eval_json(r#"$eval("$length()", "hello")"#, "{}").as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            eval_json(r#"$eval("$string()", {"a": 1})"#, "{}").as_deref(),
+            Some(r#""{\"a\":1}""#)
+        );
     }
 
     #[test]
     fn eval_with_json_array_focus_wraps_as_single_document() {
-        let arena = Bump::new();
-        let expr = JsonAta::new(r#"$eval("a[0]", [{"a": 1}, {"a": 2}])"#, &arena).unwrap();
-        let out = expr.evaluate(Some("{}"), None).unwrap();
-        assert_eq!(out.serialize(false), "1");
-
-        let expr = JsonAta::new(r#"groups.$eval("a[0]")"#, &arena).unwrap();
-        let out = expr
-            .evaluate(
-                Some(r#"{"groups": [[{"a": 1}, {"a": 2}], [{"a": 3}, {"a": 4}]]}"#),
-                None,
+        assert_eq!(
+            eval_json(r#"$eval("a[0]", [{"a": 1}, {"a": 2}])"#, "{}").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            eval_json(
+                r#"groups.$eval("a[0]")"#,
+                r#"{"groups": [[{"a": 1}, {"a": 2}], [{"a": 3}, {"a": 4}]]}"#,
             )
-            .unwrap();
-        assert_eq!(out.serialize(false), "[1,3]");
+            .as_deref(),
+            Some("[1,3]")
+        );
     }
 
     #[test]
     fn eval_with_sequence_focus_iterates_sequence_items() {
-        let arena = Bump::new();
-        let expr = JsonAta::new(r#"$eval("a[0]", items[a > 0])"#, &arena).unwrap();
-        let out = expr
-            .evaluate(Some(r#"{"items": [{"a": 1}, {"a": 2}]}"#), None)
-            .unwrap();
-        assert_eq!(out.serialize(false), "[1,2]");
+        assert_eq!(
+            eval_json(
+                r#"$eval("a[0]", items[a > 0])"#,
+                r#"{"items": [{"a": 1}, {"a": 2}]}"#,
+            )
+            .as_deref(),
+            Some("[1,2]")
+        );
     }
 
     #[test]
     fn eval_with_already_wrapped_input_does_not_double_wrap() {
-        let arena = Bump::new();
         let input = r#"[{"a": 1}, {"a": 2}]"#;
-
-        let expr = JsonAta::new(r#"$eval("$")"#, &arena).unwrap();
-        let out = expr.evaluate(Some(input), None).unwrap();
-        assert_eq!(out.serialize(false), r#"[{"a":1},{"a":2}]"#);
-
-        let expr = JsonAta::new(r#"$eval("a[0]")"#, &arena).unwrap();
-        let out = expr.evaluate(Some(input), None).unwrap();
-        assert_eq!(out.serialize(false), "1");
-
-        let expr = JsonAta::new(r#"$eval("$", $$)"#, &arena).unwrap();
-        let out = expr.evaluate(Some(input), None).unwrap();
-        assert_eq!(out.serialize(false), r#"[{"a":1},{"a":2}]"#);
+        assert_eq!(
+            eval_json(r#"$eval("$")"#, input).as_deref(),
+            Some(r#"[{"a":1},{"a":2}]"#)
+        );
+        assert_eq!(eval_json(r#"$eval("a[0]")"#, input).as_deref(), Some("1"));
+        assert_eq!(
+            eval_json(r#"$eval("$", $$)"#, input).as_deref(),
+            Some(r#"[{"a":1},{"a":2}]"#)
+        );
     }
 
     #[test]
     fn eval_validates_arguments_and_formats_errors() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
-        let expr = JsonAta::new(r#"$eval(123)"#, &arena).unwrap();
-        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        let expr = Expression::parse(r#"$eval(123)"#).unwrap();
+        let err = ctx.evaluate_json(&expr, "{}").unwrap_err();
         assert_eq!(err.code(), "T0410");
 
-        let expr = JsonAta::new(r#"$eval("1", {}, 3)"#, &arena).unwrap();
-        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        let expr = Expression::parse(r#"$eval("1", {}, 3)"#).unwrap();
+        let err = ctx.evaluate_json(&expr, "{}").unwrap_err();
         assert_eq!(err.code(), "T0410");
 
-        let expr = JsonAta::new(r#"$eval("[1,#2]")"#, &arena).unwrap();
-        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        let expr = Expression::parse(r#"$eval("[1,#2]")"#).unwrap();
+        let err = ctx.evaluate_json(&expr, "{}").unwrap_err();
         assert_eq!(err.code(), "D3120");
         assert!(err
             .to_string()
             .contains("Syntax error in expression passed to function eval"));
 
-        let expr = JsonAta::new(r#"$eval("$assert(false, 'boom')")"#, &arena).unwrap();
-        let err = expr.evaluate(Some("{}"), None).unwrap_err();
+        let expr = Expression::parse(r#"$eval("$assert(false, 'boom')")"#).unwrap();
+        let err = ctx.evaluate_json(&expr, "{}").unwrap_err();
         assert_eq!(err.code(), "D3121");
         assert!(err
             .to_string()
@@ -2336,44 +2438,28 @@ mod eval_tests {
 
 #[cfg(test)]
 mod datetime_tests {
-    use bumpalo::Bump;
-
-    use crate::JsonAta;
+    use crate::{Context, Expression};
 
     #[test]
     fn from_millis_and_to_millis_ignore_undefined_optional_args() {
-        let arena = Bump::new();
-        let expr = JsonAta::new("$fromMillis(0, '[Y0001]', nonexistent)", &arena);
-        assert!(expr.is_ok());
-        if let Ok(expr) = expr {
-            let result = expr.evaluate(Some("{}"), None);
-            assert!(result.is_ok());
-            if let Ok(val) = result {
-                assert_eq!(val.as_str(), "1970");
-            }
-        }
+        let mut ctx = Context::new();
+        let expr = Expression::parse("$fromMillis(0, '[Y0001]', nonexistent)").unwrap();
+        let val = ctx.evaluate_json(&expr, "{}").unwrap();
+        assert_eq!(val.as_str(), Some("1970"));
 
-        let expr = JsonAta::new("$toMillis('1970-01-01', nonexistent)", &arena);
-        assert!(expr.is_ok());
-        if let Ok(expr) = expr {
-            let result = expr.evaluate(Some("{}"), None);
-            assert!(result.is_ok());
-            if let Ok(val) = result {
-                assert_eq!(val.as_f64(), 0.0);
-            }
-        }
+        let expr = Expression::parse("$toMillis('1970-01-01', nonexistent)").unwrap();
+        let val = ctx.evaluate_json(&expr, "{}").unwrap();
+        assert_eq!(val.as_f64(), Some(0.0));
     }
 }
 
 #[cfg(test)]
 mod simple_builtin_tests {
-    use bumpalo::Bump;
-
-    use crate::JsonAta;
+    use crate::{Context, Expression};
 
     #[test]
     fn spread_array_preserves_singleton_and_average_shuffle_require_arg() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, expected) in [
             (r#"$spread([{}, {"a": 1}])"#, r#"[{"a":1}]"#),
             (r#"$spread([{"a": 1}])"#, r#"[{"a":1}]"#),
@@ -2381,22 +2467,22 @@ mod simple_builtin_tests {
             (r#"$spread({"a": 1})"#, r#"{"a":1}"#),
             (r#"$spread([1])"#, r#"[1]"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some("{}"), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, "{}").unwrap();
+            assert_eq!(out.to_json().as_deref(), Some(expected), "for {expr_src}");
         }
 
         for expr_src in ["$spread([])", "$spread({})", "$spread([missing])"] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
+            let expr = Expression::parse(expr_src).unwrap();
             assert!(
-                expr.evaluate(Some("{}"), None).unwrap().is_undefined(),
+                ctx.evaluate_json(&expr, "{}").unwrap().is_undefined(),
                 "expected undefined for {expr_src}"
             );
         }
 
         for expr_src in ["$average()", "$shuffle()"] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let err = expr.evaluate(Some("{}"), None).unwrap_err();
+            let expr = Expression::parse(expr_src).unwrap();
+            let err = ctx.evaluate_json(&expr, "{}").unwrap_err();
             assert_eq!(err.code(), "T0410", "expected T0410 for {expr_src}");
         }
     }
@@ -2406,21 +2492,29 @@ mod simple_builtin_tests {
 mod tests {
     use bumpalo::Bump;
 
-    use crate::{Error, JsonAta, Value};
+    use crate::evaluator::frame::Frame;
+    use crate::evaluator::value::Value;
+    use crate::evaluator::Evaluator;
+    use crate::{Context, Error, Expression};
 
-    fn eval_ok<'a>(arena: &'a Bump, expr: &str, input: Option<&str>) -> &'a Value<'a> {
-        let parsed = JsonAta::new(expr, arena).expect("expression should parse");
-        parsed
-            .evaluate(input, None)
+    fn eval_with_range<'a>(arena: &'a Bump, expr: &str, start: isize, end: isize) -> &'a Value<'a> {
+        let ast = crate::parser::parse(expr).expect("expression should parse");
+        let evaluator = Evaluator::new(arena, Value::undefined(), None, None);
+        let frame = Frame::new_in(arena);
+        frame.bind("r", Value::range(arena, start, end));
+        evaluator
+            .evaluate(&ast, Value::undefined(), &frame)
             .expect("expression should evaluate")
     }
 
     fn eval_err(expr: &str, input: Option<&str>) -> Error {
-        let arena = Bump::new();
-        let parsed = JsonAta::new(expr, &arena).expect("expression should parse");
-        parsed
-            .evaluate(input, None)
-            .expect_err("expression should fail")
+        let parsed = Expression::parse(expr).expect("expression should parse");
+        let mut ctx = Context::new();
+        match input {
+            Some(input) => ctx.evaluate_json(&parsed, input),
+            None => ctx.evaluate_empty(&parsed),
+        }
+        .expect_err("expression should fail")
     }
 
     #[test]
@@ -2428,31 +2522,28 @@ mod tests {
         let arena = Bump::new();
 
         assert_eq!(
-            eval_ok(&arena, "$append([], 1)", None).serialize(false),
+            Expression::parse("$append([], 1)")
+                .unwrap()
+                .evaluate_empty()
+                .unwrap()
+                .as_deref(),
+            Some("[1]")
+        );
+        assert_eq!(
+            Expression::parse("$append([], [])")
+                .unwrap()
+                .evaluate_empty()
+                .unwrap()
+                .as_deref(),
+            Some("[]")
+        );
+
+        assert_eq!(
+            eval_with_range(&arena, "$append($r, [])", 1, 1).serialize(false),
             "[1]"
         );
         assert_eq!(
-            eval_ok(&arena, "$append([], [])", None).serialize(false),
-            "[]"
-        );
-
-        let single_range = JsonAta::new("$append($r, [])", &arena).expect("parse");
-        single_range.assign_var("r", Value::range(&arena, 1, 1));
-        assert_eq!(
-            single_range
-                .evaluate(None, None)
-                .expect("eval")
-                .serialize(false),
-            "[1]"
-        );
-
-        let multi_range = JsonAta::new("$append($r, 9)", &arena).expect("parse");
-        multi_range.assign_var("r", Value::range(&arena, 1, 3));
-        assert_eq!(
-            multi_range
-                .evaluate(None, None)
-                .expect("eval")
-                .serialize(false),
+            eval_with_range(&arena, "$append($r, 9)", 1, 3).serialize(false),
             "[1,2,3,9]"
         );
 
@@ -2474,30 +2565,87 @@ mod tests {
     fn boolean_handles_range_variants_and_implicit_context() {
         let arena = Bump::new();
 
-        for (start, end, expected) in [(0, 0, false), (1, 1, true), (0, 1, true), (1, 3, true)] {
-            let expr = JsonAta::new("$boolean($r)", &arena).expect("parse");
-            expr.assign_var("r", Value::range(&arena, start, end));
+        for (start, end, expected) in [
+            (0, 0, false),
+            (1, 1, true),
+            (0, 1, true),
+            (-1, 0, true),
+            (1, 3, true),
+        ] {
             assert_eq!(
-                expr.evaluate(None, None).expect("eval").as_bool(),
+                eval_with_range(&arena, "$boolean($r)", start, end).as_bool(),
                 expected,
                 "for range {start}..{end}"
             );
         }
 
-        assert!(eval_ok(&arena, "$boolean()", Some(r#"{"k":1}"#)).as_bool());
-        assert!(!eval_ok(&arena, "$boolean()", Some("{}")).as_bool());
-        assert!(eval_ok(&arena, "$boolean()", Some("[1]")).as_bool());
-        assert!(!eval_ok(&arena, "$boolean()", Some("[]")).as_bool());
-        assert!(!eval_ok(&arena, "$not()", Some(r#"{"k":1}"#)).as_bool());
-        assert!(eval_ok(&arena, "$not()", Some("{}")).as_bool());
+        let mut ctx = Context::new();
+        let boolean_expr = Expression::parse("$boolean()").unwrap();
+        let not_expr = Expression::parse("$not()").unwrap();
+        assert_eq!(
+            ctx.evaluate_json(&boolean_expr, r#"{"k":1}"#)
+                .unwrap()
+                .as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            ctx.evaluate_json(&boolean_expr, "{}").unwrap().as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            ctx.evaluate_json(&boolean_expr, "[1]").unwrap().as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            ctx.evaluate_json(&boolean_expr, "[]").unwrap().as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            ctx.evaluate_json(&not_expr, r#"{"k":1}"#)
+                .unwrap()
+                .as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            ctx.evaluate_json(&not_expr, "{}").unwrap().as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn range_values_work_with_reduce_zip_sort_and_single() {
+        let arena = Bump::new();
+
+        assert_eq!(
+            eval_with_range(&arena, "$reduce($r, function($a, $b) { $a + $b })", 1, 4).as_f64(),
+            10.0
+        );
+
+        let zipped = eval_with_range(&arena, r#"$zip($r, ["a", "b"])"#, 1, 3);
+        assert_eq!(zipped.len(), 2);
+        assert_eq!(zipped.get_member(0).get_member(0).as_f64(), 1.0);
+        assert_eq!(zipped.get_member(0).get_member(1).as_str(), "a");
+        assert_eq!(zipped.get_member(1).get_member(0).as_f64(), 2.0);
+        assert_eq!(zipped.get_member(1).get_member(1).as_str(), "b");
+
+        let sorted = eval_with_range(&arena, "$sort($r, function($a, $b) { $a < $b })", 1, 3);
+        assert_eq!(sorted.len(), 3);
+        assert_eq!(sorted.get_member(0).as_f64(), 3.0);
+        assert_eq!(sorted.get_member(2).as_f64(), 1.0);
+
+        assert_eq!(
+            eval_with_range(&arena, "$single($r, function($x) { $x = 2 })", 1, 3).as_f64(),
+            2.0
+        );
     }
 
     #[test]
     fn lookup_validates_args_and_handles_undefined_key() {
-        let arena = Bump::new();
-
-        assert!(eval_ok(&arena, r#"$lookup({"a": 1}, missing)"#, Some("{}")).is_undefined());
-        assert!(eval_ok(&arena, r#"$lookup(missing, "a")"#, Some("{}")).is_undefined());
+        let mut ctx = Context::new();
+        let expr1 = Expression::parse(r#"$lookup({"a": 1}, missing)"#).unwrap();
+        assert!(ctx.evaluate_json(&expr1, "{}").unwrap().is_undefined());
+        let expr2 = Expression::parse(r#"$lookup(missing, "a")"#).unwrap();
+        assert!(ctx.evaluate_json(&expr2, "{}").unwrap().is_undefined());
 
         assert!(matches!(
             eval_err("$lookup()", Some("{}")),
@@ -2521,12 +2669,7 @@ mod tests {
     fn count_handles_range_and_required_arg_checks() {
         let arena = Bump::new();
 
-        let count_range = JsonAta::new("$count($r)", &arena).expect("parse");
-        count_range.assign_var("r", Value::range(&arena, 1, 5));
-        assert_eq!(
-            count_range.evaluate(None, None).expect("eval").as_f64(),
-            5.0
-        );
+        assert_eq!(eval_with_range(&arena, "$count($r)", 1, 5).as_f64(), 5.0);
 
         for expr in [
             "$count()",
@@ -2548,8 +2691,12 @@ mod tests {
         }
 
         assert_eq!(
-            eval_ok(&arena, "$reverse(42)", Some("{}")).serialize(false),
-            "[42]"
+            Expression::parse("$reverse(42)")
+                .unwrap()
+                .evaluate_json("{}")
+                .unwrap()
+                .as_deref(),
+            Some("[42]")
         );
         assert_eq!(
             eval_err(r#"$merge([{"a": 1}, 2])"#, Some("{}")).code(),
@@ -2560,18 +2707,17 @@ mod tests {
 
 #[cfg(test)]
 mod pattern_tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Context, Error, Expression};
 
     #[test]
     fn literal_replace_rejects_non_string_replacement_when_applied() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for expr in [
             "$replace('abc', 'b', /x/, 1)",
             "$replace('abc', 'b', function($m) { 'x' })",
         ] {
-            let result = JsonAta::new(expr, &arena).unwrap().evaluate(None, None);
+            let parsed = Expression::parse(expr).unwrap();
+            let result = ctx.evaluate_empty(&parsed);
             assert!(
                 matches!(result, Err(Error::D3012InvalidReplacementType(_))),
                 "{expr} expected D3012, got {result:?}"
@@ -2582,32 +2728,27 @@ mod pattern_tests {
             "$replace('abc', 'z', /x/, 1)",
             "$replace('abc', 'b', /x/, 0)",
         ] {
-            let value = JsonAta::new(expr, &arena)
-                .unwrap()
-                .evaluate(None, None)
-                .unwrap();
-            assert_eq!(value.as_str(), "abc", "{expr}");
+            let parsed = Expression::parse(expr).unwrap();
+            let value = ctx.evaluate_empty(&parsed).unwrap();
+            assert_eq!(value.as_str(), Some("abc"), "{expr}");
         }
     }
 
     #[test]
     fn custom_matcher_replace_handles_string_and_rejects_invalid_replacement() {
-        let arena = Bump::new();
-        let replaced = JsonAta::new(
+        let mut ctx = Context::new();
+        let replaced_expr = Expression::parse(
             "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, 'X'))",
-            &arena,
         )
-        .unwrap()
-        .evaluate(None, None)
         .unwrap();
-        assert_eq!(replaced.as_str(), "aXc");
+        let replaced = ctx.evaluate_empty(&replaced_expr).unwrap();
+        assert_eq!(replaced.as_str(), Some("aXc"));
 
-        let invalid = JsonAta::new(
+        let invalid_expr = Expression::parse(
             "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, /x/))",
-            &arena,
         )
-        .unwrap()
-        .evaluate(None, None);
+        .unwrap();
+        let invalid = ctx.evaluate_empty(&invalid_expr);
         assert!(
             matches!(invalid, Err(Error::D3012InvalidReplacementType(_))),
             "expected D3012, got {invalid:?}"
@@ -2616,26 +2757,23 @@ mod pattern_tests {
 
     #[test]
     fn custom_matcher_split_includes_tail_and_skips_matcher_at_zero_limit() {
-        let arena = Bump::new();
-        let full = JsonAta::new(
+        let mut ctx = Context::new();
+        let full_expr = Expression::parse(
             "($m := function($s){{'match':',','start':1,'end':2,'groups':[],'next':function(){{'match':',','start':3,'end':4,'groups':[]}}}}; $split('a,b,c', $m))",
-            &arena,
         )
-        .unwrap()
-        .evaluate(None, None)
         .unwrap();
-        assert_eq!(full.serialize(false), r#"["a","b","c"]"#);
+        let full = ctx.evaluate_empty(&full_expr).unwrap();
+        assert_eq!(full.to_json().as_deref(), Some(r#"["a","b","c"]"#));
 
-        let zero = JsonAta::new("($m := function($s){42}; $split('a,b,c', $m, 0))", &arena)
-            .unwrap()
-            .evaluate(None, None)
-            .unwrap();
-        assert_eq!(zero.serialize(false), "[]");
+        let zero_expr =
+            Expression::parse("($m := function($s){42}; $split('a,b,c', $m, 0))").unwrap();
+        let zero = ctx.evaluate_empty(&zero_expr).unwrap();
+        assert_eq!(zero.to_json().as_deref(), Some("[]"));
     }
 
     #[test]
     fn custom_matcher_accepts_any_recognized_match_field() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for matcher in [
             "function($s){{'start': 0}}",
             "function($s){{'end': 1}}",
@@ -2643,11 +2781,9 @@ mod pattern_tests {
             "function($s){{'next': function(){undefined}}}",
         ] {
             let expr = format!("$contains('abc', {matcher})");
-            let value = JsonAta::new(&expr, &arena)
-                .unwrap()
-                .evaluate(None, None)
-                .unwrap();
-            assert_eq!(value.serialize(false), "true", "{expr}");
+            let parsed = Expression::parse(&expr).unwrap();
+            let value = ctx.evaluate_empty(&parsed).unwrap();
+            assert_eq!(value.to_json().as_deref(), Some("true"), "{expr}");
         }
     }
 }
@@ -2656,15 +2792,23 @@ mod pattern_tests {
 mod url_sift_clone_tests {
     use bumpalo::Bump;
 
-    use crate::{Error, JsonAta};
+    use crate::evaluator::frame::Frame;
+    use crate::evaluator::value::Value;
+    use crate::evaluator::Evaluator;
+    use crate::{Context, Error, Expression};
 
     #[test]
     fn clone_deep_copies_nested_objects_and_arrays() {
         let arena = Bump::new();
-        let obj_expr = r#"($orig := {"nested": {"a": 1}}; {"orig": $orig, "copy": $clone($orig)})"#;
-        let obj_pair = JsonAta::new(obj_expr, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let frame = Frame::new_in(&arena);
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+
+        let obj_ast = crate::parser::parse(
+            r#"($orig := {"nested": {"a": 1}}; {"orig": $orig, "copy": $clone($orig)})"#,
+        )
+        .unwrap();
+        let obj_pair = evaluator
+            .evaluate(&obj_ast, Value::undefined(), &frame)
             .unwrap();
         let orig_obj = obj_pair.get_entry("orig");
         let copy_obj = obj_pair.get_entry("copy");
@@ -2675,10 +2819,12 @@ mod url_sift_clone_tests {
         ));
         assert_eq!(copy_obj.serialize(false), r#"{"nested":{"a":1}}"#);
 
-        let arr_expr = r#"($orig := [[{"a": 1}]]; {"orig": $orig, "copy": $clone($orig)})"#;
-        let arr_pair = JsonAta::new(arr_expr, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let arr_ast = crate::parser::parse(
+            r#"($orig := [[{"a": 1}]]; {"orig": $orig, "copy": $clone($orig)})"#,
+        )
+        .unwrap();
+        let arr_pair = evaluator
+            .evaluate(&arr_ast, Value::undefined(), &frame)
             .unwrap();
         let orig_arr = arr_pair.get_entry("orig");
         let copy_arr = arr_pair.get_entry("copy");
@@ -2692,14 +2838,14 @@ mod url_sift_clone_tests {
 
     #[test]
     fn decode_url_handles_utf8_boundaries_and_reserved_case() {
-        let arena = Bump::new();
-        let eval_str = |expr: &str| {
-            JsonAta::new(expr, &arena)
-                .unwrap()
-                .evaluate(None, None)
+        let mut ctx = Context::new();
+        let mut eval_str = |expr: &str| {
+            let parsed = Expression::parse(expr).unwrap();
+            ctx.evaluate_empty(&parsed)
                 .unwrap()
                 .as_str()
-                .into_owned()
+                .unwrap()
+                .to_owned()
         };
 
         assert_eq!(eval_str(r#"$decodeUrl("%C3%A9")"#), "é");
@@ -2708,107 +2854,135 @@ mod url_sift_clone_tests {
         assert_eq!(eval_str(r#"$decodeUrl("%2f")"#), "%2f");
         assert_eq!(eval_str(r#"$decodeUrlComponent("%2f")"#), "/");
 
-        let err = JsonAta::new(r#"$decodeUrl("%80")"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let err = ctx
+            .evaluate_empty(&Expression::parse(r#"$decodeUrl("%80")"#).unwrap())
             .unwrap_err();
         assert!(matches!(err, Error::D3140MalformedUrl(..)));
     }
 
     #[test]
     fn regex_next_reports_function_type_and_zero_arity() {
-        let arena = Bump::new();
-        let typ = JsonAta::new(r#"$type((/a/("abac")).next)"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let mut ctx = Context::new();
+        let typ = ctx
+            .evaluate_empty(&Expression::parse(r#"$type((/a/("abac")).next)"#).unwrap())
             .unwrap();
-        assert_eq!(typ.as_str(), "function");
+        assert_eq!(typ.as_str(), Some("function"));
 
-        let mapped = JsonAta::new(r#"$map(["x"], (/a/("abac")).next).match"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let mapped = ctx
+            .evaluate_empty(&Expression::parse(r#"$map(["x"], (/a/("abac")).next).match"#).unwrap())
             .unwrap();
-        assert_eq!(mapped.as_str(), "a");
+        assert_eq!(mapped.as_str(), Some("a"));
 
-        let err = JsonAta::new(r#"$reduce([1, 2], (/a/("abac")).next)"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let err = ctx
+            .evaluate_empty(&Expression::parse(r#"$reduce([1, 2], (/a/("abac")).next)"#).unwrap())
             .unwrap_err();
         assert!(matches!(err, Error::D3050SecondArguement(_)));
     }
 
     #[test]
     fn round_handles_context_missing_precision_overflow_and_neg_zero() {
-        let arena = Bump::new();
-        let eval = |expr: &str, data: Option<&str>| {
-            JsonAta::new(expr, &arena).unwrap().evaluate(data, None)
+        let eval_f64 = |expr: &str, data: Option<&str>| -> crate::Result<Option<f64>> {
+            let mut ctx = Context::new();
+            let parsed = Expression::parse(expr).unwrap();
+            let val = match data {
+                Some(input) => ctx.evaluate_json(&parsed, input)?,
+                None => ctx.evaluate_empty(&parsed)?,
+            };
+            Ok(val.as_f64())
         };
 
-        assert_eq!(eval("$round()", Some("3.7")).unwrap().as_f64(), 4.0);
-        assert!(eval("$round()", None).unwrap().is_undefined());
+        assert_eq!(eval_f64("$round()", Some("3.7")).unwrap(), Some(4.0));
+        assert_eq!(eval_f64("$round()", None).unwrap(), None);
         assert!(matches!(
-            eval("$round()", Some("{}")),
+            eval_f64("$round()", Some("{}")),
             Err(Error::T0411IncompatibleContext(_, 1, _))
         ));
         assert_eq!(
-            eval("x.$round()", Some(r#"{"x": 3.74}"#)).unwrap().as_f64(),
-            4.0
+            eval_f64("x.$round()", Some(r#"{"x": 3.74}"#)).unwrap(),
+            Some(4.0)
         );
         assert_eq!(
-            eval("x.$round(1)", Some(r#"{"x": 3.74}"#))
-                .unwrap()
-                .as_f64(),
-            1.0
+            eval_f64("x.$round(1)", Some(r#"{"x": 3.74}"#)).unwrap(),
+            Some(1.0)
         );
         assert_eq!(
-            eval("$round(1.2345, missing)", Some("{}"))
-                .unwrap()
-                .as_f64(),
-            1.0
+            eval_f64("$round(1.2345, missing)", Some("{}")).unwrap(),
+            Some(1.0)
         );
         assert!(matches!(
-            eval(r#"$round(missing, "bad")"#, Some("{}")),
+            eval_f64(r#"$round(missing, "bad")"#, Some("{}")),
             Err(Error::T0410ArgumentNotValid(_, 2, _, _))
         ));
         assert!(matches!(
-            eval("$round(1.23, 1, 2)", Some("{}")),
+            eval_f64("$round(1.23, 1, 2)", Some("{}")),
             Err(Error::T0410ArgumentNotValid(_, 3, _, _))
         ));
 
         // Non-negative zero normalization (no -0.0)
-        let neg_zero = eval("$round(-0.1, 0)", None).unwrap().as_f64();
+        let neg_zero = eval_f64("$round(-0.1, 0)", None).unwrap().unwrap();
         assert_eq!(neg_zero, 0.0);
         assert!(!neg_zero.is_sign_negative());
-        let neg_zero_no_prec = eval("$round(-0.1)", None).unwrap().as_f64();
+        let neg_zero_no_prec = eval_f64("$round(-0.1)", None).unwrap().unwrap();
         assert_eq!(neg_zero_no_prec, 0.0);
         assert!(!neg_zero_no_prec.is_sign_negative());
-        let neg_zero_scaled = eval("$round(-0.001, 2)", None).unwrap().as_f64();
+        let neg_zero_scaled = eval_f64("$round(-0.001, 2)", None).unwrap().unwrap();
         assert_eq!(neg_zero_scaled, 0.0);
         assert!(!neg_zero_scaled.is_sign_negative());
 
         // Large / extreme precision (including isize::MIN magnitude) without overflow or panic
-        assert!(eval("$round(1.23, 500)", None).unwrap().is_nan());
-        assert_eq!(eval("$round(1.23, -500)", None).unwrap().as_f64(), 0.0);
-        assert_eq!(eval("$round(0, 500)", None).unwrap().as_f64(), 0.0);
-        assert!(eval("$round(1e300, 10)", None).unwrap().is_nan());
-        assert_eq!(eval("$round(1e-300, 500)", None).unwrap().as_f64(), 1e-300);
-        assert_eq!(
-            eval("$round(1.23, -9223372036854775808)", None)
-                .unwrap()
-                .as_f64(),
-            0.0
-        );
-        assert!(eval("$round(1.23, 9223372036854775807)", None)
+        assert!(eval_f64("$round(1.23, 500)", None)
+            .unwrap()
             .unwrap()
             .is_nan());
-        assert!(eval("$round(1.2345, 2.9)", None).unwrap().is_nan());
+        assert_eq!(eval_f64("$round(1.23, -500)", None).unwrap(), Some(0.0));
+        assert_eq!(eval_f64("$round(0, 500)", None).unwrap(), Some(0.0));
+        assert!(eval_f64("$round(1e300, 10)", None)
+            .unwrap()
+            .unwrap()
+            .is_nan());
+        assert_eq!(eval_f64("$round(1e-300, 500)", None).unwrap(), Some(1e-300));
+        assert_eq!(
+            eval_f64("$round(1.23, -9223372036854775808)", None).unwrap(),
+            Some(0.0)
+        );
+        assert!(eval_f64("$round(1.23, 9223372036854775807)", None)
+            .unwrap()
+            .unwrap()
+            .is_nan());
+        assert!(eval_f64("$round(1.2345, 2.9)", None)
+            .unwrap()
+            .unwrap()
+            .is_nan());
     }
 
     #[test]
     fn builtins_enforce_arity_context_and_undefined_signatures() {
-        let arena = Bump::new();
-        let eval = |expr: &str, data: Option<&str>| {
-            JsonAta::new(expr, &arena).unwrap().evaluate(data, None)
+        let eval_f64 = |expr: &str, data: Option<&str>| -> crate::Result<Option<f64>> {
+            let mut ctx = Context::new();
+            let parsed = Expression::parse(expr).unwrap();
+            let val = match data {
+                Some(input) => ctx.evaluate_json(&parsed, input)?,
+                None => ctx.evaluate_empty(&parsed)?,
+            };
+            Ok(val.as_f64())
+        };
+        let eval_str = |expr: &str, data: Option<&str>| -> crate::Result<Option<String>> {
+            let mut ctx = Context::new();
+            let parsed = Expression::parse(expr).unwrap();
+            let val = match data {
+                Some(input) => ctx.evaluate_json(&parsed, input)?,
+                None => ctx.evaluate_empty(&parsed)?,
+            };
+            Ok(val.as_str().map(str::to_owned))
+        };
+        let eval_undef = |expr: &str, data: Option<&str>| -> crate::Result<bool> {
+            let mut ctx = Context::new();
+            let parsed = Expression::parse(expr).unwrap();
+            let val = match data {
+                Some(input) => ctx.evaluate_json(&parsed, input)?,
+                None => ctx.evaluate_empty(&parsed)?,
+            };
+            Ok(val.is_undefined())
         };
 
         // 0-arg implicit context raises T0411 on incompatible object context
@@ -2829,100 +3003,102 @@ mod url_sift_clone_tests {
             "$parseInteger(missing)",
             "$power(missing)",
         ] {
+            let res = eval_undef(expr, Some("{}"));
             assert!(
-                matches!(
-                    eval(expr, Some("{}")),
-                    Err(Error::T0411IncompatibleContext(_, 1, _))
-                ),
-                "{expr} expected T0411, got {:?}",
-                eval(expr, Some("{}"))
+                matches!(res, Err(Error::T0411IncompatibleContext(_, 1, _))),
+                "{expr} expected T0411, got {res:?}",
             );
         }
 
         // 0-arg / 1-arg implicit context succeeds on compatible context values
-        assert_eq!(eval("$abs()", Some("-3")).unwrap().as_f64(), 3.0);
-        assert_eq!(eval("$ceil()", Some("1.2")).unwrap().as_f64(), 2.0);
-        assert_eq!(eval("$floor()", Some("1.8")).unwrap().as_f64(), 1.0);
-        assert_eq!(eval("$sqrt()", Some("9")).unwrap().as_f64(), 3.0);
-        assert_eq!(eval("$formatBase()", Some("42")).unwrap().as_str(), "42");
+        assert_eq!(eval_f64("$abs()", Some("-3")).unwrap(), Some(3.0));
+        assert_eq!(eval_f64("$ceil()", Some("1.2")).unwrap(), Some(2.0));
+        assert_eq!(eval_f64("$floor()", Some("1.8")).unwrap(), Some(1.0));
+        assert_eq!(eval_f64("$sqrt()", Some("9")).unwrap(), Some(3.0));
         assert_eq!(
-            eval("$fromMillis('[Y0001]')", Some("0")).unwrap().as_str(),
-            "1970"
+            eval_str("$formatBase()", Some("42")).unwrap().as_deref(),
+            Some("42")
         );
         assert_eq!(
-            eval("$toMillis()", Some(r#""1970-01-01T00:00:00Z""#))
+            eval_str("$fromMillis('[Y0001]')", Some("0"))
                 .unwrap()
-                .as_f64(),
-            0.0
+                .as_deref(),
+            Some("1970")
         );
         assert_eq!(
-            eval("$encodeUrl()", Some(r#""a b""#)).unwrap().as_str(),
-            "a%20b"
+            eval_f64("$toMillis()", Some(r#""1970-01-01T00:00:00Z""#)).unwrap(),
+            Some(0.0)
         );
         assert_eq!(
-            eval("$encodeUrlComponent()", Some(r#""a/b""#))
+            eval_str("$encodeUrl()", Some(r#""a b""#))
                 .unwrap()
-                .as_str(),
-            "a%2Fb"
+                .as_deref(),
+            Some("a%20b")
         );
         assert_eq!(
-            eval("$decodeUrl()", Some(r#""a%20b""#)).unwrap().as_str(),
-            "a b"
-        );
-        assert_eq!(
-            eval("$decodeUrlComponent()", Some(r#""a%2Fb""#))
+            eval_str("$encodeUrlComponent()", Some(r#""a/b""#))
                 .unwrap()
-                .as_str(),
-            "a/b"
+                .as_deref(),
+            Some("a%2Fb")
         );
         assert_eq!(
-            eval("$formatInteger('000')", Some("42")).unwrap().as_str(),
-            "042"
-        );
-        assert_eq!(
-            eval("$formatNumber('#,##0')", Some("1234"))
+            eval_str("$decodeUrl()", Some(r#""a%20b""#))
                 .unwrap()
-                .as_str(),
-            "1,234"
+                .as_deref(),
+            Some("a b")
         );
         assert_eq!(
-            eval("$parseInteger('0')", Some(r#""42""#))
+            eval_str("$decodeUrlComponent()", Some(r#""a%2Fb""#))
                 .unwrap()
-                .as_f64(),
-            42.0
+                .as_deref(),
+            Some("a/b")
         );
-        assert_eq!(eval("$power(2)", Some("3")).unwrap().as_f64(), 9.0);
         assert_eq!(
-            eval("$lookup('a')", Some(r#"{"a": 7}"#)).unwrap().as_f64(),
-            7.0
+            eval_str("$formatInteger('000')", Some("42"))
+                .unwrap()
+                .as_deref(),
+            Some("042")
         );
-        assert!(eval("$lookup(missing)", Some(r#"{"a": 7}"#))
-            .unwrap()
-            .is_undefined());
+        assert_eq!(
+            eval_str("$formatNumber('#,##0')", Some("1234"))
+                .unwrap()
+                .as_deref(),
+            Some("1,234")
+        );
+        assert_eq!(
+            eval_f64("$parseInteger('0')", Some(r#""42""#)).unwrap(),
+            Some(42.0)
+        );
+        assert_eq!(eval_f64("$power(2)", Some("3")).unwrap(), Some(9.0));
+        assert_eq!(
+            eval_f64("$lookup('a')", Some(r#"{"a": 7}"#)).unwrap(),
+            Some(7.0)
+        );
+        assert!(eval_undef("$lookup(missing)", Some(r#"{"a": 7}"#)).unwrap());
 
         // $clone() raises T0411 on incompatible context, T0410 on incompatible explicit arg
         assert!(matches!(
-            eval("$clone()", Some("42")),
+            eval_undef("$clone()", Some("42")),
             Err(Error::T0411IncompatibleContext(_, 1, _))
         ));
         assert!(matches!(
-            eval("$clone(42)", Some("{}")),
+            eval_undef("$clone(42)", Some("{}")),
             Err(Error::T0410ArgumentNotValid(_, 1, _, _))
         ));
 
         // $sift optional predicate & context behavior
-        assert!(eval("$sift()", Some("{}")).unwrap().is_undefined());
-        assert!(eval("$sift(missing)", Some("{}")).unwrap().is_undefined());
+        assert!(eval_undef("$sift()", Some("{}")).unwrap());
+        assert!(eval_undef("$sift(missing)", Some("{}")).unwrap());
         assert!(matches!(
-            eval("$sift()", Some("42")),
+            eval_undef("$sift()", Some("42")),
             Err(Error::T0411IncompatibleContext(_, 1, _))
         ));
         assert!(matches!(
-            eval("$sift()", Some(r#"{"a": 1}"#)),
+            eval_undef("$sift()", Some(r#"{"a": 1}"#)),
             Err(Error::T0410ArgumentNotValid(_, 2, _, _))
         ));
         assert!(matches!(
-            eval("$sift(missing, missing)", Some("{}")),
+            eval_undef("$sift(missing, missing)", Some("{}")),
             Err(Error::T0410ArgumentNotValid(_, 2, _, _))
         ));
 
@@ -2955,66 +3131,69 @@ mod url_sift_clone_tests {
             ("$parseInteger('42', missing)", 2),
             ("$power()", 1),
         ] {
+            let res = eval_undef(expr, Some("{}"));
             assert!(
                 matches!(
-                    eval(expr, Some("{}")),
+                    res,
                     Err(Error::T0410ArgumentNotValid(_, actual, _, _)) if actual == expected_idx
                 ),
-                "{expr} expected T0410 at arg {expected_idx}, got {:?}",
-                eval(expr, Some("{}"))
+                "{expr} expected T0410 at arg {expected_idx}, got {res:?}",
             );
         }
 
         // $assert(missing) triggers D3141 with default or custom message
         assert!(matches!(
-            eval("$assert(missing)", Some("{}")),
+            eval_undef("$assert(missing)", Some("{}")),
             Err(Error::D3141Assert(_, ref msg)) if msg == "$assert() statement failed"
         ));
         assert!(matches!(
-            eval("$assert(missing, 'custom')", Some("{}")),
+            eval_undef("$assert(missing, 'custom')", Some("{}")),
             Err(Error::D3141Assert(_, ref msg)) if msg == "custom"
         ));
-        assert!(eval("$assert(true, missing)", Some("{}"))
-            .unwrap()
-            .is_undefined());
+        assert!(eval_undef("$assert(true, missing)", Some("{}")).unwrap());
 
         // $power with undefined exponent raises D3061 (even for base 1)
         assert!(matches!(
-            eval("$power(2, missing)", Some("{}")),
+            eval_undef("$power(2, missing)", Some("{}")),
             Err(Error::D3061PowUnrepresentable(..))
         ));
         assert!(matches!(
-            eval("$power(1, missing)", Some("{}")),
+            eval_undef("$power(1, missing)", Some("{}")),
             Err(Error::D3061PowUnrepresentable(..))
         ));
 
         // $formatNumber with undefined options still formats with defaults
         assert_eq!(
-            eval("$formatNumber(1234, '#,##0', missing)", Some("{}"))
+            eval_str("$formatNumber(1234, '#,##0', missing)", Some("{}"))
                 .unwrap()
-                .as_str(),
-            "1,234"
+                .as_deref(),
+            Some("1,234")
         );
     }
 
     #[test]
     fn non_finite_numeric_and_substring_builtins() {
-        let arena = Bump::new();
-        let eval = |expr: &str| JsonAta::new(expr, &arena).unwrap().evaluate(None, None);
+        let eval_f64 = |expr: &str| -> crate::Result<f64> {
+            let mut ctx = Context::new();
+            let parsed = Expression::parse(expr).unwrap();
+            Ok(ctx.evaluate_empty(&parsed)?.as_f64().unwrap())
+        };
+        let eval_str = |expr: &str| -> crate::Result<String> {
+            let mut ctx = Context::new();
+            let parsed = Expression::parse(expr).unwrap();
+            Ok(ctx.evaluate_empty(&parsed)?.as_str().unwrap().to_owned())
+        };
 
-        assert_eq!(eval("$substring('hello', 0/0)").unwrap().as_str(), "");
-        assert_eq!(eval("$substring('hello', 0/0, 2)").unwrap().as_str(), "");
-        assert_eq!(eval("$substring('hello', 0, 0/0)").unwrap().as_str(), "");
-        assert_eq!(eval("$substring('hello', 1, 0/0)").unwrap().as_str(), "");
+        assert_eq!(eval_str("$substring('hello', 0/0)").unwrap(), "");
+        assert_eq!(eval_str("$substring('hello', 0/0, 2)").unwrap(), "");
+        assert_eq!(eval_str("$substring('hello', 0, 0/0)").unwrap(), "");
+        assert_eq!(eval_str("$substring('hello', 1, 0/0)").unwrap(), "");
 
-        assert_eq!(eval("$round(1.5, 0/0)").unwrap().as_f64(), 2.0);
-        assert!(eval("$round(1.5, 1e308*10)").unwrap().is_nan());
-        assert!(eval("$round(1.5, -1e308*10)").unwrap().is_nan());
-        assert_eq!(eval("$round(1e308*10, 0)").unwrap().as_f64(), f64::INFINITY);
-        assert_eq!(
-            eval("$round(1e308*10, 0/0)").unwrap().as_f64(),
-            f64::INFINITY
-        );
+        assert_eq!(eval_f64("$round(1.5, 0/0)").unwrap(), 2.0);
+        assert!(eval_f64("$round(1.5, 1e308*10)").unwrap().is_nan());
+        assert!(eval_f64("$round(1.5, -1e308*10)").unwrap().is_nan());
+        assert_eq!(eval_f64("$round(1e308*10, 0)").unwrap(), f64::INFINITY);
+        assert_eq!(eval_f64("$round(1e308*10, 0/0)").unwrap(), f64::INFINITY);
 
         for expr in [
             "$power(1, 1e308*10)",
@@ -3025,38 +3204,29 @@ mod url_sift_clone_tests {
             "$power(0, 0/0)",
         ] {
             assert!(
-                matches!(eval(expr), Err(Error::D3061PowUnrepresentable(..))),
+                matches!(eval_f64(expr), Err(Error::D3061PowUnrepresentable(..))),
                 "{expr} should fail with D3061"
             );
         }
-        assert_eq!(eval("$power(0/0, 0)").unwrap().as_f64(), 1.0);
-        assert_eq!(eval("$power(0.5, 1e308*10)").unwrap().as_f64(), 0.0);
-        assert_eq!(eval("$power(2, -1e308*10)").unwrap().as_f64(), 0.0);
+        assert_eq!(eval_f64("$power(0/0, 0)").unwrap(), 1.0);
+        assert_eq!(eval_f64("$power(0.5, 1e308*10)").unwrap(), 0.0);
+        assert_eq!(eval_f64("$power(2, -1e308*10)").unwrap(), 0.0);
 
-        assert!(eval("$max([1, 0/0, 2])").unwrap().is_nan());
-        assert!(eval("$min([1, 0/0, 2])").unwrap().is_nan());
-        assert!(eval("$max([0/0])").unwrap().is_nan());
-        assert!(eval("$min([0/0])").unwrap().is_nan());
-        assert!(eval("$max([0/0, 2])").unwrap().is_nan());
-        assert!(eval("$min([0/0, 2])").unwrap().is_nan());
-        assert_eq!(eval("$max([-1e308 * 10, 1])").unwrap().as_f64(), 1.0);
-        assert_eq!(eval("$min([1e308 * 10, 1])").unwrap().as_f64(), 1.0);
-        assert_eq!(
-            eval("$max([-1e308 * 10])").unwrap().as_f64(),
-            f64::NEG_INFINITY
-        );
-        assert_eq!(eval("$min([1e308 * 10])").unwrap().as_f64(), f64::INFINITY);
+        assert!(eval_f64("$max([1, 0/0, 2])").unwrap().is_nan());
+        assert!(eval_f64("$min([1, 0/0, 2])").unwrap().is_nan());
+        assert!(eval_f64("$max([0/0])").unwrap().is_nan());
+        assert!(eval_f64("$min([0/0])").unwrap().is_nan());
+        assert!(eval_f64("$max([0/0, 2])").unwrap().is_nan());
+        assert!(eval_f64("$min([0/0, 2])").unwrap().is_nan());
+        assert_eq!(eval_f64("$max([-1e308 * 10, 1])").unwrap(), 1.0);
+        assert_eq!(eval_f64("$min([1e308 * 10, 1])").unwrap(), 1.0);
+        assert_eq!(eval_f64("$max([-1e308 * 10])").unwrap(), f64::NEG_INFINITY);
+        assert_eq!(eval_f64("$min([1e308 * 10])").unwrap(), f64::INFINITY);
     }
 
     #[test]
     fn trim_uses_jsonata_whitespace_only() {
-        let arena = Bump::new();
-        let eval = |expr: &str, data: Option<&str>| {
-            JsonAta::new(expr, &arena)
-                .unwrap()
-                .evaluate(data, None)
-                .unwrap()
-        };
+        let mut ctx = Context::new();
 
         for (input, expected) in [
             (r#"" \t\n\rhello \t\n\r world \t\n\r""#, "hello world"),
@@ -3089,7 +3259,11 @@ mod url_sift_clone_tests {
                 "\u{00A0} hello \u{000B}\u{000C} world \u{2003}",
             ),
         ] {
-            assert_eq!(eval("$trim()", Some(input)).as_str(), expected);
+            let parsed = Expression::parse("$trim()").unwrap();
+            assert_eq!(
+                ctx.evaluate_json(&parsed, input).unwrap().as_str(),
+                Some(expected)
+            );
         }
 
         for (expr, expected) in [
@@ -3125,7 +3299,12 @@ mod url_sift_clone_tests {
                 "\"\u{00A0}\\ud800\u{00A0} \\u000b\\f\\udc00\u{2003}\"",
             ),
         ] {
-            assert_eq!(eval(expr, None).serialize(false), expected, "{expr}");
+            let parsed = Expression::parse(expr).unwrap();
+            assert_eq!(
+                parsed.evaluate_empty().unwrap().as_deref(),
+                Some(expected),
+                "{expr}"
+            );
         }
     }
 }

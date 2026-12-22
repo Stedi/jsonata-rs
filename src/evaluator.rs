@@ -5,7 +5,7 @@ pub mod value;
 
 use frame::Frame;
 use functions::*;
-use value::{ArrayFlags, Value};
+use value::{ArrayFlags, NativeFunc, Value, ValueRef};
 
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
@@ -14,10 +14,11 @@ use hashbrown::{DefaultHashBuilder, HashMap as ArenaHashMap};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::parser::ast::*;
-use crate::{Error, Result, Wtf8String};
+use crate::wtf8::Wtf8String;
+use crate::{Error, Result};
 
 type EvalResult<T> = std::result::Result<T, Box<Error>>;
 
@@ -126,7 +127,7 @@ struct EvaluatorInternal {
     depth: usize,
     started_at: Option<Instant>,
     max_depth: Option<usize>,
-    time_limit: Option<usize>,
+    time_limit: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -142,7 +143,7 @@ impl<'a> Evaluator<'a> {
         arena: &'a Bump,
         root_input: &'a Value<'a>,
         max_depth: Option<usize>,
-        time_limit: Option<usize>,
+        time_limit: Option<Duration>,
     ) -> Self {
         let has_limits = max_depth.is_some() || time_limit.is_some();
         let started_at = time_limit.map(|_| Instant::now());
@@ -187,7 +188,7 @@ impl<'a> Evaluator<'a> {
             internal.depth - 1
         };
         if let (Some(started_at), Some(time_limit)) = (internal.started_at, internal.time_limit) {
-            if started_at.elapsed().as_millis() >= time_limit as u128 {
+            if started_at.elapsed() >= time_limit {
                 return Err(Box::new(Error::U1001Timeout));
             }
         }
@@ -2316,14 +2317,21 @@ impl<'a> Evaluator<'a> {
     fn call_native_fn(
         &self,
         name: &'a str,
-        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
+        func: NativeFunc<'a>,
         char_index: usize,
         input: &'a Value<'a>,
         evaluated_args: &[&'a Value<'a>],
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
         let context = self.fn_context(name, char_index, input, &frame);
-        func(context, evaluated_args).map_err(Box::new)
+        match func {
+            NativeFunc::Builtin(f) => f(context, evaluated_args).map_err(Box::new),
+            NativeFunc::User(f) => {
+                let mut args = BumpVec::with_capacity_in(evaluated_args.len(), self.arena);
+                args.extend(evaluated_args.iter().copied().map(ValueRef));
+                f(&context, &args).map(|v| v.0).map_err(Box::new)
+            }
+        }
     }
 
     #[inline(never)]
@@ -2572,213 +2580,249 @@ fn deep_clone_value<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::JsonAta;
+    use crate::{Context, Expression};
 
     fn eval_timeboxed<'a>(
-        arena: &'a Bump,
+        ctx: &'a mut Context,
         expr: &str,
         input: Option<&str>,
         max_depth: Option<usize>,
-        time_limit: Option<usize>,
-    ) -> crate::Result<&'a Value<'a>> {
-        let jsonata = JsonAta::new(expr, arena)?;
-        jsonata.evaluate_timeboxed(input, max_depth, time_limit)
+        time_limit: Option<Duration>,
+    ) -> crate::Result<ValueRef<'a>> {
+        let parsed = Expression::parse(expr)?;
+        ctx.clear()
+            .set_max_depth(max_depth)
+            .set_time_limit(time_limit);
+        match input {
+            Some(input) => ctx.evaluate_json(&parsed, input),
+            None => ctx.evaluate_empty(&parsed),
+        }
     }
 
     #[test]
     fn check_limits_exact_max_depth_boundary() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Literal expression reaches depth 1
         assert_eq!(
-            *eval_timeboxed(&arena, "1", None, Some(1), None).unwrap(),
-            1_isize
+            eval_timeboxed(&mut ctx, "1", None, Some(1), None).unwrap(),
+            1_i64
         );
         assert_eq!(
-            eval_timeboxed(&arena, "1", None, Some(0), None),
+            eval_timeboxed(&mut ctx, "1", None, Some(0), None),
             Err(Error::U1001StackOverflow)
         );
 
         // Binary expression reaches depth 2
         assert_eq!(
-            *eval_timeboxed(&arena, "1 + 2", None, Some(2), None).unwrap(),
-            3_isize
+            eval_timeboxed(&mut ctx, "1 + 2", None, Some(2), None).unwrap(),
+            3_i64
         );
         assert_eq!(
-            eval_timeboxed(&arena, "1 + 2", None, Some(1), None),
+            eval_timeboxed(&mut ctx, "1 + 2", None, Some(1), None),
             Err(Error::U1001StackOverflow)
         );
 
         // Sibling expressions in a block decrement depth between evaluations (max depth 2)
         assert_eq!(
-            *eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(2), None).unwrap(),
-            5_isize
+            eval_timeboxed(&mut ctx, "(1; 2; 3; 4; 5)", None, Some(2), None).unwrap(),
+            5_i64
         );
         assert_eq!(
-            eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(1), None),
+            eval_timeboxed(&mut ctx, "(1; 2; 3; 4; 5)", None, Some(1), None),
             Err(Error::U1001StackOverflow)
         );
     }
 
     #[test]
     fn check_limits_time_limit() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // time_limit = 0 triggers timeout on the second evaluate() call
         assert_eq!(
-            eval_timeboxed(&arena, "1 + 2", None, None, Some(0)),
+            eval_timeboxed(&mut ctx, "1 + 2", None, None, Some(Duration::ZERO)),
             Err(Error::U1001Timeout)
         );
 
         // Generous time limit allows normal evaluation to succeed
         assert_eq!(
-            *eval_timeboxed(&arena, "1 + 2", None, None, Some(5_000)).unwrap(),
-            3_isize
+            eval_timeboxed(&mut ctx, "1 + 2", None, None, Some(Duration::from_secs(5))).unwrap(),
+            3_i64
         );
 
         // Infinite tail-recursive loop with bounded max_depth hits time_limit = 1ms cleanly
         let expr = "($loop := function($n) { $loop($n + 1) }; $loop(0))";
         assert_eq!(
-            eval_timeboxed(&arena, expr, None, Some(100), Some(1)),
+            eval_timeboxed(
+                &mut ctx,
+                expr,
+                None,
+                Some(100),
+                Some(Duration::from_millis(1)),
+            ),
             Err(Error::U1001Timeout)
         );
 
         // Jumping strictly past time_limit (5ms > 1ms) kills `>= -> ==`
-        let jsonata = JsonAta::new("($pause(); 1)", &arena).unwrap();
-        jsonata.register_function("pause", 0, |_, _| {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            Ok(Value::undefined())
-        });
-        assert_eq!(
-            jsonata.evaluate_timeboxed(None, None, Some(1)),
-            Err(Error::U1001Timeout)
-        );
+        let pause_expr = Expression::parse("($pause(); 1)").unwrap();
+        ctx.clear()
+            .set_time_limit(Some(Duration::from_millis(1)))
+            .register_function("pause", 0, |ctx, _| {
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(ctx.undefined())
+            });
+        assert_eq!(ctx.evaluate_empty(&pause_expr), Err(Error::U1001Timeout));
     }
 
     #[test]
     fn tail_call_optimize_ternary_branches() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         let falsy_tail =
             "($countdown := function($n) { $n <= 0 ? 0 : $countdown($n - 1) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, falsy_tail, None, Some(20), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                falsy_tail,
+                None,
+                Some(20),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
 
         let truthy_tail =
             "($countdown := function($n) { $n > 0 ? $countdown($n - 1) : 0 }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, truthy_tail, None, Some(20), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                truthy_tail,
+                None,
+                Some(20),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
     }
 
     #[test]
     fn tail_call_optimize_block_bodies() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Tail call as last statement of a block inside a ternary branch
         let block_branch = "($countdown := function($n) { $n <= 0 ? 0 : ($next := $n - 1; $countdown($next)) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, block_branch, None, Some(25), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                block_branch,
+                None,
+                Some(25),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
 
         // Tail call inside a block directly as the lambda body
         let block_body = "($countdown := function($n) { ($next := $n - 1; $next < 0 ? 0 : $countdown($next)) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, block_body, None, Some(25), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                block_body,
+                None,
+                Some(25),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
     }
 
     #[test]
     fn transformer_does_not_mutate_input_or_bound_vars() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Nested object update must not mutate $orig
-        let expr = JsonAta::new(
-            r#"($orig := $; $t := $ ~> |a|{"x": 9}|; [$orig.a.x, $t.a.x])"#,
-            &arena,
-        )
-        .unwrap();
-        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
-        assert_eq!(out.serialize(false), "[1,9]");
+        let expr =
+            Expression::parse(r#"($orig := $; $t := $ ~> |a|{"x": 9}|; [$orig.a.x, $t.a.x])"#)
+                .unwrap();
+        let out = ctx.evaluate_json(&expr, r#"{"a": {"x": 1}}"#).unwrap();
+        assert_eq!(out.to_json().as_deref(), Some("[1,9]"));
 
         // Array of objects deletion must not mutate $orig
-        let expr = JsonAta::new(
-            r#"($orig := $; $t := $ ~> |a|{}, ["x"]|; [$orig, $t])"#,
-            &arena,
-        )
-        .unwrap();
-        let out = expr
-            .evaluate(Some(r#"{"a": [{"x": 1}, {"x": 2}]}"#), None)
+        let expr =
+            Expression::parse(r#"($orig := $; $t := $ ~> |a|{}, ["x"]|; [$orig, $t])"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"{"a": [{"x": 1}, {"x": 2}]}"#)
             .unwrap();
         assert_eq!(
-            out.serialize(false),
-            r#"[{"a":[{"x":1},{"x":2}]},{"a":[{},{}]}]"#
+            out.to_json().as_deref(),
+            Some(r#"[{"a":[{"x":1},{"x":2}]},{"a":[{},{}]}]"#)
         );
 
         // Deeply nested object inside array of arrays must not mutate caller-owned Value
+        let arena = Bump::new();
         let inner = Value::object(&arena);
         inner.insert("x", Value::number(&arena, 1.0));
-        let inner_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        let inner_arr = Value::array(&arena, ArrayFlags::empty());
         inner_arr.push(inner);
-        let outer_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        let outer_arr = Value::array(&arena, ArrayFlags::empty());
         outer_arr.push(inner_arr);
         let root = Value::object(&arena);
         root.insert("a", outer_arr);
 
-        let expr = JsonAta::new(r#"$v ~> |a[0]|{"x": 9}|"#, &arena).unwrap();
-        expr.assign_var("v", root);
-        let transformed = expr.evaluate(None, None).unwrap();
+        let ast = crate::parser::parse(r#"$v ~> |a[0]|{"x": 9}|"#).unwrap();
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+        let frame = Frame::new_in(&arena);
+        frame.bind("v", root);
+        let transformed = evaluator
+            .evaluate(&ast, Value::undefined(), &frame)
+            .unwrap();
         assert_eq!(transformed.serialize(false), r#"{"a":[[{"x":9}]]}"#);
         assert_eq!(root.serialize(false), r#"{"a":[[{"x":1}]]}"#);
     }
 
     #[test]
     fn trampoline_preserves_thunk_input_and_frame() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Tail-called $keys() must read the lambda's captured input ({"k": 1}), not the caller's outer input
-        let expr = JsonAta::new(r#"($f := inner.(function() { $keys() }); $f())"#, &arena).unwrap();
-        let out = expr
-            .evaluate(Some(r#"{"inner": {"k": 1}, "outer": 2}"#), None)
+        let expr = Expression::parse(r#"($f := inner.(function() { $keys() }); $f())"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"{"inner": {"k": 1}, "outer": 2}"#)
             .unwrap();
-        assert_eq!(out.serialize(false), r#""k""#);
+        assert_eq!(out.to_json().as_deref(), Some(r#""k""#));
 
         // Tail-called transformer must see bindings from the lambda's frame, not just the caller's frame
-        let expr = JsonAta::new(
-            r#"($f := function($n) { (|a|{"x": $n}|)($) }; $f(9))"#,
-            &arena,
-        )
-        .unwrap();
-        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
-        assert_eq!(out.serialize(false), r#"{"a":{"x":9}}"#);
+        let expr =
+            Expression::parse(r#"($f := function($n) { (|a|{"x": $n}|)($) }; $f(9))"#).unwrap();
+        let out = ctx.evaluate_json(&expr, r#"{"a": {"x": 1}}"#).unwrap();
+        assert_eq!(out.to_json().as_deref(), Some(r#"{"a":{"x":9}}"#));
     }
 
     #[test]
     fn path_step_after_filtered_array_constructor_does_not_panic() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input) in [
             ("[a][0].a", r#"[[{"a":1}]]"#),
             ("[a][b=1].a", r#"[{"a":{"b":1}}]"#),
             (r#"[a][b=1].{"k":b}"#, r#"{"a":{"b":1}}"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
             assert!(
                 out.is_undefined(),
-                "expected undefined for {expr_src} on {input}, got {}",
-                out.serialize(false)
+                "expected undefined for {expr_src} on {input}, got {:?}",
+                out.to_json()
             );
         }
     }
 
     #[test]
     fn wildcard_preserves_array_wrapping_for_array_values() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             ("*", r#"{"a":[{"b":1}]}"#, r#"[{"b":1}]"#),
             ("*", r#"{"a":[[{"b":1}],[]]}"#, r#"[{"b":1}]"#),
@@ -2787,15 +2831,19 @@ mod tests {
             ("*", r#"[1]"#, r#"1"#),
             ("a[0].*", r#"{"a":[{"b":[1]},{"b":[2,3]}]}"#, r#"[1]"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
+            assert_eq!(
+                out.to_json().as_deref(),
+                Some(expected),
+                "for {expr_src} on {input}"
+            );
         }
     }
 
     #[test]
     fn transformer_rejects_external_var_match_with_d1014() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input) in [
             (r#"($ext := {"x": 1}; {} ~> |$ext|{"x": 9}|)"#, "{}"),
             (r#"($ext := {"x": 1}; {} ~> |$ext|{}, ["x"]|)"#, "{}"),
@@ -2804,8 +2852,8 @@ mod tests {
             (r#"($r := /foo/; {} ~> |$r|{}|)"#, "{}"),
             (r#"$ ~> |$$.a|{"x":9}|"#, r#"{"a":{"x":1}}"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let err = expr.evaluate(Some(input), None).unwrap_err();
+            let expr = Expression::parse(expr_src).unwrap();
+            let err = ctx.evaluate_json(&expr, input).unwrap_err();
             assert_eq!(
                 err.code(),
                 "D1014",
@@ -2814,27 +2862,30 @@ mod tests {
         }
 
         // Nested Value::Range inside an array in input belongs to the cloned copy and must not falsely trigger D1014
-        let range_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        let arena = Bump::new();
+        let range_arr = Value::array(&arena, ArrayFlags::empty());
         range_arr.push(Value::range(&arena, 1, 3));
         let root_with_range = Value::object(&arena);
         root_with_range.insert("r", range_arr);
-        let expr = JsonAta::new(r#"$v ~> |r|{}|"#, &arena).unwrap();
-        expr.assign_var("v", root_with_range);
-        let out = expr.evaluate(None, None).unwrap();
+        let ast = crate::parser::parse(r#"$v ~> |r|{}|"#).unwrap();
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+        let frame = Frame::new_in(&arena);
+        frame.bind("v", root_with_range);
+        let out = evaluator
+            .evaluate(&ast, Value::undefined(), &frame)
+            .unwrap();
         assert_eq!(out.serialize(false), r#"{"r":[[1,2,3]]}"#);
 
         // Transformer argument count errors report the exact offending argument index
-        let no_args = JsonAta::new(r#"(|$|{"b": 2}|)()"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let no_args = ctx
+            .evaluate_empty(&Expression::parse(r#"(|$|{"b": 2}|)()"#).unwrap())
             .unwrap_err();
         assert!(
             matches!(no_args, Error::T0410ArgumentNotValid(_, 1, _, _)),
             "expected T0410 arg 1, got {no_args}"
         );
-        let too_many_args = JsonAta::new(r#"(|$|{"b": 2}|)({}, {})"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let too_many_args = ctx
+            .evaluate_empty(&Expression::parse(r#"(|$|{"b": 2}|)({}, {})"#).unwrap())
             .unwrap_err();
         assert!(
             matches!(too_many_args, Error::T0410ArgumentNotValid(_, 2, _, _)),
@@ -2842,31 +2893,47 @@ mod tests {
         );
 
         // Self-aliasing update `|a|$|` must not panic or corrupt the object
-        let expr = JsonAta::new(r#"$ ~> |a|$|"#, &arena).unwrap();
-        let out = expr
-            .evaluate(Some(r#"{"a": {"x": 1, "y": 2}}"#), None)
+        let expr = Expression::parse(r#"$ ~> |a|$|"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"{"a": {"x": 1, "y": 2}}"#)
             .unwrap();
-        assert_eq!(*out.get_entry("a").get_entry("x"), 1_isize);
-        assert_eq!(*out.get_entry("a").get_entry("y"), 2_isize);
+        assert_eq!(out.get("a").unwrap().get("x").unwrap(), 1_i64);
+        assert_eq!(out.get("a").unwrap().get("y").unwrap(), 2_i64);
 
         // Transforming root array elements with `|$|...|` and `|a|...|`
-        let expr = JsonAta::new(r#"$ ~> |$|{"root": true}|"#, &arena).unwrap();
-        let out = expr.evaluate(Some(r#"[{"x":1},{"x":2}]"#), None).unwrap();
+        let expr = Expression::parse(r#"$ ~> |$|{"root": true}|"#).unwrap();
+        let out = ctx.evaluate_json(&expr, r#"[{"x":1},{"x":2}]"#).unwrap();
         assert_eq!(out.len(), 2);
-        assert_eq!(*out.get_member(0).get_entry("root"), true);
-        assert_eq!(*out.get_member(1).get_entry("root"), true);
+        assert_eq!(out.get_index(0).unwrap().get("root").unwrap(), true);
+        assert_eq!(out.get_index(1).unwrap().get("root").unwrap(), true);
 
-        let expr = JsonAta::new(r#"$ ~> |a|{"x": 9}|"#, &arena).unwrap();
-        let out = expr
-            .evaluate(Some(r#"[{"a":{"x":1}},{"a":{"x":2}}]"#), None)
+        let expr = Expression::parse(r#"$ ~> |a|{"x": 9}|"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"[{"a":{"x":1}},{"a":{"x":2}}]"#)
             .unwrap();
-        assert_eq!(*out.get_member(0).get_entry("a").get_entry("x"), 9_isize);
-        assert_eq!(*out.get_member(1).get_entry("a").get_entry("x"), 9_isize);
+        assert_eq!(
+            out.get_index(0)
+                .unwrap()
+                .get("a")
+                .unwrap()
+                .get("x")
+                .unwrap(),
+            9_i64
+        );
+        assert_eq!(
+            out.get_index(1)
+                .unwrap()
+                .get("a")
+                .unwrap()
+                .get("x")
+                .unwrap(),
+            9_i64
+        );
     }
 
     #[test]
     fn group_by_applies_to_non_path_expressions_and_skips_empty_tuple_streams() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             (r#"[1, 2]{"a": $}"#, "{}", r#"{"a":[1,2]}"#),
             (r#"[{"k":"x","v":1}]{k: v}"#, "{}", r#"{"x":1}"#),
@@ -2881,41 +2948,45 @@ mod tests {
             (r#"a@$x.missing{"k": "v"}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
             (r#"a@$x.missing{"k": $x}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
+            assert_eq!(
+                out.to_json().as_deref(),
+                Some(expected),
+                "for {expr_src} on {input}"
+            );
         }
     }
 
     #[test]
     fn tuple_step_after_filtered_array_constructor_does_not_panic() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, expected) in [
             ("[a][0].b@$y", r#"{"b":1}"#),
             ("[a][0].b#$j", "1"),
             ("[a][0].b@$y.$y", "1"),
             ("[a][0].b#$j.$j", "0"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(r#"{"a":{"b":1}}"#), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, r#"{"a":{"b":1}}"#).unwrap();
+            assert_eq!(out.to_json().as_deref(), Some(expected), "for {expr_src}");
         }
 
         for (expr_src, expected) in [
             ("a#$i.[$i, k]", r#"[[0,"a1"],[1,"a2"]]"#),
             ("a#$i.[$i, k][0]", "0"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr
-                .evaluate(Some(r#"{"a":[{"k":"a1"},{"k":"a2"}]}"#), None)
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx
+                .evaluate_json(&expr, r#"{"a":[{"k":"a1"},{"k":"a2"}]}"#)
                 .unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+            assert_eq!(out.to_json().as_deref(), Some(expected), "for {expr_src}");
         }
     }
 
     #[test]
     fn inclusion_operator_uses_strict_equality_for_non_primitives() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             (r#"{} in {}"#, "{}", "false"),
             (r#"{"a":1} in [{"a":1}]"#, "{}", "false"),
@@ -2939,20 +3010,22 @@ mod tests {
             (r#"1 in 1"#, "{}", "true"),
             (r#"1 in 2"#, "{}", "false"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
+            assert_eq!(
+                out.to_json().as_deref(),
+                Some(expected),
+                "for {expr_src} on {input}"
+            );
         }
     }
 
     #[test]
     fn range_operator_exact_size_limit_boundary() {
-        let arena = Bump::new();
-
         // Size past the 10,000,000 limit reports the exact inclusive count (rhs - lhs + 1)
-        let over_limit = JsonAta::new("[0..10000002]", &arena)
+        let over_limit = Expression::parse("[0..10000002]")
             .unwrap()
-            .evaluate(None, None)
+            .evaluate_empty()
             .unwrap_err();
         assert!(
             matches!(over_limit, Error::D2014RangeOutOfBounds(_, 10_000_003)),
@@ -2964,7 +3037,7 @@ mod tests {
     fn literal_cmp_and_eq_fast_paths_handle_all_literal_kinds() {
         let arena = Bump::new();
         let num_ast = Ast::new(AstKind::Number(5.0), 0);
-        let str_ast = Ast::new(AstKind::String(crate::Wtf8Buf::from("b")), 0);
+        let str_ast = Ast::new(AstKind::String(crate::wtf8::Wtf8Buf::from("b")), 0);
         let bool_ast = Ast::new(AstKind::Bool(true), 0);
         let null_ast = Ast::new(AstKind::Null, 0);
         let non_plain = Ast {
@@ -3022,7 +3095,7 @@ mod tests {
 
         assert_eq!(plain_string_literal(&str_ast), Some("b"));
         assert_eq!(plain_string_literal(&num_ast), None);
-        let mut non_plain_str = Ast::new(AstKind::String(crate::Wtf8Buf::from("b")), 0);
+        let mut non_plain_str = Ast::new(AstKind::String(crate::wtf8::Wtf8Buf::from("b")), 0);
         non_plain_str.keep_array = true;
         assert_eq!(plain_string_literal(&non_plain_str), None);
 
@@ -3050,7 +3123,7 @@ mod tests {
 
     #[test]
     fn comparison_and_boolean_operators_with_non_literal_operands() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, expected) in [
             // Non-literal numeric comparisons bypass eval_literal_cmp and hit finish_comparison_op
             ("($a := 1; $b := 2; $a < $b)", "true"),
@@ -3090,9 +3163,9 @@ mod tests {
             ("true or (1 + \"x\")", "true"),
             ("5 - 3", "2"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(None, None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_empty(&expr).unwrap();
+            assert_eq!(out.to_json().as_deref(), Some(expected), "for {expr_src}");
         }
     }
 }

@@ -1,7 +1,7 @@
 // Re-export for use in evaluator.
 pub use super::expressions::RegexLiteral;
 pub use super::signature::Signature;
-use crate::Wtf8Buf;
+use crate::wtf8::Wtf8Buf;
 
 // Object constructor, represented by tuples of (key, value)
 pub type Object = Vec<(Ast, Ast)>;

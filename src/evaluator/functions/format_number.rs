@@ -778,16 +778,13 @@ pub fn fn_format_number<'a>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::JsonAta;
+    use crate::Expression;
 
     #[test]
     fn empty_exponent_separator_raises_d3093_while_passive_e_stays_literal() {
-        let arena = Bump::new();
         for pic in ["0e", "0e euro", "$0e"] {
-            let expr = JsonAta::new(&format!(r#"$formatNumber(123, "{pic}")"#), &arena).unwrap();
-            let err = expr.evaluate(Some("{}"), None).unwrap_err();
+            let expr = Expression::parse(&format!(r#"$formatNumber(123, "{pic}")"#)).unwrap();
+            let err = expr.evaluate_json("{}").unwrap_err();
             assert_eq!(err.code(), "D3093", "expected D3093 for picture {pic:?}");
         }
 
@@ -796,22 +793,22 @@ mod tests {
             ("e0", r#""e123""#),
             ("$0e0", r#""$1e2""#),
         ] {
-            let expr = JsonAta::new(&format!(r#"$formatNumber(123, "{pic}")"#), &arena).unwrap();
-            let out = expr.evaluate(Some("{}"), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for picture {pic:?}");
+            let expr = Expression::parse(&format!(r#"$formatNumber(123, "{pic}")"#)).unwrap();
+            let out = expr.evaluate_json("{}").unwrap();
+            assert_eq!(out.as_deref(), Some(expected), "for picture {pic:?}");
         }
     }
 
     #[test]
     fn format_number_applies_custom_decimal_format_options() {
-        let arena = Bump::new();
-        let eval_str = |expr: &str| {
-            JsonAta::new(expr, &arena)
-                .unwrap()
-                .evaluate(Some("{}"), None)
+        let mut ctx = crate::Context::new();
+        let mut eval_str = |expr: &str| {
+            let parsed = Expression::parse(expr).unwrap();
+            ctx.evaluate_json(&parsed, "{}")
                 .unwrap()
                 .as_str()
-                .into_owned()
+                .unwrap()
+                .to_owned()
         };
 
         assert_eq!(

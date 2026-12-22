@@ -527,10 +527,8 @@ fn parse_object(parser: &mut Parser) -> Result<Object> {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
     use super::{AstKind, BinaryOp};
-    use crate::{Error, Expression, JsonAta};
+    use crate::{Error, Expression};
 
     #[test]
     fn unterminated_template_reports_expected_closing_delimiter() {
@@ -646,10 +644,9 @@ mod tests {
         ];
 
         for (expr, expected) in cases {
-            let arena = Bump::new();
-            let compiled = JsonAta::new(expr, &arena).unwrap();
-            let result = compiled.evaluate(Some(data), None).unwrap();
-            assert_eq!(result.serialize(false), expected, "expr: `{expr}`");
+            let compiled = Expression::parse(expr).unwrap();
+            let result = compiled.evaluate_json(data).unwrap();
+            assert_eq!(result.as_deref(), Some(expected), "expr: `{expr}`");
         }
     }
 }
