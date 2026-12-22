@@ -315,12 +315,6 @@ impl<'a> Tokenizer<'a> {
         self.chars.clone().next().unwrap_or(NULL)
     }
 
-    fn peek_second(&mut self) -> char {
-        let mut iter = self.chars.clone();
-        iter.next();
-        iter.next().unwrap_or(NULL)
-    }
-
     fn eat_while(&mut self, mut predicate: impl FnMut(char) -> bool) {
         while predicate(self.peek()) && !self.eof() {
             self.bump();
@@ -757,14 +751,7 @@ impl<'a> Tokenizer<'a> {
                 }
 
                 // Numbers
-                '0' => {
-                    if self.eof() {
-                        Number(0.0)
-                    } else {
-                        self.scan_number()?
-                    }
-                }
-                '1'..='9' => self.scan_number()?,
+                c @ '0'..='9' => self.scan_number(c)?,
 
                 // Names
                 c if is_name_start(c) => {
@@ -821,30 +808,27 @@ impl<'a> Tokenizer<'a> {
         Ok(token)
     }
 
-    fn scan_number(&mut self) -> Result<TokenKind> {
-        loop {
-            match self.peek() {
-                '.' => {
-                    // Handle the range operator
-                    if self.peek_second() == '.' {
-                        break;
-                    }
-                    self.bump();
-                }
-                'e' | 'E' => {
-                    self.bump();
-                    match self.peek() {
-                        '+' | '-' => {
-                            self.bump();
-                        }
-                        _ => {}
-                    }
-                }
-                '0'..='9' => {
-                    self.bump();
-                }
-                _ => break,
+    fn scan_number(&mut self, first: char) -> Result<TokenKind> {
+        if first != '0' {
+            self.eat_while(|c| c.is_ascii_digit());
+        }
+
+        if matches!(self.chars.as_str().as_bytes(), [b'.', b'0'..=b'9', ..]) {
+            self.bump();
+            self.eat_while(|c| c.is_ascii_digit());
+        }
+
+        match self.chars.as_str().as_bytes() {
+            [b'e' | b'E', b'0'..=b'9', ..] => {
+                self.bump();
+                self.eat_while(|c| c.is_ascii_digit());
             }
+            [b'e' | b'E', b'+' | b'-', b'0'..=b'9', ..] => {
+                self.bump();
+                self.bump();
+                self.eat_while(|c| c.is_ascii_digit());
+            }
+            _ => {}
         }
 
         let slice = &self.input[self.start_byte_index..self.byte_index];
@@ -853,12 +837,14 @@ impl<'a> Tokenizer<'a> {
             .parse::<f64>()
             .map_err(|_e| Error::S0201SyntaxError(self.char_index, slice.to_string()))?;
 
-        match n.classify() {
-            std::num::FpCategory::Infinite | std::num::FpCategory::Nan => Err(
-                Error::S0102LexedNumberOutOfRange(self.start_char_index, self.token_string()),
-            ),
-            _ => Ok(TokenKind::Number(n)),
+        if !n.is_finite() {
+            return Err(Error::S0102LexedNumberOutOfRange(
+                self.start_char_index,
+                self.token_string(),
+            ));
         }
+
+        Ok(TokenKind::Number(n))
     }
 }
 
@@ -1432,7 +1418,11 @@ mod tests {
 
     #[test]
     fn subnormal_floats_are_accepted() {
-        for (expr, expected) in [("1e-308", 1e-308_f64), ("5e-324", 5e-324_f64)] {
+        for (expr, expected) in [
+            ("1e-308", 1e-308_f64),
+            ("1e-309", 1e-309_f64),
+            ("5e-324", 5e-324_f64),
+        ] {
             let tok = Tokenizer::new(expr).next_token().unwrap();
             assert!(
                 matches!(tok.kind, TokenKind::Number(n) if n == expected),
@@ -1441,10 +1431,77 @@ mod tests {
             );
         }
 
-        assert!(matches!(
-            Tokenizer::new("10e1000").next_token().unwrap_err(),
-            Error::S0102LexedNumberOutOfRange(..)
-        ));
+        for (expr, expected_pos, expected_tok) in [("10e1000", 0, "10e1000"), ("1e309", 0, "1e309")]
+        {
+            let err = Tokenizer::new(expr).next_token().unwrap_err();
+            assert!(
+                matches!(err, Error::S0102LexedNumberOutOfRange(pos, ref tok) if pos == expected_pos && tok == expected_tok),
+                "Expected S0102({expected_pos}, {expected_tok}) for {expr}, got {:?}",
+                err
+            );
+        }
+
+        let mut t = Tokenizer::new("-1e309");
+        assert_eq!(t.next_token().unwrap().kind, TokenKind::Minus);
+        let err = t.next_token().unwrap_err();
+        assert!(
+            matches!(err, Error::S0102LexedNumberOutOfRange(1, ref tok) if tok == "1e309"),
+            "Expected S0102(1, \"1e309\") for -1e309, got {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn number_grammar_boundaries() {
+        use TokenKind::*;
+
+        let cases: &[(&str, Vec<TokenKind>)] = &[
+            ("00", vec![Number(0.0), Number(0.0), End]),
+            ("01", vec![Number(0.0), Number(1.0), End]),
+            ("00.5", vec![Number(0.0), Number(0.5), End]),
+            ("01.5", vec![Number(0.0), Number(1.5), End]),
+            ("-00", vec![Minus, Number(0.0), Number(0.0), End]),
+            ("-01", vec![Minus, Number(0.0), Number(1.0), End]),
+            ("0", vec![Number(0.0), End]),
+            ("0.5", vec![Number(0.5), End]),
+            ("0e0", vec![Number(0.0), End]),
+            ("0E+0", vec![Number(0.0), End]),
+            ("0e-0", vec![Number(0.0), End]),
+            ("0.0e0", vec![Number(0.0), End]),
+            ("1e+2", vec![Number(100.0), End]),
+            ("1e-2", vec![Number(0.01), End]),
+            ("1E2", vec![Number(100.0), End]),
+            ("1E+2", vec![Number(100.0), End]),
+            ("1E-2", vec![Number(0.01), End]),
+            ("1.", vec![Number(1.0), Period, End]),
+            ("0.", vec![Number(0.0), Period, End]),
+            ("1.0.", vec![Number(1.0), Period, End]),
+            ("1..2", vec![Number(1.0), Range, Number(2.0), End]),
+            ("0..2", vec![Number(0.0), Range, Number(2.0), End]),
+            ("1.e2", vec![Number(1.0), Period, Name("e2".into()), End]),
+            ("0.1.2", vec![Number(0.1), Period, Number(2.0), End]),
+            ("1e1.2", vec![Number(10.0), Period, Number(2.0), End]),
+            ("1e", vec![Number(1.0), Name("e".into()), End]),
+            ("1e+", vec![Number(1.0), Name("e".into()), Plus, End]),
+            ("1e-", vec![Number(1.0), Name("e".into()), Minus, End]),
+            ("1E", vec![Number(1.0), Name("E".into()), End]),
+            ("1E+", vec![Number(1.0), Name("E".into()), Plus, End]),
+            ("1E-", vec![Number(1.0), Name("E".into()), Minus, End]),
+            (
+                "1e+x",
+                vec![Number(1.0), Name("e".into()), Plus, Name("x".into()), End],
+            ),
+            ("1e0e0", vec![Number(1.0), Name("e0".into()), End]),
+        ];
+
+        for (expr, expected) in cases {
+            let actual: Vec<TokenKind> = collect_tokens(Tokenizer::new(expr))
+                .unwrap_or_else(|e| panic!("Failed to tokenize {expr}: {e:?}"))
+                .into_iter()
+                .map(|t| t.kind)
+                .collect();
+            assert_eq!(&actual, expected, "Token mismatch for {expr:?}");
+        }
     }
 
     #[test]

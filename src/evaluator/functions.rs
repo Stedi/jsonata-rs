@@ -286,8 +286,8 @@ pub fn fn_boolean<'a>(
                 Value::bool(false)
             }
         },
-        Value::Regex(_) => Value::bool(true),
-        Value::Lambda { .. }
+        Value::Regex(_)
+        | Value::Lambda { .. }
         | Value::NativeFn { .. }
         | Value::Transformer { .. }
         | Value::RegexNext { .. } => Value::bool(false),

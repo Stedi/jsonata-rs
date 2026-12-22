@@ -1,0 +1,23 @@
+[
+    {
+        "description": "regex literal is a function: $string produces empty string at top level and inside containers",
+        "expr": "[$string(/abc/), $string([/abc/]), $string({'r': /abc/})]",
+        "dataset": null,
+        "bindings": {},
+        "result": ["", "[\"\"]", "{\"r\":\"\"}"]
+    },
+    {
+        "description": "regex literal is falsy like all other JSONata functions",
+        "expr": "[$boolean(/abc/), /abc/ ? 1 : 2, /abc/ ?: 2, $boolean([/abc/])]",
+        "dataset": null,
+        "bindings": {},
+        "result": [false, 2, 2, false]
+    },
+    {
+        "description": "regex returned by ?? and ?: behaves as a callable matcher function",
+        "expr": "[('abc' ~> (missing ?? /b/)).match, ('abc' ~> (false ?: /b/)).match, $type(missing ?? /abc/), $type(false ?: /abc/)]",
+        "dataset": null,
+        "bindings": {},
+        "result": ["b", "b", "function", "function"]
+    }
+]
