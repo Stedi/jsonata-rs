@@ -1,4 +1,4 @@
-use bumpalo::collections::Vec as BumpVec;
+use bumpalo::collections::{String as BumpString, Vec as BumpVec};
 use bumpalo::Bump;
 use regress::Range;
 
@@ -166,7 +166,7 @@ impl<'a> Matcher<'a> {
                             utf16_byte = m.end();
 
                             let match_obj =
-                                replace_match_object(context.arena, text, &m, start, end);
+                                replace_match_object(context.arena, regex, text, &m, start, end);
                             result.push_str(&invoke_replacement(context, func, match_obj)?);
                         }
                         Value::String(replacement_str) => {
@@ -377,12 +377,13 @@ fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a
 
 fn replace_match_object<'a>(
     arena: &'a Bump,
+    regex_literal: &RegexLiteral,
     input_str: &str,
     m: &regress::Match,
     start: usize,
     end: usize,
 ) -> &'a Value<'a> {
-    let match_obj = Value::object_with_capacity(arena, 4);
+    let match_obj = Value::object_with_capacity(arena, 5);
     match_obj.insert(
         "match",
         Value::string(arena, input_str.get(m.range()).unwrap_or("")),
@@ -390,6 +391,12 @@ fn replace_match_object<'a>(
     match_obj.insert("start", Value::number(arena, start as f64));
     match_obj.insert("end", Value::number(arena, end as f64));
     match_obj.insert("groups", match_groups(arena, input_str, m));
+    let next_fn = arena.alloc(Value::RegexNext {
+        regex: Box::new(regex_literal.clone()),
+        text: BumpString::from_str_in(input_str, arena),
+        offset: m.end(),
+    });
+    match_obj.insert("next", next_fn);
     match_obj
 }
 
