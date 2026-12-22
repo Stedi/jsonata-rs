@@ -1,0 +1,47 @@
+[
+  {
+    "comment": "ISO 8601 timestamp with hours and minutes only defaults seconds to zero in UTC",
+    "expr": "$toMillis('2017-10-30T10:00')",
+    "result": 1509357600000
+  },
+  {
+    "comment": "ISO 8601 timestamp with hours, minutes, and uppercase Z timezone",
+    "expr": "$toMillis('2017-10-30T10:00Z')",
+    "result": 1509357600000
+  },
+  {
+    "comment": "ISO 8601 timestamp with hours, minutes, and lowercase z timezone",
+    "expr": "$toMillis('2017-10-30T10:00z')",
+    "result": 1509357600000
+  },
+  {
+    "comment": "ISO 8601 timestamp with hours, minutes, and positive colon timezone offset",
+    "expr": "$toMillis('2017-10-30T10:00+02:00')",
+    "result": 1509350400000
+  },
+  {
+    "comment": "ISO 8601 timestamp with hours, minutes, and negative colon timezone offset",
+    "expr": "$toMillis('2017-10-30T10:00-05:30')",
+    "result": 1509377400000
+  },
+  {
+    "comment": "ISO 8601 timestamp with hours, minutes, and compact timezone offset",
+    "expr": "$toMillis('2017-10-30T10:00+0200')",
+    "result": 1509350400000
+  },
+  {
+    "comment": "ISO 8601 timestamp with fractional seconds but omitted seconds is invalid",
+    "expr": "$toMillis('2017-10-30T10:00.500Z')",
+    "code": "D3110"
+  },
+  {
+    "comment": "ISO 8601 timestamp with trailing colon after minutes and no seconds is invalid",
+    "expr": "$toMillis('2017-10-30T10:00:Z')",
+    "code": "D3110"
+  },
+  {
+    "comment": "ISO 8601 timestamp with hour 24 and omitted seconds is invalid",
+    "expr": "$toMillis('2017-10-30T24:00Z')",
+    "code": "D3110"
+  }
+]
