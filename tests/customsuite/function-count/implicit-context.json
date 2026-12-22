@@ -53,5 +53,25 @@
     "expr": "items.$count()",
     "data": {"items": [{"x": 1}, {"x": 2}], "other": 123},
     "result": [1, 1]
+  },
+  {
+    "expr": "λ($x)<a-:s>{$type($x)}()",
+    "data": "hello",
+    "result": "array"
+  },
+  {
+    "expr": "λ($x)<a-:a>{$x}()[0]",
+    "data": "hello",
+    "result": "hello"
+  },
+  {
+    "expr": "λ($x)<a-:a>{$x}()",
+    "data": [1, 2],
+    "result": [1, 2]
+  },
+  {
+    "expr": "λ($x)<a-:x>{$x}()",
+    "dataset": null,
+    "undefinedResult": true
   }
 ]
