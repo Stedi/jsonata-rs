@@ -372,6 +372,30 @@ pub fn fn_each<'a>(
     Ok(result)
 }
 
+fn collect_keys<'a>(
+    arena: &'a Bump,
+    value: &'a Value<'a>,
+    seen: &mut HashSet<&'a str>,
+    result: &mut Value<'a>,
+) {
+    match value {
+        Value::Object(map) => {
+            for key in map.keys() {
+                let key_str = key.as_str();
+                if seen.insert(key_str) {
+                    result.push(Value::string(arena, key_str));
+                }
+            }
+        }
+        Value::Array(members, _) => {
+            for member in members {
+                collect_keys(arena, member, seen, result);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn fn_keys<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
@@ -388,31 +412,10 @@ pub fn fn_keys<'a>(
         return Ok(Value::undefined());
     }
 
-    if obj.is_array() && obj.members().all(|member| member.is_object()) {
-        let mut keys: BumpVec<'a, &'a str> = BumpVec::new_in(context.arena);
-        for sub_object in obj.members() {
-            for (key, _) in sub_object.entries() {
-                let key_str = key.as_str();
-                if !keys.contains(&key_str) {
-                    keys.push(key_str);
-                }
-            }
-        }
-        let result = Value::array_with_capacity(context.arena, keys.len(), ArrayFlags::SEQUENCE);
-        for key in keys {
-            result.push(Value::string(context.arena, key));
-        }
-        Ok(result)
-    } else if obj.is_object() {
-        let entries = obj.entries();
-        let result = Value::array_with_capacity(context.arena, entries.len(), ArrayFlags::SEQUENCE);
-        for (key, _) in entries {
-            result.push(Value::string(context.arena, key.as_str()));
-        }
-        Ok(result)
-    } else {
-        Ok(Value::array(context.arena, ArrayFlags::SEQUENCE))
-    }
+    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+    let mut seen = HashSet::new();
+    collect_keys(context.arena, obj, &mut seen, result);
+    Ok(result)
 }
 
 pub fn fn_merge<'a>(
