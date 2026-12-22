@@ -1223,14 +1223,6 @@ impl<'a> Evaluator<'a> {
                     Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
                 };
                 result = self.evaluate(step, step_input, frame)?;
-                if !result.is_undefined()
-                    && !result.is_array()
-                    && steps_iter.peek().is_some_and(|&(_, next)| {
-                        !next.tuple && !matches!(next.kind, AstKind::Sort(..))
-                    })
-                {
-                    result = Value::array(self.arena, ArrayFlags::SEQUENCE);
-                }
             } else if is_tuple_stream {
                 let step_input =
                     if tuple_bindings.is_undefined() && step_index == 0 && first_step_is_var {
@@ -2761,18 +2753,27 @@ mod tests {
     #[test]
     fn path_step_after_filtered_array_constructor_does_not_panic() {
         let arena = Bump::new();
-        for (expr_src, input) in [
-            ("[a][0].a", r#"[[{"a":1}]]"#),
-            ("[a][b=1].a", r#"[{"a":{"b":1}}]"#),
-            (r#"[a][b=1].{"k":b}"#, r#"{"a":{"b":1}}"#),
+        for (expr_src, input, expected) in [
+            ("[a][0].a", r#"[[{"a":1}]]"#, None),
+            ("[a][b=1].a", r#"[{"a":{"b":1}}]"#, None),
+            (
+                r#"[a][b=1].{"k":b}"#,
+                r#"{"a":{"b":1}}"#,
+                Some(r#"{"k":1}"#),
+            ),
         ] {
             let expr = JsonAta::new(expr_src, &arena).unwrap();
             let out = expr.evaluate(Some(input), None).unwrap();
-            assert!(
-                out.is_undefined(),
-                "expected undefined for {expr_src} on {input}, got {}",
-                out.serialize(false)
-            );
+            match expected {
+                None => assert!(
+                    out.is_undefined(),
+                    "expected undefined for {expr_src} on {input}, got {}",
+                    out.serialize(false)
+                ),
+                Some(expected) => {
+                    assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+                }
+            }
         }
     }
 
