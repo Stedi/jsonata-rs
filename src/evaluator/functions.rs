@@ -595,6 +595,10 @@ pub fn fn_uppercase<'a>(
     Ok(context.arena.alloc(Value::String(out)))
 }
 
+fn is_trim_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
 pub fn fn_trim<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
@@ -603,7 +607,9 @@ pub fn fn_trim<'a>(
         return Ok(Value::undefined());
     };
     if let Some(valid) = text.as_str() {
-        let mut words = valid.split_whitespace();
+        let mut words = valid
+            .split(is_trim_whitespace)
+            .filter(|word| !word.is_empty());
         let trimmed = match words.next() {
             None => String::new(),
             Some(first_word) => {
@@ -623,7 +629,7 @@ pub fn fn_trim<'a>(
     let mut out = Wtf8String::with_capacity_in(text.len(), context.arena);
     let mut pending_space = false;
     for cp in text.code_points() {
-        if cp.to_char().is_some_and(char::is_whitespace) {
+        if cp.to_char().is_some_and(is_trim_whitespace) {
             if !out.is_empty() {
                 pending_space = true;
             }
@@ -647,7 +653,7 @@ pub fn fn_substring<'a>(
     else {
         return Ok(Value::undefined());
     };
-    let Some(start) = start else {
+    let Some(start) = start.filter(|s| !s.is_nan()) else {
         return Ok(Value::string(context.arena, ""));
     };
     let count = text.code_point_count();
@@ -897,11 +903,16 @@ pub fn fn_max<'a>(
 
     let arr = Value::wrap_in_array_if_needed(context.arena, arg, ArrayFlags::empty());
 
-    let mut max = f64::MIN;
+    let mut max = f64::NEG_INFINITY;
 
     for member in arr.members() {
         assert_array_of_type!(member.is_number(), context, 1, "number");
-        max = f64::max(max, member.as_f64());
+        let n = member.as_f64();
+        max = if max.is_nan() || n.is_nan() {
+            f64::NAN
+        } else {
+            max.max(n)
+        };
     }
     Ok(Value::number(context.arena, max))
 }
@@ -923,11 +934,16 @@ pub fn fn_min<'a>(
 
     let arr = Value::wrap_in_array_if_needed(context.arena, arg, ArrayFlags::empty());
 
-    let mut min = f64::MAX;
+    let mut min = f64::INFINITY;
 
     for member in arr.members() {
         assert_array_of_type!(member.is_number(), context, 1, "number");
-        min = f64::min(min, member.as_f64());
+        let n = member.as_f64();
+        min = if min.is_nan() || n.is_nan() {
+            f64::NAN
+        } else {
+            min.min(n)
+        };
     }
     Ok(Value::number(context.arena, min))
 }
@@ -1333,7 +1349,7 @@ pub fn fn_power<'a>(
 
     let result = number.powf(exp);
 
-    if !result.is_finite() {
+    if exp.is_nan() || (exp.is_infinite() && number.abs() == 1.0) || !result.is_finite() {
         Err(Error::D3061PowUnrepresentable(
             context.char_index,
             number.to_string(),
@@ -1583,7 +1599,7 @@ pub fn fn_round<'a>(
         return Ok(Value::undefined());
     };
 
-    let num = match precision {
+    let num = match precision.filter(|&p| !p.is_nan() && p != 0.0) {
         None => number.round_ties_even(),
         Some(p) if p.fract() != 0.0 => f64::NAN,
         Some(p) => {
@@ -2979,5 +2995,137 @@ mod url_sift_clone_tests {
                 .as_str(),
             "1,234"
         );
+    }
+
+    #[test]
+    fn non_finite_numeric_and_substring_builtins() {
+        let arena = Bump::new();
+        let eval = |expr: &str| JsonAta::new(expr, &arena).unwrap().evaluate(None, None);
+
+        assert_eq!(eval("$substring('hello', 0/0)").unwrap().as_str(), "");
+        assert_eq!(eval("$substring('hello', 0/0, 2)").unwrap().as_str(), "");
+        assert_eq!(eval("$substring('hello', 0, 0/0)").unwrap().as_str(), "");
+        assert_eq!(eval("$substring('hello', 1, 0/0)").unwrap().as_str(), "");
+
+        assert_eq!(eval("$round(1.5, 0/0)").unwrap().as_f64(), 2.0);
+        assert!(eval("$round(1.5, 1e308*10)").unwrap().is_nan());
+        assert!(eval("$round(1.5, -1e308*10)").unwrap().is_nan());
+        assert_eq!(eval("$round(1e308*10, 0)").unwrap().as_f64(), f64::INFINITY);
+        assert_eq!(
+            eval("$round(1e308*10, 0/0)").unwrap().as_f64(),
+            f64::INFINITY
+        );
+
+        for expr in [
+            "$power(1, 1e308*10)",
+            "$power(1, -1e308*10)",
+            "$power(-1, 1e308*10)",
+            "$power(-1, -1e308*10)",
+            "$power(1, 0/0)",
+            "$power(0, 0/0)",
+        ] {
+            assert!(
+                matches!(eval(expr), Err(Error::D3061PowUnrepresentable(..))),
+                "{expr} should fail with D3061"
+            );
+        }
+        assert_eq!(eval("$power(0/0, 0)").unwrap().as_f64(), 1.0);
+        assert_eq!(eval("$power(0.5, 1e308*10)").unwrap().as_f64(), 0.0);
+        assert_eq!(eval("$power(2, -1e308*10)").unwrap().as_f64(), 0.0);
+
+        assert!(eval("$max([1, 0/0, 2])").unwrap().is_nan());
+        assert!(eval("$min([1, 0/0, 2])").unwrap().is_nan());
+        assert!(eval("$max([0/0])").unwrap().is_nan());
+        assert!(eval("$min([0/0])").unwrap().is_nan());
+        assert!(eval("$max([0/0, 2])").unwrap().is_nan());
+        assert!(eval("$min([0/0, 2])").unwrap().is_nan());
+        assert_eq!(eval("$max([-1e308 * 10, 1])").unwrap().as_f64(), 1.0);
+        assert_eq!(eval("$min([1e308 * 10, 1])").unwrap().as_f64(), 1.0);
+        assert_eq!(
+            eval("$max([-1e308 * 10])").unwrap().as_f64(),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(eval("$min([1e308 * 10])").unwrap().as_f64(), f64::INFINITY);
+    }
+
+    #[test]
+    fn trim_uses_jsonata_whitespace_only() {
+        let arena = Bump::new();
+        let eval = |expr: &str, data: Option<&str>| {
+            JsonAta::new(expr, &arena)
+                .unwrap()
+                .evaluate(data, None)
+                .unwrap()
+        };
+
+        for (input, expected) in [
+            (r#"" \t\n\rhello \t\n\r world \t\n\r""#, "hello world"),
+            (r#"" \t\n\r ""#, ""),
+            (r#""\ta\tb\t""#, "a b"),
+            (r#""\na\nb\n""#, "a b"),
+            (r#""\ra\rb\r""#, "a b"),
+            (
+                r#""\u00A0hello\u00A0\u00A0world\u00A0""#,
+                "\u{00A0}hello\u{00A0}\u{00A0}world\u{00A0}",
+            ),
+            (
+                r#""\fhello\f\fworld\f""#,
+                "\u{000C}hello\u{000C}\u{000C}world\u{000C}",
+            ),
+            (
+                r#""\u000Bhello\u000B\u000Bworld\u000B""#,
+                "\u{000B}hello\u{000B}\u{000B}world\u{000B}",
+            ),
+            (
+                r#""\u2003hello\u2003\u2003world\u2003""#,
+                "\u{2003}hello\u{2003}\u{2003}world\u{2003}",
+            ),
+            (
+                r#""\u2028hello\u2028\u2028world\u2028""#,
+                "\u{2028}hello\u{2028}\u{2028}world\u{2028}",
+            ),
+            (
+                r#"" \t\u00A0 \n hello \r\u000B\f  world \u2003 \t ""#,
+                "\u{00A0} hello \u{000B}\u{000C} world \u{2003}",
+            ),
+        ] {
+            assert_eq!(eval("$trim()", Some(input)).as_str(), expected);
+        }
+
+        for (expr, expected) in [
+            (
+                r#"$trim(' \t\uD800 \n\r\t \uDC00 \r\n')"#,
+                r#""\ud800 \udc00""#,
+            ),
+            (r#"$trim('\t\uD800\t\uD800\t')"#, r#""\ud800 \ud800""#),
+            (r#"$trim('\n\uD800\n\uD800\n')"#, r#""\ud800 \ud800""#),
+            (r#"$trim('\r\uD800\r\uD800\r')"#, r#""\ud800 \ud800""#),
+            (
+                r#"$trim('\u00A0\uD800\u00A0\u00A0\uDC00\u00A0')"#,
+                "\"\u{00A0}\\ud800\u{00A0}\u{00A0}\\udc00\u{00A0}\"",
+            ),
+            (
+                r#"$trim('\f\uD800\f\f\uDC00\f')"#,
+                r#""\f\ud800\f\f\udc00\f""#,
+            ),
+            (
+                r#"$trim('\u000B\uD800\u000B\u000B\uDC00\u000B')"#,
+                r#""\u000b\ud800\u000b\u000b\udc00\u000b""#,
+            ),
+            (
+                r#"$trim('\u2003\uD800\u2003\u2003\uDC00\u2003')"#,
+                "\"\u{2003}\\ud800\u{2003}\u{2003}\\udc00\u{2003}\"",
+            ),
+            (
+                r#"$trim('\u2028\uD800\u2028\u2028\uDC00\u2028')"#,
+                "\"\u{2028}\\ud800\u{2028}\u{2028}\\udc00\u{2028}\"",
+            ),
+            (
+                r#"$trim(' \t\u00A0\uD800\u00A0 \n\r \u000B\f\uDC00\u2003 \t')"#,
+                "\"\u{00A0}\\ud800\u{00A0} \\u000b\\f\\udc00\u{2003}\"",
+            ),
+        ] {
+            assert_eq!(eval(expr, None).serialize(false), expected, "{expr}");
+        }
     }
 }

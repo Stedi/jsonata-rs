@@ -299,8 +299,8 @@ impl<T: Formatter> Serializer<T> {
             Value::Bool(false) => self.write(b"false"),
             Value::Array(..) | Value::Range(..) => self.write_array(value)?,
             Value::Object(..) => self.write_object(value)?,
-            Value::Regex(ref regex) => self.write_string(regex.as_pattern()),
-            Value::Lambda { .. }
+            Value::Regex(_)
+            | Value::Lambda { .. }
             | Value::NativeFn { .. }
             | Value::Transformer { .. }
             | Value::RegexNext { .. } => self.write(b"\"\""),
@@ -552,7 +552,7 @@ mod tests {
         )));
         arr.push(regex_backslash);
         arr.push(regex_quote);
-        assert_eq!(arr.serialize(false), r#"["\\d+","\""]"#);
+        assert_eq!(arr.serialize(false), r#"["",""]"#);
 
         let escaped = Value::string(&arena, "pre\"mid\\a\nb\tc\rd\x08e\x0cf\x00\x1fpost");
         assert_eq!(

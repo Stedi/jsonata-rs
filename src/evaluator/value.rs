@@ -387,8 +387,8 @@ impl<'a> Value<'a> {
                 }
             },
             Value::Object(ref o) => !o.is_empty(),
-            Value::Regex(_) => true, // Treat Regex as truthy if it exists
-            Value::Lambda { .. }
+            Value::Regex(_)
+            | Value::Lambda { .. }
             | Value::NativeFn { .. }
             | Value::Transformer { .. }
             | Value::RegexNext { .. } => false,
@@ -725,6 +725,7 @@ mod tests {
         let regex = arena.alloc(Value::Regex(Box::new(
             crate::parser::expressions::RegexLiteral::new("abc", false, false).unwrap(),
         )));
+        assert!(!regex.is_truthy());
         assert!(!regex.is_truthy_checked().unwrap());
     }
 

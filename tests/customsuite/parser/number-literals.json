@@ -1,0 +1,172 @@
+[
+  {
+    "comment": "Leading zero followed by zero is rejected",
+    "expr": "00",
+    "code": "S0201"
+  },
+  {
+    "comment": "Leading zero followed by non-zero digit is rejected",
+    "expr": "01",
+    "code": "S0201"
+  },
+  {
+    "comment": "Leading zero before zero decimal is rejected",
+    "expr": "00.5",
+    "code": "S0201"
+  },
+  {
+    "comment": "Leading zero before decimal is rejected",
+    "expr": "01.5",
+    "code": "S0201"
+  },
+  {
+    "comment": "Negated double zero is rejected",
+    "expr": "-00",
+    "code": "S0201"
+  },
+  {
+    "comment": "Negated leading zero integer is rejected",
+    "expr": "-01",
+    "code": "S0201"
+  },
+  {
+    "comment": "Trailing decimal point after integer leaves period at end",
+    "expr": "1.",
+    "code": "S0207"
+  },
+  {
+    "comment": "Trailing decimal point after zero leaves period at end",
+    "expr": "0.",
+    "code": "S0207"
+  },
+  {
+    "comment": "Trailing decimal point after fraction leaves period at end",
+    "expr": "1.0.",
+    "code": "S0207"
+  },
+  {
+    "comment": "Decimal point followed by exponent name is parsed as path step",
+    "expr": "1.e2",
+    "code": "S0213"
+  },
+  {
+    "comment": "Zero followed by dot and exponent name is parsed as path step",
+    "expr": "0.e1",
+    "code": "S0213"
+  },
+  {
+    "comment": "Second decimal point is parsed as path step",
+    "expr": "0.1.2",
+    "code": "S0213"
+  },
+  {
+    "comment": "Decimal point after exponent is parsed as path step",
+    "expr": "1e1.2",
+    "code": "S0213"
+  },
+  {
+    "comment": "Range operator outside brackets after non-zero integer",
+    "expr": "1..2",
+    "code": "S0201"
+  },
+  {
+    "comment": "Range operator outside brackets after zero",
+    "expr": "0..2",
+    "code": "S0201"
+  },
+  {
+    "comment": "Range operator inside brackets after non-zero integer",
+    "expr": "[1..2]",
+    "result": [1, 2]
+  },
+  {
+    "comment": "Range operator inside brackets after zero",
+    "expr": "[0..2]",
+    "result": [0, 1, 2]
+  },
+  {
+    "comment": "Bare exponent marker is not consumed into number",
+    "expr": "1e",
+    "code": "S0201"
+  },
+  {
+    "comment": "Exponent marker with trailing plus is not consumed into number",
+    "expr": "1e+",
+    "code": "S0201"
+  },
+  {
+    "comment": "Exponent marker with trailing minus is not consumed into number",
+    "expr": "1e-",
+    "code": "S0201"
+  },
+  {
+    "comment": "Uppercase exponent marker without digits is not consumed",
+    "expr": "1E",
+    "code": "S0201"
+  },
+  {
+    "comment": "Uppercase exponent marker with trailing plus is not consumed",
+    "expr": "1E+",
+    "code": "S0201"
+  },
+  {
+    "comment": "Uppercase exponent marker with trailing minus is not consumed",
+    "expr": "1E-",
+    "code": "S0201"
+  },
+  {
+    "comment": "Exponent marker with sign and non-digit is not consumed",
+    "expr": "1e+x",
+    "code": "S0201"
+  },
+  {
+    "comment": "Second exponent marker is not consumed into number",
+    "expr": "1e0e0",
+    "code": "S0201"
+  },
+  {
+    "comment": "Positive signed exponent",
+    "expr": "1e+2",
+    "result": 100
+  },
+  {
+    "comment": "Negative signed exponent",
+    "expr": "1e-2",
+    "result": 0.01
+  },
+  {
+    "comment": "Zero with fractional part",
+    "expr": "0.5",
+    "result": 0.5
+  },
+  {
+    "comment": "Zero with exponent",
+    "expr": "0e0",
+    "result": 0
+  },
+  {
+    "comment": "Zero with uppercase positive exponent",
+    "expr": "0E+0",
+    "result": 0
+  },
+  {
+    "comment": "Zero with negative exponent",
+    "expr": "0e-0",
+    "result": 0
+  },
+  {
+    "comment": "Zero with fraction and exponent",
+    "expr": "0.0e0",
+    "result": 0
+  },
+  {
+    "comment": "Overflowing positive exponent returns S0102",
+    "expr": "1e309",
+    "code": "S0102"
+  },
+  {
+    "comment": "Overflowing negated exponent returns S0102",
+    "expr": "-1e309",
+    "code": "S0102"
+  }
+]
