@@ -41,7 +41,7 @@ fn arithmetic_validates_operands_before_undefined_propagation() {
         let jsonata = JsonAta::new(expr, &arena).unwrap();
         let err = jsonata.evaluate(Some("{}"), None).unwrap_err();
         assert!(
-            matches!(err, Error::D1001NumberOfOutRange(_)),
+            matches!(err, Error::D1001NumberOfOutRange(..)),
             "expected D1001 for `{expr}`, got {err:?}",
         );
     }
@@ -50,7 +50,7 @@ fn arithmetic_validates_operands_before_undefined_propagation() {
         let jsonata = JsonAta::new(expr, &arena).unwrap();
         let err = jsonata.evaluate(Some("{}"), None).unwrap_err();
         assert!(
-            matches!(err, Error::D3137Error(_)),
+            matches!(err, Error::D3137Error(..)),
             "expected D3137 for `{expr}`, got {err:?}",
         );
     }

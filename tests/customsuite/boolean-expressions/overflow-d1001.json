@@ -1,0 +1,86 @@
+[
+    {
+        "description": "and rejects non-finite left operand with D1001",
+        "expr": "(1e308 * 10) and true",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "and rejects non-finite right operand with D1001",
+        "expr": "true and (1e308 * 10)",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "or rejects non-finite left operand with D1001",
+        "expr": "(1e308 * 10) or false",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "or rejects non-finite right operand with D1001",
+        "expr": "false or (1e308 * 10)",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "and still short-circuits before non-finite right operand",
+        "expr": "false and (1e308 * 10)",
+        "data": null,
+        "result": false
+    },
+    {
+        "description": "or still short-circuits before non-finite right operand",
+        "expr": "true or (1e308 * 10)",
+        "data": null,
+        "result": true
+    },
+    {
+        "description": "ternary condition rejects non-finite number with D1001",
+        "expr": "(1e308 * 10) ? 1 : 2",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "default operator rejects non-finite left operand with D1001",
+        "expr": "(1e308 * 10) ?: 2",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "filter predicate rejects non-finite number in mixed array with D1001",
+        "expr": "[1, 2][[1e308 * 10, 'a']]",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "$filter predicate rejects non-finite number with D1001",
+        "expr": "$filter([1], function(){1e308 * 10})",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "$sift predicate rejects non-finite number with D1001",
+        "expr": "$sift({'a': 1}, function(){1e308 * 10})",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "array containing non-finite number fails boolean coercion in and with D1001",
+        "expr": "[0, 1e308 * 10] and true",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "array with truthy element before non-finite number still fails with D1001",
+        "expr": "[1, 1e308 * 10] and true",
+        "data": null,
+        "code": "D1001"
+    },
+    {
+        "description": "$boolean validates all elements of an array even after a truthy element",
+        "expr": "$boolean([1, 1e308 * 10])",
+        "data": null,
+        "code": "D1001"
+    }
+]

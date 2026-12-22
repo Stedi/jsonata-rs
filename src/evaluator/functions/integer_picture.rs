@@ -484,7 +484,7 @@ pub fn fn_format_integer<'a>(
     };
 
     if !raw.is_finite() {
-        return Err(Error::D1001NumberOfOutRange(raw));
+        return Err(Error::d1001(raw));
     }
     let value = raw.floor();
     let format = analyze_integer_picture(&picture_str.to_string_lossy(), context.char_index)?;
@@ -658,7 +658,7 @@ pub fn fn_parse_integer<'a>(
     if parsed.is_nan() {
         Ok(Value::undefined())
     } else if !parsed.is_finite() {
-        Err(Error::D1001NumberOfOutRange(parsed))
+        Err(Error::d1001(parsed))
     } else {
         Ok(Value::number(context.arena, parsed))
     }
@@ -686,7 +686,7 @@ mod tests {
             let parsed = JsonAta::new(expr, &arena).unwrap();
             let err = parsed.evaluate(None, None).unwrap_err();
             assert!(
-                matches!(err, Error::D1001NumberOfOutRange(_)),
+                matches!(err, Error::D1001NumberOfOutRange(..)),
                 "expected D1001 for `{expr}`, got {err:?}"
             );
         }
@@ -700,7 +700,7 @@ mod tests {
         let parsed = JsonAta::new(&expr, &arena).unwrap();
         let err = parsed.evaluate(None, None).unwrap_err();
         assert!(
-            matches!(err, Error::D1001NumberOfOutRange(_)),
+            matches!(err, Error::D1001NumberOfOutRange(..)),
             "expected D1001 for overflow in $parseInteger, got {err:?}"
         );
     }

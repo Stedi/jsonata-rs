@@ -280,27 +280,27 @@ mod tests {
     fn s0208_invalid_function_param_reports_param_token() {
         assert_eq!(
             parse("function(x) { $x }").unwrap_err(),
-            Error::S0208InvalidFunctionParam(9, "x".to_string())
+            Error::S0208InvalidFunctionParam(10, "x".to_string())
         );
         assert_eq!(
             parse("function($x, 1) { $x }").unwrap_err(),
-            Error::S0208InvalidFunctionParam(13, "1".to_string())
+            Error::S0208InvalidFunctionParam(14, "1".to_string())
         );
         assert_eq!(
             parse("function($x, \"foo\") { $x }").unwrap_err(),
-            Error::S0208InvalidFunctionParam(13, "\"foo\"".to_string())
+            Error::S0208InvalidFunctionParam(18, "\"foo\"".to_string())
         );
         assert_eq!(
             parse("function($x, ?) { $x }").unwrap_err(),
-            Error::S0208InvalidFunctionParam(13, "?".to_string())
+            Error::S0208InvalidFunctionParam(14, "?".to_string())
         );
         assert_eq!(
             parse("function($x, $a + $b) { $x }").unwrap_err(),
-            Error::S0208InvalidFunctionParam(16, "+".to_string())
+            Error::S0208InvalidFunctionParam(17, "+".to_string())
         );
         assert_eq!(
             parse("λ(foo) { $x }").unwrap_err(),
-            Error::S0208InvalidFunctionParam(2, "foo".to_string())
+            Error::S0208InvalidFunctionParam(5, "foo".to_string())
         );
     }
 
@@ -317,11 +317,11 @@ mod tests {
         );
         assert_eq!(
             parse("\"é\" 1").unwrap_err(),
-            Error::S0201SyntaxError(4, "1".to_string())
+            Error::S0201SyntaxError(5, "1".to_string())
         );
         assert_eq!(
             parse("\"é\" ** 1").unwrap_err(),
-            Error::S0201SyntaxError(4, "**".to_string())
+            Error::S0201SyntaxError(6, "**".to_string())
         );
         assert_eq!(
             parse("\"é\" + 1e999").unwrap_err(),
@@ -362,14 +362,14 @@ mod tests {
 
         // Display for TokenKind via S0211 and S0202 (plus char_index > 0)
         let err = parse("  + 1").unwrap_err();
-        assert_eq!(err, Error::S0211InvalidUnary(2, "+".to_string()));
+        assert_eq!(err, Error::S0211InvalidUnary(3, "+".to_string()));
         assert!(err.to_string().contains('`'), "unexpected error: {err}");
         assert!(err.to_string().contains('+'), "unexpected error: {err}");
 
         let err = parse("(1 + 2]").unwrap_err();
         assert_eq!(
             err,
-            Error::S0202UnexpectedToken(6, ")".to_string(), "]".to_string())
+            Error::S0202UnexpectedToken(7, ")".to_string(), "]".to_string())
         );
         assert!(
             err.to_string().contains("Expected `)`, got `]`"),
@@ -378,7 +378,7 @@ mod tests {
 
         // S0201SyntaxError via string_from_token
         let err = parse("$.7ab").unwrap_err();
-        assert_eq!(err, Error::S0201SyntaxError(3, "ab".to_string()));
+        assert_eq!(err, Error::S0201SyntaxError(5, "ab".to_string()));
         assert!(err.to_string().contains("ab"), "unexpected error: {err}");
 
         // S0204UnknownOperator via token_string and char_index (including multibyte prefix)

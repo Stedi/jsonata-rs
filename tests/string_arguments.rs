@@ -27,7 +27,7 @@ fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
     ] {
         let result = JsonAta::new(expr, &arena)?.evaluate(Some("\"abc\""), None);
         assert!(
-            matches!(result, Err(Error::T0410ArgumentNotValid(_, actual, _)) if actual == index),
+            matches!(result, Err(Error::T0410ArgumentNotValid(_, actual, _, _)) if actual == index),
             "{expr} expected T0410 at argument {index}, got {result:?}"
         );
     }

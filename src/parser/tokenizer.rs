@@ -305,10 +305,14 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn bump(&mut self) -> char {
-        let c = self.chars.next().unwrap_or(NULL);
-        self.byte_index += c.len_utf8();
-        self.char_index += 1;
-        c
+        match self.chars.next() {
+            Some(c) => {
+                self.byte_index += c.len_utf8();
+                self.char_index += 1;
+                c
+            }
+            None => NULL,
+        }
     }
 
     fn peek(&mut self) -> char {
@@ -800,7 +804,7 @@ impl<'a> Tokenizer<'a> {
 
         let token = Token {
             kind,
-            char_index: self.start_char_index,
+            char_index: self.char_index,
             byte_index: self.start_byte_index,
             len: self.byte_index - self.start_byte_index,
         };

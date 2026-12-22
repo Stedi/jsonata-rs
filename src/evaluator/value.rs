@@ -146,7 +146,7 @@ impl<'a> Value<'a> {
         let value_f64 = value as f64;
         if value_f64 as u128 != value {
             // number is too large to retain precision
-            return Err(Error::D1001NumberOfOutRange(value_f64));
+            return Err(Error::d1001(value_f64));
         };
         Ok(arena.alloc(Value::Number(value_f64)))
     }
@@ -324,7 +324,7 @@ impl<'a> Value<'a> {
                 if n.is_nan() {
                     Ok(false)
                 } else if n.is_infinite() {
-                    Err(Error::D1001NumberOfOutRange(*n))
+                    Err(Error::d1001(*n))
                 } else {
                     Ok(true)
                 }
@@ -393,6 +393,32 @@ impl<'a> Value<'a> {
             | Value::Transformer { .. }
             | Value::RegexNext { .. } => false,
             Value::Range(ref r) => !r.is_empty() && !(r.len() == 1 && r.start() == 0),
+        }
+    }
+
+    /// Evaluates JSONata truthiness while validating that numeric values are finite (`D1001`).
+    pub(crate) fn is_truthy_checked(&'a self) -> Result<bool> {
+        match *self {
+            Value::Undefined | Value::Null => Ok(false),
+            Value::Number(n) => Ok(self.is_valid_number()? && n != 0.0),
+            Value::Bool(b) => Ok(b),
+            Value::String(ref s) => Ok(!s.is_empty()),
+            Value::Array(..) => {
+                let mut truthy = false;
+                for item in self.members() {
+                    if item.is_truthy_checked()? {
+                        truthy = true;
+                    }
+                }
+                Ok(truthy)
+            }
+            Value::Object(ref o) => Ok(!o.is_empty()),
+            Value::Regex(_)
+            | Value::Lambda { .. }
+            | Value::NativeFn { .. }
+            | Value::Transformer { .. }
+            | Value::RegexNext { .. } => Ok(false),
+            Value::Range(ref r) => Ok(!r.is_empty() && !(r.len() == 1 && r.start() == 0)),
         }
     }
 
@@ -700,6 +726,7 @@ mod tests {
             crate::parser::expressions::RegexLiteral::new("abc", false, false).unwrap(),
         )));
         assert!(!regex.is_truthy());
+        assert!(!regex.is_truthy_checked().unwrap());
     }
 
     #[test]
