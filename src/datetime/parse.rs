@@ -84,25 +84,31 @@ fn iso(text: &str) -> Option<i64> {
     if after_date.is_empty() {
         return timestamp_millis(days, 0, 0, 0, 0);
     }
-    let [b'T', h0, h1, b':', mi0, mi1, b':', s0, s1, rest_tail @ ..] = after_date else {
+    let [b'T', h0, h1, b':', mi0, mi1, after_minute @ ..] = after_date else {
         return None;
     };
-    let mut rest = rest_tail;
     let hour: u32 = parse_digits(&[*h0, *h1])?;
     let minute: u32 = parse_digits(&[*mi0, *mi1])?;
-    let second: u32 = parse_digits(&[*s0, *s1])?;
-    let mut millis = 0u32;
-    if let Some(after_dot) = rest.strip_prefix(b".") {
-        let digits_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits_len == 0 {
-            return None;
+    let (second, millis, rest) = match after_minute {
+        [b':', s0, s1, after_second @ ..] => {
+            let second: u32 = parse_digits(&[*s0, *s1])?;
+            let mut millis = 0u32;
+            let mut rest = after_second;
+            if let Some(after_dot) = rest.strip_prefix(b".") {
+                let digits_len = after_dot.iter().take_while(|b| b.is_ascii_digit()).count();
+                if digits_len == 0 {
+                    return None;
+                }
+                let (frac, tail) = after_dot.split_at_checked(digits_len)?;
+                for (i, &b) in frac.iter().take(3).enumerate() {
+                    millis += u32::from(b - b'0') * 10u32.pow(2 - i as u32);
+                }
+                rest = tail;
+            }
+            (second, millis, rest)
         }
-        let (frac, tail) = after_dot.split_at_checked(digits_len)?;
-        for (i, &b) in frac.iter().take(3).enumerate() {
-            millis += u32::from(b - b'0') * 10u32.pow(2 - i as u32);
-        }
-        rest = tail;
-    }
+        _ => (0, 0, after_minute),
+    };
     let offset_minutes: i64 = match rest {
         [] | [b'Z'] | [b'z'] => 0,
         [sign @ (b'+' | b'-'), tz @ ..] => {
