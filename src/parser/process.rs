@@ -754,6 +754,10 @@ fn process_group_by(
         if !unresolved.is_empty() {
             resolve_ancestry(&mut result.ast, &mut result.seeking, unresolved, ctx)?;
         }
+        if matches!(result.ast.kind, AstKind::Wildcard | AstKind::Descendent) {
+            result.ast.stages = result.ast.predicates.take();
+            result.ast = Ast::new(AstKind::Path(vec![result.ast]), char_index);
+        }
         result.ast.tuple = false;
     }
 
