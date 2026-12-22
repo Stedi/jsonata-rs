@@ -540,12 +540,6 @@ impl<'a> Tokenizer<'a> {
                                     multi_line = true;
                                     self.bump();
                                 }
-                                c if c.is_alphanumeric() => {
-                                    return Err(Error::S0303InvalidRegex(
-                                        self.start_char_index,
-                                        "Invalid regex flags".to_string(),
-                                    ));
-                                }
                                 _ => break,
                             }
                         }
@@ -1274,15 +1268,30 @@ mod tests {
 
     #[test]
     fn regex_flag_errors() {
-        for expr in ["/a/ii", "/a/mm", "/a/g", "/a/ig", "/a/imi"] {
-            let err = Tokenizer::new(expr).next_token().unwrap_err();
+        for (expr, expected_token) in [
+            ("/a/ii", "i"),
+            ("/a/mm", "m"),
+            ("/a/g", "g"),
+            ("/a/ig", "g"),
+            ("/a/imi", "i"),
+            ("/a/imim", "im"),
+        ] {
+            let err = crate::Expression::parse(expr).unwrap_err();
             assert!(
-                matches!(err, Error::S0303InvalidRegex(0, _)),
-                "Expected S0303 for {}, got {:?}",
+                matches!(err, Error::S0201SyntaxError(_, ref tok) if tok == expected_token),
+                "Expected S0201 ({}) for {}, got {:?}",
+                expected_token,
                 expr,
                 err
             );
         }
+
+        let err = crate::Expression::parse("/[z-a]/").unwrap_err();
+        assert!(
+            matches!(err, Error::S0303InvalidRegex(0, _)),
+            "Expected S0303 for invalid regex pattern, got {:?}",
+            err
+        );
     }
 
     #[test]
