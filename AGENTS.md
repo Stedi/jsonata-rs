@@ -17,7 +17,7 @@
 
 ## Public API
 
-The crate exports `JsonAta`, `Value`, `ArrayFlags`, `Error`, `FunctionContext` and `Result`, and every `Value` lives in a caller-provided `bumpalo::Bump`. `Value::entries()` returns a `hashbrown` type, so a breaking `hashbrown` update is a breaking change for us.
+The crate exports `Expression`, `Context`, `Binding`, `ValueRef`, `ValueKind`, `ValueMembers`, `ValueEntries`, `FunctionContext`, `Error`, `Result`, and the `wtf8` module. Internal arena allocation (`bumpalo`) and object map storage (`hashbrown`) are crate-private and must not appear in public types or signatures.
 
 ## Releases and dependency updates
 
