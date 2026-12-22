@@ -1081,6 +1081,30 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_cached_per_evaluation_not_across_evaluations() {
+        let arena = Bump::new();
+        let within =
+            JsonAta::new("[$millis(), $now(), ($pause(); $millis()), $now()]", &arena).unwrap();
+        within.register_function("pause", 0, |_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(Value::undefined())
+        });
+        let result = within.evaluate(None, None).unwrap();
+        let members: Vec<&Value<'_>> = result.members().collect();
+        assert_eq!(members[0], members[2]);
+        assert_eq!(members[1], members[3]);
+
+        let jsonata = JsonAta::new("$millis()", &arena).unwrap();
+        let first = jsonata.evaluate(None, None).unwrap().as_f64();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = jsonata.evaluate(None, None).unwrap().as_f64();
+        assert!(
+            second > first,
+            "Expected second evaluation timestamp ({second}) > first ({first})"
+        );
+    }
+
+    #[test]
     fn test_from_millis_formats_date() {
         let arena = Bump::new();
         let before = datetime::now_millis();

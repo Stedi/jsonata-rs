@@ -127,6 +127,7 @@ struct EvaluatorInternal {
     started_at: Option<Instant>,
     max_depth: Option<usize>,
     time_limit: Option<usize>,
+    timestamp_millis: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -155,8 +156,17 @@ impl<'a> Evaluator<'a> {
                 started_at,
                 max_depth,
                 time_limit,
+                timestamp_millis: None,
             }),
         }
+    }
+
+    pub(crate) fn timestamp_millis(&self) -> i64 {
+        *self
+            .internal
+            .borrow_mut()
+            .timestamp_millis
+            .get_or_insert_with(crate::datetime::now_millis)
     }
 
     fn fn_context<'e>(
