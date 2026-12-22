@@ -477,13 +477,11 @@ fn process_binary(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed>
             let op = op.clone();
             let lhs_node = process_ast(take(lhs), ctx)?;
             let rhs_node = process_ast(take(rhs), ctx)?;
-            let mut seeking = Vec::new();
             if op == BinaryOp::Apply {
                 node.keep_array |= lhs_node.ast.keep_array || rhs_node.ast.keep_array;
-            } else {
-                seeking.extend(lhs_node.seeking);
-                seeking.extend(rhs_node.seeking);
             }
+            let mut seeking = lhs_node.seeking;
+            seeking.extend(rhs_node.seeking);
             node.kind = AstKind::Binary(op, Box::new(lhs_node.ast), Box::new(rhs_node.ast));
             Ok(Processed { ast: node, seeking })
         }
@@ -511,9 +509,7 @@ fn process_path(
             seeking.extend(left_step.seeking);
             left_step.ast
         } else {
-            if matches!(left_step.ast.kind, AstKind::Parent(_)) {
-                seeking.extend(left_step.seeking);
-            }
+            seeking.extend(left_step.seeking);
             Ast::new(AstKind::Path(vec![left_step.ast]), char_index)
         };
 
@@ -727,10 +723,38 @@ fn process_group_by(
         return Err(Error::S0210MultipleGroupBy(char_index));
     }
 
+    let mut group_seeking = Vec::new();
     for pair in rhs.iter_mut() {
         let key = take(&mut pair.0);
         let value = take(&mut pair.1);
-        *pair = (process_ast(key, ctx)?.ast, process_ast(value, ctx)?.ast);
+        let k = process_ast(key, ctx)?;
+        let v = process_ast(value, ctx)?;
+        group_seeking.extend(k.seeking);
+        group_seeking.extend(v.seeking);
+        *pair = (k.ast, v.ast);
+    }
+
+    if !group_seeking.is_empty() {
+        let node = if let AstKind::Path(ref mut steps) = result.ast.kind {
+            if let Some(last) = steps.last_mut() {
+                last
+            } else {
+                &mut result.ast
+            }
+        } else {
+            &mut result.ast
+        };
+        let mut unresolved = Vec::new();
+        for slot_id in group_seeking {
+            seek_parent(node, slot_id, ctx)?;
+            if ctx.slot(slot_id).is_some_and(|s| s.level > 0) {
+                unresolved.push(slot_id);
+            }
+        }
+        if !unresolved.is_empty() {
+            resolve_ancestry(&mut result.ast, &mut result.seeking, unresolved, ctx)?;
+        }
+        result.ast.tuple = false;
     }
 
     result.ast.group_by = Some((char_index, take(rhs)));
@@ -795,6 +819,9 @@ fn process_function(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processe
         processed_args.push(p.ast);
     }
     let processed_proc = process_ast(*proc, ctx)?;
+    if !matches!(processed_proc.ast.kind, AstKind::Parent(_)) {
+        seeking.extend(processed_proc.seeking);
+    }
 
     node.kind = AstKind::Function {
         name,
