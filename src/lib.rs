@@ -1096,8 +1096,12 @@ mod tests {
 
         let jsonata = JsonAta::new("$millis()", &arena).unwrap();
         let first = jsonata.evaluate(None, None).unwrap().as_f64();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        let second = jsonata.evaluate(None, None).unwrap().as_f64();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut second = first;
+        while second <= first && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            second = jsonata.evaluate(None, None).unwrap().as_f64();
+        }
         assert!(
             second > first,
             "Expected second evaluation timestamp ({second}) > first ({first})"
