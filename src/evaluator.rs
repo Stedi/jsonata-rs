@@ -372,10 +372,14 @@ impl<'a> Evaluator<'a> {
         mut result: &'a Value<'a>,
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
-        for filter in filters {
+        let mut iter = filters.iter().peekable();
+        while let Some(filter) = iter.next() {
             if let AstKind::Filter(ref expr) = filter.kind {
+                let chained = iter
+                    .peek()
+                    .is_some_and(|next| matches!(next.kind, AstKind::Filter(_)));
                 result = self
-                    .evaluate_filter(expr, result, &frame)
+                    .evaluate_filter(expr, result, &frame, chained)
                     .map_err(Box::new)?;
             }
         }
@@ -1340,9 +1344,13 @@ impl<'a> Evaluator<'a> {
             let mut item_result = self.evaluate(step, item, frame)?;
 
             if let Some(ref stages) = step.stages {
-                for stage in stages {
+                let mut iter = stages.iter().peekable();
+                while let Some(stage) = iter.next() {
                     if let AstKind::Filter(ref expr) = stage.kind {
-                        item_result = self.evaluate_filter(expr, item_result, frame)?;
+                        let chained = iter
+                            .peek()
+                            .is_some_and(|next| matches!(next.kind, AstKind::Filter(_)));
+                        item_result = self.evaluate_filter(expr, item_result, frame, chained)?;
                     }
                 }
             }
@@ -1393,9 +1401,13 @@ impl<'a> Evaluator<'a> {
         let mut item_result = self.evaluate(step, item, &frame)?;
 
         if let Some(ref stages) = step.stages {
-            for stage in stages {
+            let mut iter = stages.iter().peekable();
+            while let Some(stage) = iter.next() {
                 if let AstKind::Filter(ref expr) = stage.kind {
-                    item_result = self.evaluate_filter(expr, item_result, &frame)?;
+                    let chained = iter
+                        .peek()
+                        .is_some_and(|next| matches!(next.kind, AstKind::Filter(_)));
+                    item_result = self.evaluate_filter(expr, item_result, &frame, chained)?;
                 }
             }
         }
@@ -1643,10 +1655,14 @@ impl<'a> Evaluator<'a> {
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         let mut result = input;
-        for stage in stages.iter() {
+        let mut iter = stages.iter().peekable();
+        while let Some(stage) = iter.next() {
             match stage.kind {
                 AstKind::Filter(ref predicate) => {
-                    result = self.evaluate_filter(predicate, result, frame)?;
+                    let chained = iter
+                        .peek()
+                        .is_some_and(|next| matches!(next.kind, AstKind::Filter(_)));
+                    result = self.evaluate_filter(predicate, result, frame, chained)?;
                 }
                 AstKind::Index(ref index_var) => {
                     // TODO: This is really annoying. We can't reach into the internal HashMap and
@@ -1679,6 +1695,7 @@ impl<'a> Evaluator<'a> {
         predicate: &Ast,
         input: &'a Value<'a>,
         frame: &Frame<'a>,
+        chained: bool,
     ) -> Result<&'a Value<'a>> {
         let is_tuple_stream = input.has_flags(ArrayFlags::TUPLE_STREAM);
         let flags = if is_tuple_stream {
@@ -1707,6 +1724,9 @@ impl<'a> Evaluator<'a> {
                 if let Some(index) = get_index(val.as_f64()) {
                     let item = input.get_member(index);
                     if !item.is_undefined() {
+                        if chained && item.is_array() {
+                            return Ok(item);
+                        }
                         result.push(item);
                     }
                 }
@@ -1726,19 +1746,28 @@ impl<'a> Evaluator<'a> {
             return Ok(result);
         }
 
-        let push_if_matched = |result: &mut Value<'a>,
-                               index: &'a Value<'a>,
-                               item_index: usize,
-                               item: &'a Value<'a>|
+        let mut position = None;
+        let mut same_position = true;
+
+        let mut push_if_matched = |result: &mut Value<'a>,
+                                   index: &'a Value<'a>,
+                                   item_index: usize,
+                                   item: &'a Value<'a>|
          -> Result<()> {
             match index {
                 Value::Number(n) => {
                     index.is_valid_number()?;
-                    if get_index(*n) == Some(item_index) {
+                    let resolved = get_index(*n);
+                    if item_index > 0 && position != resolved {
+                        same_position = false;
+                    }
+                    position = resolved;
+                    if resolved == Some(item_index) {
                         result.push(item);
                     }
                 }
                 Value::Array(..) | Value::Range(..) => {
+                    same_position = false;
                     if index.is_array_of_valid_numbers()? {
                         index.members().for_each(|v| {
                             if get_index(v.as_f64()) == Some(item_index) {
@@ -1750,6 +1779,7 @@ impl<'a> Evaluator<'a> {
                     }
                 }
                 _ => {
+                    same_position = false;
                     if index.is_truthy() {
                         result.push(item);
                     }
@@ -1777,6 +1807,12 @@ impl<'a> Evaluator<'a> {
                         for (item_index, &item) in items.iter().enumerate() {
                             let index = self.evaluate(predicate, item, frame)?;
                             push_if_matched(result, index, item_index, item)?;
+                        }
+                        if chained && same_position && result.len() == 1 {
+                            let only = result.get_member(0);
+                            if only.is_array() {
+                                return Ok(only);
+                            }
                         }
                         return Ok(result);
                     }
