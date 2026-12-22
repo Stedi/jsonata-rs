@@ -148,7 +148,8 @@ impl<'a> Evaluator<'a> {
         let started_at = time_limit.map(|_| Instant::now());
         Evaluator {
             arena,
-            root_input,
+            // Path evaluation wraps array inputs as a single item. `$$` refers to the original document.
+            root_input: root_input.unwrap_wrapped(),
             has_limits,
             internal: RefCell::new(EvaluatorInternal {
                 depth: 0,
