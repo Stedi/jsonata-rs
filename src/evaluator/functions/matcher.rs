@@ -46,6 +46,9 @@ impl<'a> Matcher<'a> {
                 let mut previous = 0;
                 let mut index = 0;
                 for m in regex.get_regex().find_iter(text).take(limit) {
+                    if m.range().is_empty() {
+                        return Err(Error::D1004ZeroLengthMatch(context.char_index));
+                    }
                     index += text
                         .get(previous..m.start())
                         .map_or(0, |s| s.encode_utf16().count());
@@ -363,8 +366,9 @@ fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a
         .groups()
         // Skip the first group which is the entire match
         .skip(1)
-        .filter_map(|group| {
-            group.map(|range| &*Value::string(arena, input_str.get(range).unwrap_or("")))
+        .map(|group| match group {
+            Some(range) => &*Value::string(arena, input_str.get(range).unwrap_or("")),
+            None => Value::null(arena),
         });
 
     let group_vec = BumpVec::from_iter_in(capture_groups, arena);
@@ -422,6 +426,12 @@ fn evaluate_replacement_string<'b>(
                 out.push('$');
                 state = State::Literal;
             }
+            (State::Dollar, Some('0')) => {
+                if let Some(group) = group_at(0) {
+                    out.push_str(group);
+                }
+                state = State::Literal;
+            }
             (State::Dollar, Some(c)) => {
                 if let Some(digit) = c.to_digit(10) {
                     state = State::Group(digit as usize);
@@ -476,7 +486,7 @@ fn evaluate_replacement_string<'b>(
 mod tests {
     use bumpalo::Bump;
 
-    use crate::JsonAta;
+    use crate::{Error, JsonAta};
 
     fn eval(expr: &str) -> String {
         let arena = Bump::new();
@@ -487,6 +497,12 @@ mod tests {
         } else {
             value.serialize(false)
         }
+    }
+
+    fn eval_err(expr: &str) -> Error {
+        let arena = Bump::new();
+        let compiled = JsonAta::new(expr, &arena).unwrap();
+        compiled.evaluate(None, None).unwrap_err()
     }
 
     #[test]
@@ -571,6 +587,53 @@ mod tests {
         assert_eq!(
             eval(&format!("($m := {m2}; $match('ab', $m).match)")),
             r#"["a","b"]"#
+        );
+    }
+
+    #[test]
+    fn match_regex_zero_length_and_limit_zero() {
+        assert!(matches!(
+            eval_err("$match('ab', /(?=b)/)"),
+            Error::D1004ZeroLengthMatch(_)
+        ));
+        assert!(matches!(
+            eval_err("$match('ab', /(?:)/, 1)"),
+            Error::D1004ZeroLengthMatch(_)
+        ));
+        assert_eq!(eval("$match('ab', /(?=b)/, 0)"), "undefined");
+        assert_eq!(eval("$match('ab', /(?:)/, 0)"), "undefined");
+    }
+
+    #[test]
+    fn match_regex_preserves_unmatched_capture_groups() {
+        assert_eq!(
+            eval("$match('ab', /a(x)?(b)/)"),
+            r#"{"match":"ab","index":0,"groups":[null,"b"]}"#
+        );
+        assert_eq!(
+            eval("$match('ac', /(a)(b)?(c)/)"),
+            r#"{"match":"ac","index":0,"groups":["a",null,"c"]}"#
+        );
+        assert_eq!(
+            eval("$match('ab', /a|(b)/)"),
+            r#"[{"match":"a","index":0,"groups":[null]},{"match":"b","index":1,"groups":["b"]}]"#
+        );
+        assert_eq!(
+            eval("$replace('ab', /a(x)?(b)/, function($m) { $string($m.groups) })"),
+            r#""[null,\"b\"]""#
+        );
+    }
+
+    #[test]
+    fn replace_regex_dollar_zero_does_not_fold_following_digits() {
+        assert_eq!(eval("$replace('abc', /a(b)/, '$0')"), r#""abc""#);
+        assert_eq!(eval("$replace('abc', /a(b)/, '$00')"), r#""ab0c""#);
+        assert_eq!(eval("$replace('abc', /a(b)/, '$01')"), r#""ab1c""#);
+        assert_eq!(eval("$replace('abc', /a(b)/, '$09')"), r#""ab9c""#);
+        assert_eq!(eval("$replace('abc', /a(b)/, '$10')"), r#""b0c""#);
+        assert_eq!(
+            eval("$replace('abcdefghij', /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/, '$10-$01-$00')"),
+            r#""j-abcdefghij1-abcdefghij0""#
         );
     }
 }

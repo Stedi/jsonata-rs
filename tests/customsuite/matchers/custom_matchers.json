@@ -90,10 +90,10 @@
         "code": "D3012"
     },
     {
-        "description": "$replace with custom matcher resolves $01 against group_count",
+        "description": "$replace with custom matcher treats $01 as $0 followed by literal 1",
         "expr": "($m := λ($s){{'match':'ab','start':0,'end':2,'groups':['b']}}; $replace('abc', $m, '$01'))",
         "data": null,
-        "result": "bc"
+        "result": "ab1c"
     },
     {
         "description": "$match rejects non-matcher non-regex argument with T0410",
