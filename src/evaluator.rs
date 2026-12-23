@@ -102,17 +102,23 @@ fn is_parallel_readonly_bool_ast(ast: &Ast, frame: Frame<'_>) -> bool {
             is_plain_name_path_readonly(lhs)
                 && (is_ord_lit(rhs) || is_plain_name_path_readonly(rhs))
         }
-        AstKind::Function(ref func) if !func.is_partial => {
-            let [arg0, arg1] = func.args.as_slice() else {
+        AstKind::Function(ref func) => {
+            let FunctionAst {
+                ref proc,
+                ref args,
+                is_partial: false,
+                ..
+            } = **func
+            else {
                 return false;
             };
-            if !is_plain_ast(&func.proc)
-                || !is_plain_ast(arg1)
-                || !is_plain_name_path_readonly(arg0)
-            {
+            let [arg0, arg1] = args.as_slice() else {
+                return false;
+            };
+            if !is_plain_ast(proc) || !is_plain_ast(arg1) || !is_plain_name_path_readonly(arg0) {
                 return false;
             }
-            let AstKind::Var(ref name) = func.proc.kind else {
+            let AstKind::Var(ref name) = proc.kind else {
                 return false;
             };
             match name.as_str() {
@@ -281,11 +287,20 @@ fn try_eval_bool_readonly<'a>(ast: &Ast, input: &'a Value<'a>) -> Option<bool> {
                 _ => None,
             }
         }
-        AstKind::Function(ref func) if !func.is_partial => {
-            let [arg0, arg1] = func.args.as_slice() else {
+        AstKind::Function(ref func) => {
+            let FunctionAst {
+                ref proc,
+                ref args,
+                is_partial: false,
+                ..
+            } = **func
+            else {
                 return None;
             };
-            let AstKind::Var(ref name) = func.proc.kind else {
+            let [arg0, arg1] = args.as_slice() else {
+                return None;
+            };
+            let AstKind::Var(ref name) = proc.kind else {
                 return None;
             };
             match name.as_str() {
@@ -2477,14 +2492,23 @@ impl<'a> Evaluator<'a> {
                     _ => None,
                 }
             }
-            AstKind::Function(ref func) if !func.is_partial => {
-                let [arg0, arg1] = func.args.as_slice() else {
+            AstKind::Function(ref func) => {
+                let FunctionAst {
+                    ref proc,
+                    ref args,
+                    is_partial: false,
+                    ..
+                } = **func
+                else {
                     return None;
                 };
-                if !is_plain_ast(&func.proc) || !is_plain_ast(arg1) {
+                let [arg0, arg1] = args.as_slice() else {
+                    return None;
+                };
+                if !is_plain_ast(proc) || !is_plain_ast(arg1) {
                     return None;
                 }
-                let AstKind::Var(ref name) = func.proc.kind else {
+                let AstKind::Var(ref name) = proc.kind else {
                     return None;
                 };
                 match name.as_str() {

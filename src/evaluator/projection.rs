@@ -545,11 +545,20 @@ impl<'a> Analyzer<'a> {
 
     fn extract_builtin_filter_args(node: &'a Ast) -> Option<(&'a Ast, &'a Ast)> {
         match &node.kind {
-            AstKind::Function(func) if !func.is_partial => {
-                if is_plain_node(&func.proc)
-                    && matches!(&func.proc.kind, AstKind::Var(name) if name == "filter")
+            AstKind::Function(func) => {
+                let crate::parser::ast::FunctionAst {
+                    proc,
+                    args,
+                    is_partial: false,
+                    ..
+                } = func.as_ref()
+                else {
+                    return None;
+                };
+                if is_plain_node(proc)
+                    && matches!(&proc.kind, AstKind::Var(name) if name == "filter")
                 {
-                    let [arr_ast, fn_ast] = func.args.as_slice() else {
+                    let [arr_ast, fn_ast] = args.as_slice() else {
                         return None;
                     };
                     Some((arr_ast, fn_ast))

@@ -191,12 +191,17 @@ impl<'a> ObjectMap<'a> {
         Some(removed)
     }
 
+    #[cfg(test)]
+    fn has_index(&self) -> bool {
+        self.index.get().is_some()
+    }
+
     pub fn iter(&self) -> ObjectIter<'_, 'a> {
         ObjectIter(self.entries.iter())
     }
 
-    pub fn keys(&self) -> ObjectKeys<'_, 'a> {
-        ObjectKeys(self.entries.iter())
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &'a str> + ExactSizeIterator + '_ {
+        self.entries.iter().map(|&(k, _)| k)
     }
 }
 
@@ -266,33 +271,6 @@ impl ExactSizeIterator for ObjectIter<'_, '_> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ObjectKeys<'i, 'a>(slice::Iter<'i, (&'a str, &'a Value<'a>)>);
-
-impl<'a> Iterator for ObjectKeys<'_, 'a> {
-    type Item = &'a str;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.next().map(|&(k, _)| k)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
-impl DoubleEndedIterator for ObjectKeys<'_, '_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        self.0.next_back().map(|&(k, _)| k)
-    }
-}
-
-impl ExactSizeIterator for ObjectKeys<'_, '_> {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bumpalo::Bump;
@@ -338,6 +316,17 @@ mod tests {
                 arena.alloc_str(&format!("key_{i:03}")),
                 Value::number(&arena, i as f64),
             );
+            if i <= INDEX_THRESHOLD {
+                assert!(
+                    !map.has_index(),
+                    "index must not be built eagerly at len <= INDEX_THRESHOLD + 1 (i={i})"
+                );
+            } else {
+                assert!(
+                    map.has_index(),
+                    "index must be built once len exceeds INDEX_THRESHOLD (i={i})"
+                );
+            }
         }
 
         // First lookup above threshold builds the index lazily.

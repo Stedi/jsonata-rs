@@ -1916,10 +1916,16 @@ mod tests {
     fn key_interning_shares_repeated_keys_and_skips_long_keys() -> Result<()> {
         let arena = Bump::new();
         let long_key = "k".repeat(KEY_STR_CACHE_MAX_LEN + 1);
+        // Find a short key whose `fast_key_slot` has bit 9 set (>= KEY_STR_CACHE_SIZE)
+        // so `slot & KEY_STR_CACHE_MASK` is tested against high-bit masking.
+        let high_slot_key = (0u32..10_000)
+            .map(|n| format!("hk_{n}"))
+            .find(|k| fast_key_slot(k.as_bytes()) >= KEY_STR_CACHE_SIZE)
+            .expect("should find a key with slot >= KEY_STR_CACHE_SIZE");
         let mut items = Vec::with_capacity(40);
         for i in 0..40 {
             items.push(format!(
-                r#"{{"status":"ok","count":{i},"{long_key}":{i},"pad":"0123456789abcdef0123456789"}}"#
+                r#"{{"status":"ok","{high_slot_key}":{i},"{long_key}":{i},"pad":"0123456789abcdef0123456789"}}"#
             ));
         }
         let doc = format!("[{}]", items.join(","));
@@ -1929,7 +1935,7 @@ mod tests {
         let first_keys: Vec<&str> = arr.get_member(0).entries().map(|(k, _)| k).collect();
         let second_keys: Vec<&str> = arr.get_member(1).entries().map(|(k, _)| k).collect();
         assert_eq!(first_keys, second_keys);
-        // Short keys (<= KEY_STR_CACHE_MAX_LEN) share the exact same arena pointer.
+        // Short keys (<= KEY_STR_CACHE_MAX_LEN), including high-slot keys, share the exact same pointer.
         assert!(std::ptr::eq(first_keys[0], second_keys[0]));
         assert!(std::ptr::eq(first_keys[1], second_keys[1]));
         // Keys exceeding KEY_STR_CACHE_MAX_LEN are not cached.

@@ -1257,15 +1257,16 @@ mod tests {
             }
         }
 
-        // Streaming a large object/range/array flushes in chunks (more than 1 write call).
+        // Streaming a large object/range/array flushes in ~16 KiB chunks (not on every item).
         let mut range_out = CountingWriter {
             buf: Vec::new(),
             writes: 0,
         };
         ValueRef(big_range).write_json(&mut range_out).unwrap();
         assert!(
-            range_out.writes > 1,
-            "expected incremental flushes for range"
+            range_out.writes > 1 && range_out.writes < 20,
+            "expected batched incremental flushes for range, got {} writes",
+            range_out.writes
         );
 
         let mut pretty_out = CountingWriter {
@@ -1276,9 +1277,22 @@ mod tests {
             .write_json_pretty(&mut pretty_out)
             .unwrap();
         assert!(
-            pretty_out.writes > 2,
-            "expected incremental flushes for large pretty document"
+            pretty_out.writes > 2 && pretty_out.writes < 50,
+            "expected batched incremental flushes for large pretty document, got {} writes",
+            pretty_out.writes
         );
+
+        // Small compact array (< 256 items, workers == 0) stays on the buffered sequential path (1 write).
+        let small_arr = Value::array_with_capacity(&arena, 8, ArrayFlags::empty());
+        for i in 0..8 {
+            small_arr.push(Value::number(&arena, i as f64));
+        }
+        let mut small_out = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+        };
+        ValueRef(small_arr).write_json(&mut small_out).unwrap();
+        assert_eq!(small_out.writes, 1);
 
         // I/O errors propagate cleanly.
         let mut failing = FailAfterWriter { remaining: 0 };
