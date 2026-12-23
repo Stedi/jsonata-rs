@@ -159,5 +159,40 @@
         "dataset": null,
         "bindings": {},
         "result": [1, 2]
+    },
+    {
+        "description": "optional parameter skipped before typed array with missing argument raises T0412",
+        "expr": "λ($arg1, $arg2)<s?a<s>>{{\"$arg1\": $arg1, \"$arg2\": $arg2}}([1])",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0412"
+    },
+    {
+        "description": "optional parameter skipped before typed array with non-array argument raises T0412",
+        "expr": "λ($a, $b, $c)<s?a<s>n>{[$a, $b, $c]}([1], 2)",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0412"
+    },
+    {
+        "description": "optional parameter skipped before numeric array with non-array argument raises T0412",
+        "expr": "λ($a, $b, $c)<s?a<n>n>{[$a, $b, $c]}([1], 2)",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0412"
+    },
+    {
+        "description": "empty array subtype accepts array",
+        "expr": "λ($a)<a<>>{$a}([1])",
+        "dataset": null,
+        "bindings": {},
+        "result": [1]
+    },
+    {
+        "description": "empty array subtype rejects non-array after skipped optional parameter",
+        "expr": "λ($a, $b)<s?a<>>{[$a, $b]}([1])",
+        "dataset": null,
+        "bindings": {},
+        "code": "T0412"
     }
 ]

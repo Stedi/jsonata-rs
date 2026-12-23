@@ -465,21 +465,18 @@ fn value_symbol(value: &Value<'_>) -> u8 {
     }
 }
 
-fn check_array_subtype<'a>(single: u8, arg: &'a Value<'a>, subtype: &str) -> bool {
+fn check_array_subtype(single: u8, arg: &Value<'_>, subtype: &str) -> bool {
     if single != b'a' {
         return subtype.as_bytes() == [single];
     }
-    if arg.is_empty() {
-        return true;
-    }
-    let Some(&expected_first) = subtype.as_bytes().first() else {
-        return true;
+    let Some(&expected) = subtype.as_bytes().first() else {
+        return arg.is_array();
     };
-    let item_type = value_symbol(arg.get_member(0));
-    if item_type != expected_first {
-        return false;
+    match arg {
+        Value::Array(items, _) => items.iter().all(|val| value_symbol(val) == expected),
+        Value::Range(_) => expected == b'n',
+        _ => false,
     }
-    arg.members().all(|val| value_symbol(val) == item_type)
 }
 
 fn array_subtype_name(subtype: &str) -> &'static str {
@@ -741,5 +738,52 @@ mod tests {
         assert_eq!(TypeMask::JSON.union(TypeMask::FUNCTION), TypeMask::ANY);
         assert!(!TypeMask::JSON.intersects(TypeMask::FUNCTION));
         assert!(TypeMask::ANY.intersects(TypeMask::FUNCTION));
+    }
+
+    #[test]
+    fn array_subtype_rejects_non_array_after_skipped_optional() {
+        let arena = Bump::new();
+        let cases = [
+            (
+                r#"λ($arg1, $arg2)<s?a<s>>{{"$arg1": $arg1, "$arg2": $arg2}}([1])"#,
+                2,
+                "strings",
+            ),
+            ("λ($a, $b, $c)<s?a<s>n>{[$a, $b, $c]}([1], 2)", 2, "strings"),
+            ("λ($a, $b, $c)<s?a<n>n>{[$a, $b, $c]}([1], 2)", 2, "numbers"),
+            ("λ($a, $b)<s?a<>>{[$a, $b]}([1])", 2, "values"),
+            ("λ($a)<a<s>>{$a}([1..3])", 1, "strings"),
+        ];
+        for (expr, expected_idx, expected_type) in cases {
+            let parsed = JsonAta::new(expr, &arena).expect("valid expression");
+            let err = parsed.evaluate(None, None).expect_err("should fail");
+            match err {
+                Error::T0412ArgumentMustBeArrayOfType(_, idx, _, ref ty) => {
+                    assert_eq!(idx, expected_idx, "{expr}");
+                    assert_eq!(ty, expected_type, "{expr}");
+                }
+                other => panic!("expected T0412 for {expr}, got {other:?}"),
+            }
+        }
+
+        let parsed = JsonAta::new("λ($a)<a<n>>{$a}([1..3])", &arena).expect("valid expression");
+        assert_eq!(
+            parsed.evaluate(None, None).expect("ok").serialize(false),
+            "[1,2,3]"
+        );
+
+        let range_ok = JsonAta::new("λ($a)<a<n>>{$a}($r)", &arena).expect("valid expression");
+        range_ok.assign_var("r", crate::Value::range(&arena, 1, 3));
+        assert_eq!(
+            range_ok.evaluate(None, None).expect("ok").serialize(false),
+            "[1,2,3]"
+        );
+
+        let range_err = JsonAta::new("λ($a)<a<s>>{$a}($r)", &arena).expect("valid expression");
+        range_err.assign_var("r", crate::Value::range(&arena, 1, 3));
+        assert!(matches!(
+            range_err.evaluate(None, None).expect_err("should fail"),
+            Error::T0412ArgumentMustBeArrayOfType(_, 1, _, ref ty) if ty == "strings"
+        ));
     }
 }
