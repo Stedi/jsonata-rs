@@ -50,7 +50,6 @@ impl<'a> ObjectIndex<'a> {
 pub struct ObjectMap<'a> {
     entries: BumpVec<'a, (BumpString<'a>, &'a Value<'a>)>,
     index: OnceCell<Box<'a, ObjectIndex<'a>>>,
-    arena: &'a Bump,
 }
 
 impl<'a> ObjectMap<'a> {
@@ -58,7 +57,6 @@ impl<'a> ObjectMap<'a> {
         Self {
             entries: BumpVec::new_in(arena),
             index: OnceCell::new(),
-            arena,
         }
     }
 
@@ -66,22 +64,24 @@ impl<'a> ObjectMap<'a> {
         Self {
             entries: BumpVec::with_capacity_in(capacity, arena),
             index: OnceCell::new(),
-            arena,
         }
     }
 
     /// Constructs an [`ObjectMap`] from pre-validated unique entries without
     /// eagerly building a hash index; the index is built lazily on first lookup
     /// if `entries.len() > INDEX_THRESHOLD`.
-    pub(crate) fn from_unique_entries_in(
+    pub(crate) fn from_unique_entries(
         entries: BumpVec<'a, (BumpString<'a>, &'a Value<'a>)>,
-        arena: &'a Bump,
     ) -> Self {
         Self {
             entries,
             index: OnceCell::new(),
-            arena,
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_index(&self) -> bool {
+        self.index.get().is_some()
     }
 
     /// Read-only lookup safe to invoke concurrently across threads without mutating
@@ -108,7 +108,7 @@ impl<'a> ObjectMap<'a> {
     }
 
     pub fn allocator(&self) -> &'a Bump {
-        self.arena
+        self.entries.bump()
     }
 
     pub fn len(&self) -> usize {
@@ -130,9 +130,10 @@ impl<'a> ObjectMap<'a> {
                 .iter()
                 .position(|(existing, _)| existing.as_str() == key);
         }
+        let arena = self.entries.bump();
         let index = self
             .index
-            .get_or_init(|| Box::new_in(ObjectIndex::build(&self.entries, self.arena), self.arena));
+            .get_or_init(|| Box::new_in(ObjectIndex::build(&self.entries, arena), arena));
         let hash = index.hasher.hash_one(key);
         index
             .table
@@ -151,9 +152,10 @@ impl<'a> ObjectMap<'a> {
 
     pub fn insert(&mut self, key: BumpString<'a>, value: &'a Value<'a>) -> Option<&'a Value<'a>> {
         if self.entries.len() > INDEX_THRESHOLD {
-            let _ = self.index.get_or_init(|| {
-                Box::new_in(ObjectIndex::build(&self.entries, self.arena), self.arena)
-            });
+            let arena = self.entries.bump();
+            let _ = self
+                .index
+                .get_or_init(|| Box::new_in(ObjectIndex::build(&self.entries, arena), arena));
         }
         if let Some(index) = self.index.get_mut() {
             let hash = index.hasher.hash_one(key.as_str());
@@ -511,5 +513,24 @@ mod tests {
         );
 
         assert_eq!(left, right);
+    }
+
+    #[test]
+    fn has_index_tracks_lazy_index_and_allocator_roundtrips() {
+        let arena = Bump::new();
+        let mut map = ObjectMap::new_in(&arena);
+        assert!(std::ptr::eq(map.allocator(), &arena));
+        assert!(!map.has_index());
+        for i in 0..=INDEX_THRESHOLD {
+            map.insert(
+                BumpString::from_str_in(&format!("k{i}"), &arena),
+                Value::number(&arena, i as f64),
+            );
+        }
+        assert!(!map.has_index());
+        assert_eq!(map.get("k0").map(|v| v.as_f64()), Some(0.0));
+        assert!(map.has_index());
+        let _ = map.remove("k0");
+        assert!(!map.has_index());
     }
 }

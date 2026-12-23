@@ -432,17 +432,30 @@ pub(super) fn prefix_xor(x: u64) -> u64 {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
+fn eq_byte_mask8(word: u64, byte: u8) -> u64 {
+    let x = word ^ (0x0101_0101_0101_0101u64 * u64::from(byte));
+    // Borrow-free per-byte zero check: `(x & 0x7f) + 0x7f <= 0xfe` never carries across lanes.
+    let zero_hi =
+        !(((x & 0x7F7F_7F7F_7F7F_7F7F) + 0x7F7F_7F7F_7F7F_7F7F) | x) & 0x8080_8080_8080_8080;
+    (zero_hi >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
 fn extract_block_masks(block: &[u8; 64]) -> BlockMasks {
     let mut quote = 0u64;
     let mut backslash = 0u64;
     let mut open = 0u64;
     let mut close = 0u64;
-    for (i, &b) in block.iter().enumerate() {
-        let masked = b & 0xDF;
-        quote += u64::from(b == b'"') << i;
-        backslash += u64::from(b == b'\\') << i;
-        open += u64::from(masked == 0x5B) << i;
-        close += u64::from(masked == 0x5D) << i;
+    let (words, _) = block.as_chunks::<8>();
+    for (i, chunk) in words.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let masked = w & 0xDFDF_DFDF_DFDF_DFDF;
+        let shift = i << 3;
+        quote |= eq_byte_mask8(w, b'"') << shift;
+        backslash |= eq_byte_mask8(w, b'\\') << shift;
+        open |= eq_byte_mask8(masked, 0x5B) << shift;
+        close |= eq_byte_mask8(masked, 0x5D) << shift;
     }
     BlockMasks {
         quote,
@@ -460,13 +473,16 @@ pub(super) fn extract_block_masks_with_comma(block: &[u8; 64]) -> BlockMasksWith
     let mut open = 0u64;
     let mut close = 0u64;
     let mut comma = 0u64;
-    for (i, &b) in block.iter().enumerate() {
-        let masked = b & 0xDF;
-        quote += u64::from(b == b'"') << i;
-        backslash += u64::from(b == b'\\') << i;
-        open += u64::from(masked == 0x5B) << i;
-        close += u64::from(masked == 0x5D) << i;
-        comma += u64::from(b == b',') << i;
+    let (words, _) = block.as_chunks::<8>();
+    for (i, chunk) in words.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let masked = w & 0xDFDF_DFDF_DFDF_DFDF;
+        let shift = i << 3;
+        quote |= eq_byte_mask8(w, b'"') << shift;
+        backslash |= eq_byte_mask8(w, b'\\') << shift;
+        open |= eq_byte_mask8(masked, 0x5B) << shift;
+        close |= eq_byte_mask8(masked, 0x5D) << shift;
+        comma |= eq_byte_mask8(w, b',') << shift;
     }
     BlockMasksWithComma {
         quote,
@@ -893,45 +909,16 @@ fn plan_parallel_array(
     }
 
     // Stage 1c: locate the first depth-0 comma in each chunk 1..=end_chunk and the
-    // exact closing `]` in end_chunk.
-    let splits: Vec<ChunkSplit> = if end_chunk == 1 {
-        let &(start, end) = chunks.get(1)?;
-        vec![find_chunk_split(
-            bytes,
-            start,
-            end,
-            *entry_states.get(1)?,
-            *entry_depths.get(1)?,
-            true,
-        )]
-    } else {
-        let split_slots: Vec<std::sync::Mutex<Option<ChunkSplit>>> = (0..end_chunk)
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-        crate::pool::run_exact_workers(end_chunk, |id| {
-            let c = id + 1;
-            if let (Some(&(start, end)), Some(&es), Some(&ed), Some(slot)) = (
-                chunks.get(c),
-                entry_states.get(c),
-                entry_depths.get(c),
-                split_slots.get(id),
-            ) {
-                let find_close = c == end_chunk;
-                let split = find_chunk_split(bytes, start, end, es, ed, find_close);
-                *slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(split);
-            }
-        });
-        let mut out = Vec::with_capacity(end_chunk);
-        for slot in split_slots {
-            out.push(
-                slot.into_inner()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)?,
-            );
-        }
-        out
-    };
+    // exact closing `]` in end_chunk. Non-terminal chunks stop at their first depth-0
+    // comma (typically a few hundred bytes), so running sequentially avoids spawning a
+    // dedicated thread team just to scan `end_chunk`.
+    let mut splits = Vec::with_capacity(end_chunk);
+    for c in 1..=end_chunk {
+        let &(start, end) = chunks.get(c)?;
+        let &es = entry_states.get(c)?;
+        let &ed = entry_depths.get(c)?;
+        splits.push(find_chunk_split(bytes, start, end, es, ed, c == end_chunk));
+    }
 
     // Only accept a matching `]`; if the first depth-0 closer is `}`, fall back to
     // the sequential parser so it emits the exact syntax error.
@@ -1415,7 +1402,7 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         entries.extend(self.scratch_entries.drain(start..).take(write_len));
         Ok(Value::object_from_map(
             arena,
-            ObjectMap::from_unique_entries_in(entries, arena),
+            ObjectMap::from_unique_entries(entries),
         ))
     }
 
@@ -1676,7 +1663,7 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         entries.extend(self.scratch_entries.drain(start..).take(write_len));
         Ok(Value::object_from_map(
             arena,
-            ObjectMap::from_unique_entries_in(entries, arena),
+            ObjectMap::from_unique_entries(entries),
         ))
     }
 
@@ -2941,6 +2928,60 @@ mod tests {
                 Some(Ok(()))
             ));
             assert!(direct_parser.rest.is_empty());
+
+            // Exhaustively verify SWAR `eq_byte_mask8` and block mask extraction against scalar reference
+            for target in [b'"', b'\\', b',', 0x5B, 0x5D, 0x80, 0xFF] {
+                for pattern in 0u16..256 {
+                    let mut bytes = [b'a'; 8];
+                    for (i, slot) in bytes.iter_mut().enumerate() {
+                        if (pattern & (1 << i)) != 0 {
+                            *slot = target;
+                        } else if i % 2 == 1 {
+                            *slot = target ^ 1;
+                        } else if target == b'a' {
+                            *slot = b'b';
+                        }
+                    }
+                    let word = u64::from_le_bytes(bytes);
+                    assert_eq!(eq_byte_mask8(word, target), u64::from(pattern));
+                }
+            }
+            let sample =
+                *b"{\"a\":[1,2,\"\\\\\",{\"b\":[3,4]}],\"c\":\"hi,there\",[{}],\"z\":99999999999}";
+            let got = extract_block_masks(&sample);
+            let got_comma = extract_block_masks_with_comma(&sample);
+            let (mut q, mut bs, mut op, mut cl, mut cm) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for (i, &b) in sample.iter().enumerate() {
+                if b == b'"' {
+                    q |= 1u64 << i;
+                }
+                if b == b'\\' {
+                    bs |= 1u64 << i;
+                }
+                if matches!(b, b'[' | b'{') {
+                    op |= 1u64 << i;
+                }
+                if matches!(b, b']' | b'}') {
+                    cl |= 1u64 << i;
+                }
+                if b == b',' {
+                    cm |= 1u64 << i;
+                }
+            }
+            assert_eq!(
+                (got.quote, got.backslash, got.open, got.close),
+                (q, bs, op, cl)
+            );
+            assert_eq!(
+                (
+                    got_comma.quote,
+                    got_comma.backslash,
+                    got_comma.open,
+                    got_comma.close,
+                    got_comma.comma
+                ),
+                (q, bs, op, cl, cm)
+            );
 
             Ok(())
         }

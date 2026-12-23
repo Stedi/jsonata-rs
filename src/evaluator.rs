@@ -3559,14 +3559,11 @@ impl<'a> Evaluator<'a> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn evaluate_descendants_lookup_parallel(
-        &self,
+    fn collect_descendants_lookup_parallel(
         items: &[&'a Value<'a>],
         field: &str,
-        last_step: bool,
-        next_is_sort: bool,
         workers: usize,
-    ) -> &'a Value<'a> {
+    ) -> Vec<(Vec<&'a Value<'a>>, bool)> {
         #[derive(Clone, Copy)]
         struct ReadOnlyValueSlice<'s, 'a>(&'s [&'a Value<'a>]);
 
@@ -3580,38 +3577,69 @@ impl<'a> Evaluator<'a> {
         // SAFETY: During `run_exact_workers`, workers only perform read-only pattern
         // matches (`Value::Object`, `Value::Array`), `ObjectMap::get_readonly` (which
         // reads `OnceCell::get()` without ever calling `get_or_init` or accessing
-        // `Bump`), `ObjectMap::iter()`, and slice iteration over `Value::Array`.
-        // Neither the parent nor any worker mutates any `OnceCell`, `Cell`, `RefCell`,
-        // or `Bump` while workers run, and all workers join before the parent resumes.
+        // `Bump`), `ObjectMap::has_index()`, `ObjectMap::iter()`, and slice iteration
+        // over `Value::Array`. Neither the parent nor any worker mutates any `OnceCell`,
+        // `Cell`, `RefCell`, or `Bump` while workers run, and all workers join before
+        // the parent resumes.
         unsafe impl Send for ReadOnlyValueSlice<'_, '_> {}
         // SAFETY: Same read-only immutability invariant as `Send` above.
         unsafe impl Sync for ReadOnlyValueSlice<'_, '_> {}
 
-        struct SendValueVec<'a>(Vec<&'a Value<'a>>);
+        struct SendValueChunk<'a>(Vec<&'a Value<'a>>, bool);
 
-        // SAFETY: `SendValueVec` transfers `&'a Value<'a>` references obtained from
+        // SAFETY: `SendValueChunk` transfers `&'a Value<'a>` references obtained from
         // `ReadOnlyValueSlice` back to the parent thread at join. The referenced values
         // live in the parent arena for `'a` and are immutable while workers run.
-        unsafe impl Send for SendValueVec<'_> {}
+        unsafe impl Send for SendValueChunk<'_> {}
 
-        fn visit_readonly<'a>(value: &'a Value<'a>, field: &str, out: &mut Vec<&'a Value<'a>>) {
+        fn visit_readonly<'a>(
+            value: &'a Value<'a>,
+            field: &str,
+            out: &mut Vec<&'a Value<'a>>,
+            has_array: &mut bool,
+        ) {
             match value {
                 Value::Object(obj) => {
-                    if let Some(&found) = obj.get_readonly(field) {
-                        if !found.is_undefined() {
-                            out.push(found);
+                    if obj.has_index() {
+                        if let Some(&found) = obj.get_readonly(field) {
+                            if !found.is_undefined() {
+                                *has_array |= found.is_array();
+                                out.push(found);
+                            }
                         }
-                    }
-                    for (_, &child) in obj.iter() {
-                        if matches!(child, Value::Object(_) | Value::Array(..)) {
-                            visit_readonly(child, field, out);
+                        for (_, &child) in obj.iter() {
+                            if matches!(child, Value::Object(_) | Value::Array(..)) {
+                                visit_readonly(child, field, out, has_array);
+                            }
+                        }
+                    } else {
+                        let mut found = None;
+                        let mut has_container = false;
+                        for (k, &child) in obj.iter() {
+                            if found.is_none() && k.as_str() == field {
+                                found = Some(child);
+                            }
+                            has_container |= matches!(child, Value::Object(_) | Value::Array(..));
+                        }
+                        if let Some(val) = found {
+                            if !val.is_undefined() {
+                                *has_array |= val.is_array();
+                                out.push(val);
+                            }
+                        }
+                        if has_container {
+                            for (_, &child) in obj.iter() {
+                                if matches!(child, Value::Object(_) | Value::Array(..)) {
+                                    visit_readonly(child, field, out, has_array);
+                                }
+                            }
                         }
                     }
                 }
                 Value::Array(items, _) => {
                     for &item in items.iter() {
                         if matches!(item, Value::Object(_) | Value::Array(..)) {
-                            visit_readonly(item, field, out);
+                            visit_readonly(item, field, out, has_array);
                         }
                     }
                 }
@@ -3619,21 +3647,22 @@ impl<'a> Evaluator<'a> {
             }
         }
 
-        fn visit_chunk<'a>(chunk: &[&'a Value<'a>], field: &str) -> Vec<&'a Value<'a>> {
+        fn visit_chunk<'a>(chunk: &[&'a Value<'a>], field: &str) -> (Vec<&'a Value<'a>>, bool) {
             let mut out = Vec::new();
+            let mut has_array = false;
             for &item in chunk {
                 if matches!(item, Value::Object(_) | Value::Array(..)) {
-                    visit_readonly(item, field, &mut out);
+                    visit_readonly(item, field, &mut out, &mut has_array);
                 }
             }
-            out
+            (out, has_array)
         }
 
         let chunk_size = crate::pool::parallel_chunk_size(items.len(), workers, 16, 256);
         let num_chunks = items.len().div_ceil(chunk_size);
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
         let read_slice = ReadOnlyValueSlice(items);
-        let chunk_slots: Vec<std::sync::Mutex<Option<SendValueVec<'a>>>> = (0..num_chunks)
+        let chunk_slots: Vec<std::sync::Mutex<Option<SendValueChunk<'a>>>> = (0..num_chunks)
             .map(|_| std::sync::Mutex::new(None))
             .collect();
 
@@ -3646,40 +3675,23 @@ impl<'a> Evaluator<'a> {
                 };
                 let start = c * chunk_size;
                 let end = (start + chunk_size).min(slice.len());
-                let vals = visit_chunk(slice.get(start..end).unwrap_or_default(), field);
+                let (vals, has_array) =
+                    visit_chunk(slice.get(start..end).unwrap_or_default(), field);
                 *slot
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SendValueVec(vals));
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(SendValueChunk(vals, has_array));
             }
         });
 
-        let chunks: Vec<Vec<&'a Value<'a>>> = chunk_slots
+        chunk_slots
             .into_iter()
             .filter_map(|slot| {
                 slot.into_inner()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .map(|v| v.0)
+                    .map(|v| (v.0, v.1))
             })
-            .collect();
-
-        let total_raw: usize = chunks.iter().map(Vec::len).sum();
-        if total_raw == 0 {
-            return Value::undefined();
-        }
-        if total_raw == 1 {
-            let Some(&only) = chunks.iter().find_map(|c| c.first()) else {
-                unreachable!();
-            };
-            return self.finalize_descendants_single_match(only, last_step, next_is_sort);
-        }
-
-        let mut out = BumpVec::with_capacity_in(total_raw, self.arena);
-        for chunk in chunks {
-            for item in chunk {
-                push_flattened(&mut out, item);
-            }
-        }
-        Value::array_from(self.arena, out, ArrayFlags::SEQUENCE)
+            .collect()
     }
 
     fn evaluate_descendants_lookup(
@@ -3710,27 +3722,13 @@ impl<'a> Evaluator<'a> {
         next_is_sort: bool,
         #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] parallel_threshold: usize,
     ) -> &'a Value<'a> {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Value::Array(items, _) = input {
-            if let Some(workers) = parallel_workers_for_threshold(
-                self.has_limits,
-                items.len(),
-                parallel_threshold,
-                DESCENDANTS_MAX_WORKERS,
-            ) {
-                return self.evaluate_descendants_lookup_parallel(
-                    items,
-                    field,
-                    last_step,
-                    next_is_sort,
-                    workers,
-                );
-            }
-        }
-
         struct Acc<'a, 'f> {
             arena: &'a Bump,
             field: &'f str,
+            #[cfg(not(target_arch = "wasm32"))]
+            has_limits: bool,
+            #[cfg(not(target_arch = "wasm32"))]
+            parallel_threshold: usize,
             first_item: Option<&'a Value<'a>>,
             result: Option<BumpVec<'a, &'a Value<'a>>>,
         }
@@ -3750,21 +3748,92 @@ impl<'a> Evaluator<'a> {
                 }
             }
 
+            #[cfg(not(target_arch = "wasm32"))]
+            fn push_chunks(&mut self, chunks: Vec<(Vec<&'a Value<'a>>, bool)>) {
+                let total: usize = chunks.iter().map(|(c, _)| c.len()).sum();
+                if total == 0 {
+                    return;
+                }
+                if total == 1 && self.result.is_none() && self.first_item.is_none() {
+                    if let Some(&only) = chunks.iter().find_map(|(c, _)| c.first()) {
+                        self.first_item = Some(only);
+                    }
+                    return;
+                }
+                let out = if let Some(ref mut out) = self.result {
+                    out.reserve(total);
+                    out
+                } else if let Some(first) = self.first_item.take() {
+                    let mut out = BumpVec::with_capacity_in(total, self.arena);
+                    push_flattened(&mut out, first);
+                    self.result.insert(out)
+                } else {
+                    self.result
+                        .insert(BumpVec::with_capacity_in(total, self.arena))
+                };
+                for (chunk, has_array) in chunks {
+                    if !has_array {
+                        out.extend_from_slice(&chunk);
+                    } else {
+                        for val in chunk {
+                            push_flattened(out, val);
+                        }
+                    }
+                }
+            }
+
             fn visit(&mut self, value: &'a Value<'a>) {
                 match value {
                     Value::Object(obj) => {
-                        if let Some(&found) = obj.get(self.field) {
-                            if !found.is_undefined() {
-                                self.push(found);
+                        if obj.has_index() {
+                            if let Some(&found) = obj.get(self.field) {
+                                if !found.is_undefined() {
+                                    self.push(found);
+                                }
                             }
-                        }
-                        for (_, &child) in obj.iter() {
-                            if matches!(child, Value::Object(_) | Value::Array(..)) {
-                                self.visit(child);
+                            for (_, &child) in obj.iter() {
+                                if matches!(child, Value::Object(_) | Value::Array(..)) {
+                                    self.visit(child);
+                                }
+                            }
+                        } else {
+                            let mut found = None;
+                            let mut has_container = false;
+                            for (k, &child) in obj.iter() {
+                                if found.is_none() && k.as_str() == self.field {
+                                    found = Some(child);
+                                }
+                                has_container |=
+                                    matches!(child, Value::Object(_) | Value::Array(..));
+                            }
+                            if let Some(val) = found {
+                                if !val.is_undefined() {
+                                    self.push(val);
+                                }
+                            }
+                            if has_container {
+                                for (_, &child) in obj.iter() {
+                                    if matches!(child, Value::Object(_) | Value::Array(..)) {
+                                        self.visit(child);
+                                    }
+                                }
                             }
                         }
                     }
                     Value::Array(items, _) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if let Some(workers) = parallel_workers_for_threshold(
+                            self.has_limits,
+                            items.len(),
+                            self.parallel_threshold,
+                            DESCENDANTS_MAX_WORKERS,
+                        ) {
+                            let chunks = Evaluator::collect_descendants_lookup_parallel(
+                                items, self.field, workers,
+                            );
+                            self.push_chunks(chunks);
+                            return;
+                        }
                         for &item in items.iter() {
                             if matches!(item, Value::Object(_) | Value::Array(..)) {
                                 self.visit(item);
@@ -3779,6 +3848,10 @@ impl<'a> Evaluator<'a> {
         let mut acc = Acc {
             arena: self.arena,
             field,
+            #[cfg(not(target_arch = "wasm32"))]
+            has_limits: self.has_limits,
+            #[cfg(not(target_arch = "wasm32"))]
+            parallel_threshold,
             first_item: None,
             result: None,
         };
@@ -5596,14 +5669,18 @@ mod tests {
         }
         let unindexed_json = format!(r#"{{{},"fee":123}}"#, big_json_fields.join(","));
         let indexed_json = format!(r#"{{{},"fee":456}}"#, big_json_fields.join(","));
+        let indexed_arr_json = format!(r#"{{{},"fee":[10,20]}}"#, big_json_fields.join(","));
         let unindexed_obj = Value::from_json_str(&arena, &unindexed_json).unwrap();
         let indexed_obj = Value::from_json_str(&arena, &indexed_json).unwrap();
+        let indexed_arr_obj = Value::from_json_str(&arena, &indexed_arr_json).unwrap();
         assert_eq!(indexed_obj.get_entry("k00").as_f64(), 0.0);
+        assert_eq!(indexed_arr_obj.get_entry("k00").as_f64(), 0.0);
         let mixed_big = make_array(
             &arena,
             &[
                 unindexed_obj,
                 indexed_obj,
+                indexed_arr_obj,
                 unindexed_obj,
                 indexed_obj,
                 empty_obj,
@@ -5679,6 +5756,29 @@ mod tests {
                 "large parallel fused != unfused for {expr_src}"
             );
         }
+
+        // Exercise nested parallel arrays when `Acc` already has `first_item` and `result`,
+        // plus pre-indexed >32-key root objects and non-array chunks.
+        let scalar_arr = Value::array_with_capacity(&arena, 16, ArrayFlags::empty());
+        for i in 0..16 {
+            let item = Value::object(&arena);
+            item.insert("fee", Value::number(&arena, (i + 100) as f64));
+            scalar_arr.push(item);
+        }
+        let multi_root = Value::object(&arena);
+        multi_root.insert("fee", Value::number(&arena, 1));
+        multi_root.insert("first_batch", scalar_arr);
+        multi_root.insert("second_batch", large_arr);
+        assert_par_eq_seq(&evaluator, multi_root, "fee");
+
+        let indexed_root = Value::object(&arena);
+        for k in 0..36 {
+            indexed_root.insert(&format!("k{k:02}"), Value::number(&arena, k as f64));
+        }
+        indexed_root.insert("fee", Value::number(&arena, 7));
+        indexed_root.insert("orders", scalar_arr);
+        assert_eq!(indexed_root.get_entry("k00").as_f64(), 0.0);
+        assert_par_eq_seq(&evaluator, indexed_root, "fee");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
