@@ -29,3 +29,7 @@ Keep the version requirements in `Cargo.toml` as low as possible. Renovate handl
 - Renovate opens PRs automatically for breaking updates (0.x minors and majors) and leaves them for manual merge. They're titled `fix(deps):` and release, because they change what downstream users resolve.
 
 If a `chore(deps):` PR fails CI because a dependency broke semver, and you push a code change to fix it, retitle the PR to `fix: <what broke>` before merging. Otherwise the fix never gets released. Don't raise a `Cargo.toml` requirement in that fix unless the code actually needs the newer version. If the code does need it, the minimal versions CI job fails until you raise the floor.
+
+## Pull requests
+
+Keep PR descriptions short and focused on why and what changed. Skip boilerplate sections like `Blast Radius`, `Verification`, `Test Plan`, `Tradeoffs`, or `Scope` (CI checks and the diff already cover them).

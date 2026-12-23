@@ -12,6 +12,8 @@ mod datetime;
 mod errors;
 mod evaluator;
 mod parser;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod pool;
 pub mod wtf8;
 
 pub use errors::Error;

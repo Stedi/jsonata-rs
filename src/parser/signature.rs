@@ -355,14 +355,7 @@ impl Signature {
                 if param.context {
                     let ctx_sym = value_symbol(unwrapped_context);
                     if param.context_accepts(ctx_sym) {
-                        let value =
-                            if param.kind == ParamKind::Array && ctx_sym != b'a' && ctx_sym != b'm'
-                            {
-                                Value::wrap_in_array(arena, unwrapped_context, ArrayFlags::empty())
-                            } else {
-                                unwrapped_context
-                            };
-                        validated.push(value);
+                        validated.push(unwrapped_context);
                     } else {
                         return Err(Error::T0411IncompatibleContext(
                             char_index,

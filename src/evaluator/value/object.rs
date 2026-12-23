@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::slice;
@@ -11,13 +12,19 @@ use hashbrown::{DefaultHashBuilder, HashTable};
 use super::Value;
 
 /// Entries up to this length use linear scan over the contiguous slice to avoid
-/// allocating or hashing a separate lookup table for small JSON objects.
-const INDEX_THRESHOLD: usize = 12;
+/// allocating or hashing a separate lookup table for typical JSON objects.
+const INDEX_THRESHOLD: usize = 32;
 
 struct ObjectIndex<'a> {
     table: HashTable<usize, &'a Bump>,
     hasher: DefaultHashBuilder,
 }
+
+// `ObjectMap::get_readonly` shares `&ObjectIndex` across worker threads.
+const _: fn() = || {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<DefaultHashBuilder>();
+};
 
 impl<'a> ObjectIndex<'a> {
     fn build(entries: &[(BumpString<'a>, &'a Value<'a>)], arena: &'a Bump) -> Self {
@@ -42,7 +49,7 @@ impl<'a> ObjectIndex<'a> {
 /// entries lazily build a bump-allocated hash index for O(1) lookups.
 pub(crate) struct ObjectMap<'a> {
     entries: BumpVec<'a, (BumpString<'a>, &'a Value<'a>)>,
-    index: Option<Box<'a, ObjectIndex<'a>>>,
+    index: OnceCell<Box<'a, ObjectIndex<'a>>>,
     arena: &'a Bump,
 }
 
@@ -50,7 +57,7 @@ impl<'a> ObjectMap<'a> {
     pub fn new_in(arena: &'a Bump) -> Self {
         Self {
             entries: BumpVec::new_in(arena),
-            index: None,
+            index: OnceCell::new(),
             arena,
         }
     }
@@ -58,9 +65,46 @@ impl<'a> ObjectMap<'a> {
     pub fn with_capacity_in(capacity: usize, arena: &'a Bump) -> Self {
         Self {
             entries: BumpVec::with_capacity_in(capacity, arena),
-            index: None,
+            index: OnceCell::new(),
             arena,
         }
+    }
+
+    /// Constructs an [`ObjectMap`] from pre-validated unique entries without
+    /// eagerly building a hash index; the index is built lazily on first lookup
+    /// if `entries.len() > INDEX_THRESHOLD`.
+    pub(crate) fn from_unique_entries_in(
+        entries: BumpVec<'a, (BumpString<'a>, &'a Value<'a>)>,
+        arena: &'a Bump,
+    ) -> Self {
+        Self {
+            entries,
+            index: OnceCell::new(),
+            arena,
+        }
+    }
+
+    /// Read-only lookup safe to invoke concurrently across threads without mutating
+    /// `OnceCell` or allocating into `self.arena`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn get_readonly(&self, key: &str) -> Option<&&'a Value<'a>> {
+        let idx = if let Some(index) = self.index.get() {
+            let hash = index.hasher.hash_one(key);
+            index
+                .table
+                .find(hash, |&i| {
+                    self.entries
+                        .get(i)
+                        .is_some_and(|(existing, _)| existing.as_str() == key)
+                })
+                .copied()?
+        } else {
+            self.entries
+                .iter()
+                .position(|(existing, _)| existing.as_str() == key)?
+        };
+        self.entries.get(idx).map(|(_, v)| v)
     }
 
     pub fn allocator(&self) -> &'a Bump {
@@ -80,21 +124,24 @@ impl<'a> ObjectMap<'a> {
     }
 
     fn find_index(&self, key: &str) -> Option<usize> {
-        if let Some(ref index) = self.index {
-            let hash = index.hasher.hash_one(key);
-            index
-                .table
-                .find(hash, |&i| {
-                    self.entries
-                        .get(i)
-                        .is_some_and(|(existing, _)| existing.as_str() == key)
-                })
-                .copied()
-        } else {
-            self.entries
+        if self.entries.len() <= INDEX_THRESHOLD {
+            return self
+                .entries
                 .iter()
-                .position(|(existing, _)| existing.as_str() == key)
+                .position(|(existing, _)| existing.as_str() == key);
         }
+        let index = self
+            .index
+            .get_or_init(|| Box::new_in(ObjectIndex::build(&self.entries, self.arena), self.arena));
+        let hash = index.hasher.hash_one(key);
+        index
+            .table
+            .find(hash, |&i| {
+                self.entries
+                    .get(i)
+                    .is_some_and(|(existing, _)| existing.as_str() == key)
+            })
+            .copied()
     }
 
     pub fn get(&self, key: &str) -> Option<&&'a Value<'a>> {
@@ -103,7 +150,12 @@ impl<'a> ObjectMap<'a> {
     }
 
     pub fn insert(&mut self, key: BumpString<'a>, value: &'a Value<'a>) -> Option<&'a Value<'a>> {
-        if let Some(ref mut index) = self.index {
+        if self.entries.len() > INDEX_THRESHOLD {
+            let _ = self.index.get_or_init(|| {
+                Box::new_in(ObjectIndex::build(&self.entries, self.arena), self.arena)
+            });
+        }
+        if let Some(index) = self.index.get_mut() {
             let hash = index.hasher.hash_one(key.as_str());
             if let Some(&existing_idx) = index.table.find(hash, |&i| {
                 self.entries
@@ -135,24 +187,14 @@ impl<'a> ObjectMap<'a> {
         }
 
         self.entries.push((key, value));
-        if self.entries.len() > INDEX_THRESHOLD {
-            let built = ObjectIndex::build(&self.entries, self.arena);
-            self.index = Some(Box::new_in(built, self.arena));
-        }
         None
     }
 
     pub fn remove(&mut self, key: &str) -> Option<&'a Value<'a>> {
         let pos = self.find_index(key)?;
         let (_, removed) = self.entries.remove(pos);
-        if self.index.is_some() {
-            if self.entries.len() > INDEX_THRESHOLD {
-                let rebuilt = ObjectIndex::build(&self.entries, self.arena);
-                self.index = Some(Box::new_in(rebuilt, self.arena));
-            } else {
-                self.index = None;
-            }
-        }
+        // Drop any cached index so it is rebuilt lazily only if a future lookup needs it.
+        let _ = self.index.take();
         Some(removed)
     }
 
@@ -278,7 +320,7 @@ mod tests {
             BumpString::from_str_in("c", &arena),
             Value::number(&arena, 3),
         );
-        assert!(map.index.is_none());
+        assert!(map.index.get().is_none());
 
         let prev = map.insert(
             BumpString::from_str_in("a", &arena),
@@ -299,7 +341,8 @@ mod tests {
     #[test]
     fn large_object_transitions_to_index_and_preserves_order() {
         let arena = Bump::new();
-        let mut map = ObjectMap::with_capacity_in(20, &arena);
+        let total = INDEX_THRESHOLD + 8;
+        let mut map = ObjectMap::with_capacity_in(total, &arena);
         for i in 0..INDEX_THRESHOLD {
             let k = format!("k{i:02}");
             map.insert(
@@ -307,18 +350,23 @@ mod tests {
                 Value::number(&arena, i as f64),
             );
         }
-        assert!(map.index.is_none());
-        for i in INDEX_THRESHOLD..20 {
+        assert!(map.index.get().is_none());
+        let k_edge = format!("k{INDEX_THRESHOLD:02}");
+        map.insert(
+            BumpString::from_str_in(&k_edge, &arena),
+            Value::number(&arena, INDEX_THRESHOLD as f64),
+        );
+        assert!(map.index.get().is_none());
+        for i in (INDEX_THRESHOLD + 1)..total {
             let k = format!("k{i:02}");
             map.insert(
                 BumpString::from_str_in(&k, &arena),
                 Value::number(&arena, i as f64),
             );
-            assert!(map.index.is_some());
+            assert!(map.index.get().is_some());
         }
-        assert_eq!(map.len(), 20);
+        assert_eq!(map.len(), total);
 
-        // Update existing key in place without changing order.
         let prev = map.insert(
             BumpString::from_str_in("k05", &arena),
             Value::number(&arena, 500.0),
@@ -326,43 +374,38 @@ mod tests {
         assert_eq!(prev, Some(&*Value::number(&arena, 5.0)));
         assert_eq!(map.get("k05"), Some(&&*Value::number(&arena, 500.0)));
 
-        // Remove entries across the table and verify order and lookups remain valid.
+        let last_k = format!("k{:02}", total - 1);
+        let prev_last_k = format!("k{:02}", total - 2);
         assert_eq!(map.remove("k00"), Some(&*Value::number(&arena, 0.0)));
         assert_eq!(map.remove("k10"), Some(&*Value::number(&arena, 10.0)));
-        assert_eq!(map.remove("k19"), Some(&*Value::number(&arena, 19.0)));
-        assert!(map.index.is_some());
+        assert_eq!(
+            map.remove(&last_k),
+            Some(&*Value::number(&arena, (total - 1) as f64))
+        );
+        assert!(map.index.get().is_none());
         assert_eq!(map.get("k00"), None);
+        assert!(map.index.get().is_some());
         assert_eq!(map.get("k10"), None);
-        assert_eq!(map.get("k19"), None);
-        assert_eq!(map.get("k18"), Some(&&*Value::number(&arena, 18.0)));
+        assert_eq!(map.get(&last_k), None);
+        assert_eq!(
+            map.get(&prev_last_k),
+            Some(&&*Value::number(&arena, (total - 2) as f64))
+        );
 
-        let expected: Vec<String> = (1..19)
+        let expected: Vec<String> = (1..(total - 1))
             .filter(|&i| i != 10)
             .map(|i| format!("k{i:02}"))
             .collect();
         let actual: Vec<&str> = map.keys().map(BumpString::as_str).collect();
         assert_eq!(actual, expected);
 
-        // Removing down to INDEX_THRESHOLD + 1 keeps the index; removing to INDEX_THRESHOLD drops it.
-        for i in 1..=4 {
+        for i in 1..=5 {
             let k = format!("k{i:02}");
             assert!(map.remove(&k).is_some());
         }
-        assert_eq!(map.len(), INDEX_THRESHOLD + 1);
-        assert!(map.index.is_some());
-        assert!(map.remove("k05").is_some());
         assert_eq!(map.len(), INDEX_THRESHOLD);
-        assert!(map.index.is_none());
-
-        for i in 6..15 {
-            if i != 10 {
-                let k = format!("k{i:02}");
-                assert!(map.remove(&k).is_some());
-            }
-        }
-        assert!(map.index.is_none());
-        let actual: Vec<&str> = map.keys().map(BumpString::as_str).collect();
-        assert_eq!(actual, vec!["k15", "k16", "k17", "k18"]);
+        assert!(map.get("k06").is_some());
+        assert!(map.index.get().is_none());
     }
 
     #[test]

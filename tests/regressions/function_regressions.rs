@@ -59,9 +59,6 @@ fn builtin_argument_validation_and_implicit_context() {
     for (expr_src, input, expected) in [
         ("$boolean()", r#"{"k":1}"#, "true"),
         ("$boolean()", "{}", "false"),
-        ("$count()", "[3,1,2]", "3"),
-        ("$count()", r#"{"k":1}"#, "1"),
-        ("items.$count()", r#"{"items":[{"x":1},{"x":2}]}"#, "[1,1]"),
         ("$not()", r#"{"k":1}"#, "false"),
         ("$not()", "{}", "true"),
         ("a.$boolean()", r#"{"a":{"k":1}}"#, "true"),
@@ -85,7 +82,7 @@ fn builtin_argument_validation_and_implicit_context() {
 
     // Required argument checks (T0410) and $merge element type check (T0412)
     for (expr_src, expected_code) in [
-        ("$count(1, 2)", "T0410"),
+        ("$count()", "T0410"),
         ("$lookup()", "T0410"),
         (r#"$lookup({"a": 1})"#, "T0410"),
         ("$merge()", "T0410"),

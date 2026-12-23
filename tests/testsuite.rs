@@ -1,11 +1,26 @@
 #![cfg(test)]
 
 use jsonata_rs::{Context, Error, Expression, ValueRef};
+use std::collections::HashMap;
 use std::fs;
 use std::path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
+
+fn load_dataset(subdir: &str, name: &str) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (subdir.to_string(), name.to_string());
+    if let Some(cached) = cache.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+    let dataset = format!("tests/{subdir}/datasets/{name}.json");
+    let content = fs::read_to_string(&dataset).unwrap();
+    cache.lock().unwrap().insert(key, content.clone());
+    content
+}
 
 fn assert_error(case: ValueRef<'_>, error: &Error, expr: &str) {
     let expected_code = case
@@ -146,8 +161,7 @@ fn test_case(resource: &str) {
             } else {
                 "testsuite"
             };
-            let dataset = format!("tests/{subdir}/datasets/{dataset}.json");
-            fs::read_to_string(&dataset).unwrap()
+            load_dataset(subdir, dataset)
         } else {
             case.get("data")
                 .and_then(ValueRef::to_json)

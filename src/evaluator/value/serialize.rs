@@ -50,6 +50,8 @@ pub(crate) fn serialize_wtf8_json(bytes: &[u8]) -> String {
 }
 
 pub trait Formatter {
+    #[cfg(not(target_arch = "wasm32"))]
+    const IS_COMPACT: bool = false;
     fn write_min(&self, output: &mut Vec<u8>, slice: &[u8], min: u8);
     fn new_line(&self, output: &mut Vec<u8>);
     fn indent(&mut self);
@@ -59,6 +61,9 @@ pub trait Formatter {
 pub struct DumpFormatter;
 
 impl Formatter for DumpFormatter {
+    #[cfg(not(target_arch = "wasm32"))]
+    const IS_COMPACT: bool = true;
+
     #[inline(always)]
     fn write_min(&self, output: &mut Vec<u8>, _: &[u8], min: u8) {
         output.push(min);
@@ -107,10 +112,104 @@ impl Formatter for PrettyFormatter {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_serialize_workers(len: usize, fail_on_invalid_numbers: bool) -> usize {
+    if fail_on_invalid_numbers || len < 256 {
+        return 0;
+    }
+    crate::pool::worker_count(len / 64)
+}
+
 pub struct Serializer<T: Formatter> {
     output: Vec<u8>,
     formatter: T,
     fail_on_invalid_numbers: bool,
+}
+
+#[inline]
+fn is_json_escape_special(b: u8) -> bool {
+    b < 0x20 || b == b'"' || b == b'\\' || b == 0xED
+}
+
+#[inline]
+fn chunk_has_json_escape_special(chunk: &[u8; 16]) -> bool {
+    let mut special = false;
+    for &b in chunk {
+        special |= is_json_escape_special(b);
+    }
+    special
+}
+
+#[inline]
+fn scan_json_escape_special(bytes: &[u8]) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        if chunk_has_json_escape_special(chunk) {
+            let offset = chunk.iter().position(|&b| is_json_escape_special(b))?;
+            return Some(chunk_idx * 16 + offset);
+        }
+    }
+    tail.iter()
+        .position(|&b| is_json_escape_special(b))
+        .map(|offset| chunks.len() * 16 + offset)
+}
+
+#[inline]
+fn write_u64_decimal(output: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut written = 0usize;
+    for slot in buf.iter_mut().rev() {
+        *slot = b'0' + (n % 10) as u8;
+        written += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Some(digits) = buf.get(buf.len() - written..) {
+        output.extend_from_slice(digits);
+    }
+}
+
+#[inline]
+fn try_write_fast_integer(output: &mut Vec<u8>, number: f64) -> bool {
+    let abs = number.abs();
+    if abs <= 9_007_199_254_740_991.0 {
+        if number.is_sign_negative() {
+            output.push(b'-');
+        }
+        write_u64_decimal(output, abs as u64);
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn try_write_fast_two_decimal(output: &mut Vec<u8>, number: f64) -> bool {
+    // Fast exact path for 1- or 2-decimal floats (e.g. `$round(x, 2)` currency/metrics).
+    // When `c = round(abs * 100)` is in `[1, 10^14)` and `c / 100.0 == abs`, the exact decimal
+    // has at most 14 significant digits and magnitude in `[0.01, 10^12)`, so `toPrecision(15)`
+    // and ECMAScript `Number::toString` produce that exact decimal with trailing zeros trimmed.
+    let abs = number.abs();
+    let scaled = (abs * 100.0).round();
+    if (1.0..1e14).contains(&scaled) && (scaled / 100.0) == abs {
+        if number.is_sign_negative() {
+            output.push(b'-');
+        }
+        let cents = scaled as u64;
+        let int_part = cents / 100;
+        let frac_part = (cents % 100) as u8;
+        write_u64_decimal(output, int_part);
+        output.push(b'.');
+        let tens = frac_part / 10;
+        let ones = frac_part % 10;
+        output.push(b'0' + tens);
+        if ones != 0 {
+            output.push(b'0' + ones);
+        }
+        return true;
+    }
+    false
 }
 
 impl<T: Formatter> Serializer<T> {
@@ -143,57 +242,46 @@ impl<T: Formatter> Serializer<T> {
     }
 
     #[inline(never)]
-    fn write_wtf8_complex(&mut self, bytes: &[u8], mut start: usize) {
-        if let Some(prefix) = bytes.get(..start) {
-            self.write(prefix);
-        }
-
-        let mut skip_until = start;
-        for (index, &ch) in bytes.iter().enumerate().skip(start) {
-            if index < skip_until {
-                continue;
-            }
+    fn write_wtf8_complex(&mut self, mut rest: &[u8], mut next_special: usize) {
+        while let Some((clean, after)) = rest.split_at_checked(next_special) {
+            self.write(clean);
+            let Some((&ch, tail)) = after.split_first() else {
+                break;
+            };
             if ch == 0xED {
-                if let Some(surrogate) = decode_surrogate_at(bytes, index) {
-                    if let Some(chunk) = bytes.get(start..index) {
-                        self.write(chunk);
-                    }
+                if let Some(surrogate) = decode_surrogate_at(after, 0) {
                     let _ = write!(self.output, "\\u{surrogate:04x}");
-                    skip_until = index + 3;
-                    start = skip_until;
-                    continue;
+                    rest = after.get(3..).unwrap_or(&[]);
+                } else {
+                    self.write_char(ch);
+                    rest = tail;
                 }
-            }
-            let escape = ESCAPED.get(usize::from(ch)).copied().unwrap_or(0);
-            if escape != 0 {
-                if let Some(chunk) = bytes.get(start..index) {
-                    self.write(chunk);
-                }
+            } else {
+                let escape = ESCAPED.get(usize::from(ch)).copied().unwrap_or(0);
                 self.write(&[b'\\', escape]);
                 if escape == b'u' {
                     let _ = write!(self.output, "{ch:04x}");
                 }
-                start = index + 1;
+                rest = tail;
+            }
+            match scan_json_escape_special(rest) {
+                Some(hit) => next_special = hit,
+                None => {
+                    self.write(rest);
+                    break;
+                }
             }
         }
-        if let Some(tail) = bytes.get(start..) {
-            self.write(tail);
-        }
-
         self.write_char(b'"');
     }
 
     #[inline]
     fn write_wtf8(&mut self, bytes: &[u8]) {
         self.write_char(b'"');
-
-        for (index, &ch) in bytes.iter().enumerate() {
-            if ESCAPED.get(usize::from(ch)).copied().unwrap_or(0) != 0 || ch == 0xED {
-                self.write_wtf8_complex(bytes, index);
-                return;
-            }
+        if let Some(hit) = scan_json_escape_special(bytes) {
+            self.write_wtf8_complex(bytes, hit);
+            return;
         }
-
         self.write(bytes);
         self.write_char(b'"');
     }
@@ -215,16 +303,20 @@ impl<T: Formatter> Serializer<T> {
             return;
         }
 
-        // Match jsonata-js:
-        //   !Number.isInteger(val) ? Number(val.toPrecision(15)) : val
-        // followed by ECMAScript Number::toString(x, 10).
-        let number = if number.fract() != 0.0 {
-            round_to_precision_15(number)
-        } else {
-            number
-        };
+        if number.fract() == 0.0 {
+            if !try_write_fast_integer(&mut self.output, number) {
+                write_ecmascript_number(&mut self.output, number);
+            }
+            return;
+        }
 
-        write_ecmascript_number(&mut self.output, number);
+        if !try_write_fast_two_decimal(&mut self.output, number) {
+            // Match jsonata-js:
+            //   !Number.isInteger(val) ? Number(val.toPrecision(15)) : val
+            // followed by ECMAScript Number::toString(x, 10).
+            let number = round_to_precision_15(number);
+            write_ecmascript_number(&mut self.output, number);
+        }
     }
 
     #[inline(always)]
@@ -260,6 +352,37 @@ impl<T: Formatter> Serializer<T> {
 
     #[inline(always)]
     fn write_array<'a>(&mut self, array: &'a Value<'a>) -> Result<()> {
+        if let Value::Range(range) = array {
+            self.write_char(b'[');
+            let start = range.start();
+            let end = range.end();
+            if start <= end {
+                self.formatter.indent();
+                self.formatter.new_line(&mut self.output);
+                self.write_number(start as f64);
+                for n in (start..=end).skip(1) {
+                    self.write_char(b',');
+                    self.formatter.new_line(&mut self.output);
+                    self.write_number(n as f64);
+                }
+                self.formatter.dedent();
+                self.formatter.new_line(&mut self.output);
+            }
+            self.write_char(b']');
+            return Ok(());
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if T::IS_COMPACT {
+            if let Value::Array(items, _) = array {
+                let workers = parallel_serialize_workers(items.len(), self.fail_on_invalid_numbers);
+                if workers >= 2 {
+                    self.write_array_compact_parallel(items.as_slice(), workers);
+                    return Ok(());
+                }
+            }
+        }
+
         self.write_char(b'[');
         let mut iter = array.members();
 
@@ -283,6 +406,72 @@ impl<T: Formatter> Serializer<T> {
         self.write_char(b']');
 
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_array_compact_parallel<'a>(&mut self, items: &[&'a Value<'a>], workers: usize) {
+        struct ReadOnlySlice<'s, 'a>(&'s [&'a Value<'a>]);
+        // SAFETY: `Serializer::write_json` performs strictly read-only traversal over
+        // `Value` (including `Value::Range` formatted directly via `start..=end`,
+        // `ObjectMap::iter()`, and `Array` slices) without mutating any `OnceCell`,
+        // `RefCell`, `Cell`, or `Bump`.
+        unsafe impl Sync for ReadOnlySlice<'_, '_> {}
+        impl<'s, 'a> ReadOnlySlice<'s, 'a> {
+            fn as_slice(&self) -> &'s [&'a Value<'a>] {
+                self.0
+            }
+        }
+
+        let chunk_size = crate::pool::parallel_chunk_size(items.len(), workers, 16, 256);
+        let num_chunks = items.len().div_ceil(chunk_size);
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let read_items = ReadOnlySlice(items);
+        let chunk_slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..num_chunks)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        crate::pool::run_exact_workers(workers, |_| {
+            let slice = read_items.as_slice();
+            loop {
+                let c = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = chunk_slots.get(c) else {
+                    break;
+                };
+                let start = c * chunk_size;
+                let end = (start + chunk_size).min(slice.len());
+                let mut local = Serializer::new(DumpFormatter, false);
+                for (i, &item) in slice.get(start..end).unwrap_or_default().iter().enumerate() {
+                    if i > 0 {
+                        local.output.push(b',');
+                    }
+                    let _ = local.write_json(item);
+                }
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local.output);
+            }
+        });
+
+        let mut parts = Vec::with_capacity(num_chunks);
+        for slot in chunk_slots {
+            if let Some(buf) = slot
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                parts.push(buf);
+            }
+        }
+
+        let total_bytes: usize = parts.iter().map(Vec::len).sum();
+        self.output.reserve(total_bytes);
+        self.output.push(b'[');
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                self.output.push(b',');
+            }
+            self.output.extend_from_slice(part);
+        }
+        self.output.push(b']');
     }
 
     fn write_json<'a>(&mut self, value: &'a Value<'a>) -> Result<()> {
@@ -597,5 +786,214 @@ mod tests {
             Serializer::new(DumpFormatter, true).serialize(obj_neg_inf),
             Err(crate::Error::D1001NumberOfOutRange(..))
         ));
+    }
+
+    #[test]
+    fn fast_number_and_simd_escape_match_reference() {
+        let mut samples: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.01,
+            -0.01,
+            0.1,
+            0.2,
+            0.3,
+            0.99,
+            1.05,
+            10.50,
+            999_999_999_999.99,
+            -999_999_999_999.99,
+            9_007_199_254_740_991.0,
+            -9_007_199_254_740_991.0,
+            1e12,
+            1e15,
+            1e21,
+            1e-7,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        for i in -5000..=5000 {
+            samples.push(f64::from(i) / 100.0);
+        }
+        for &n in &samples {
+            let mut fast = Serializer::new(DumpFormatter, false);
+            fast.write_number(n);
+            let mut slow = Vec::new();
+            if !n.is_finite() {
+                slow.extend_from_slice(b"null");
+            } else if n == 0.0 {
+                slow.push(b'0');
+            } else {
+                let r = if n.fract() != 0.0 {
+                    round_to_precision_15(n)
+                } else {
+                    n
+                };
+                write_ecmascript_number(&mut slow, r);
+            }
+            assert_eq!(fast.output, slow, "mismatch for {n:?}");
+        }
+
+        for special in [b'"', b'\\', b'\n', b'\t', 0x00, 0x1F, 0xED] {
+            for pos in 0..40 {
+                let mut data = vec![b'a'; 48];
+                data[pos] = special;
+                assert_eq!(
+                    scan_json_escape_special(&data),
+                    Some(pos),
+                    "special={special:#x} pos={pos}"
+                );
+            }
+        }
+        // Tail bytes after full 16-byte chunks
+        for pos in 32..37 {
+            let mut data = vec![b' '; 37];
+            data[pos] = b'"';
+            assert_eq!(scan_json_escape_special(&data), Some(pos));
+        }
+        // Two special bytes in the same 16-byte chunk (catches |= -> ^=)
+        let mut two_specials = vec![b'a'; 32];
+        two_specials[3] = b'"';
+        two_specials[7] = b'\\';
+        assert_eq!(scan_json_escape_special(&two_specials), Some(3));
+        // Clean strings containing space (0x20, boundary of < 0x20)
+        let clean = vec![b' '; 48];
+        assert_eq!(scan_json_escape_special(&clean), None);
+
+        // Direct boundary tests for fast integer and 2-decimal writers
+        for (n, expected) in [
+            (1.0, Some("1")),
+            (-42.0, Some("-42")),
+            (9_007_199_254_740_991.0, Some("9007199254740991")),
+            (-9_007_199_254_740_991.0, Some("-9007199254740991")),
+            (9_007_199_254_740_992.0, None),
+            (-9_007_199_254_740_992.0, None),
+        ] {
+            let mut out = Vec::new();
+            let hit = try_write_fast_integer(&mut out, n);
+            assert_eq!(hit, expected.is_some(), "fast int hit for {n}");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected.unwrap_or(""),
+                "fast int output for {n}"
+            );
+        }
+
+        for (n, expected) in [
+            (0.01, Some("0.01")),
+            (-0.01, Some("-0.01")),
+            (10.5, Some("10.5")),
+            (12.34, Some("12.34")),
+            (999_999_999_999.99, Some("999999999999.99")),
+            (0.001, None),
+            (0.123, None),
+            (1e12, None),
+            (f64::INFINITY, None),
+        ] {
+            let mut out = Vec::new();
+            let hit = try_write_fast_two_decimal(&mut out, n);
+            assert_eq!(hit, expected.is_some(), "fast 2-dec hit for {n}");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected.unwrap_or(""),
+                "fast 2-dec output for {n}"
+            );
+        }
+
+        // Valid UTF-8 starting with 0xED (U+D000 = ED 80 80) followed by an escape and clean tail
+        assert_eq!(
+            serialize_wtf8_json("\u{D000}hello\"world\x01tail".as_bytes()),
+            "\"\u{D000}hello\\\"world\\u0001tail\""
+        );
+        // Lone UTF-16 surrogate in WTF-8 followed by another escape
+        assert_eq!(
+            serialize_wtf8_json(&[b'a', 0xED, 0xA0, 0x80, b'\\', b'z']),
+            "\"a\\ud800\\\\z\""
+        );
+    }
+
+    #[test]
+    fn range_serialization_handles_isize_max_singleton_without_overflow() {
+        let arena = Bump::new();
+
+        let max_str = Value::number(&arena, isize::MAX as f64).serialize(false);
+        let singleton = Value::range(&arena, isize::MAX, isize::MAX);
+        assert_eq!(singleton.serialize(false), format!("[{max_str}]"));
+        assert_eq!(singleton.serialize(true), format!("[\n  {max_str}\n]"));
+
+        let tail_range = Value::range(&arena, isize::MAX - 2, isize::MAX);
+        let n0 = Value::number(&arena, (isize::MAX - 2) as f64).serialize(false);
+        let n1 = Value::number(&arena, (isize::MAX - 1) as f64).serialize(false);
+        assert_eq!(
+            tail_range.serialize(false),
+            format!("[{n0},{n1},{max_str}]")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_compact_array_serialization_matches_sequential() {
+        let arena = Bump::new();
+        let arr = Value::array_with_capacity(&arena, 600, ArrayFlags::empty());
+        for i in 0..600 {
+            match i % 5 {
+                0 => {
+                    let obj = Value::object(&arena);
+                    obj.insert("id", Value::number(&arena, i as f64));
+                    obj.insert("price", Value::number(&arena, (i as f64) * 1.25));
+                    obj.insert("note", Value::string(&arena, "line1\n\"quoted\"\\end"));
+                    arr.push(obj);
+                }
+                1 => arr.push(Value::range(&arena, (i % 7) as isize, (i % 7 + 3) as isize)),
+                2 => {
+                    let nested = Value::array(&arena, ArrayFlags::empty());
+                    nested.push(Value::bool(i % 2 == 0));
+                    nested.push(Value::null_ref());
+                    nested.push(Value::number(&arena, f64::NAN));
+                    arr.push(nested);
+                }
+                3 => arr.push(Value::number(&arena, -(i as f64) / 3.0)),
+                _ => arr.push(Value::string(&arena, "plain-ascii-string")),
+            }
+        }
+
+        let parallel = arr.serialize(false);
+
+        // Build sequential compact output directly via item-by-item write_json
+        let mut seq = Serializer::new(DumpFormatter, false);
+        seq.output.push(b'[');
+        for (i, item) in arr.members().enumerate() {
+            if i > 0 {
+                seq.output.push(b',');
+            }
+            seq.write_json(item).unwrap();
+        }
+        seq.output.push(b']');
+        let sequential = String::from_utf8(seq.output).unwrap();
+
+        assert_eq!(parallel, sequential);
+
+        // Strict mode (`fail_on_invalid_numbers = true`) must reject Infinity on >= 256-item arrays
+        let strict_arr = Value::array_with_capacity(&arena, 260, ArrayFlags::empty());
+        for i in 0..260 {
+            strict_arr.push(if i == 130 {
+                Value::number(&arena, f64::INFINITY)
+            } else {
+                Value::number(&arena, i as f64)
+            });
+        }
+        let strict = Serializer::new(DumpFormatter, true);
+        assert!(strict.serialize(strict_arr).is_err());
+
+        // Direct boundary checks for `parallel_serialize_workers`
+        assert_eq!(parallel_serialize_workers(0, false), 0);
+        assert_eq!(parallel_serialize_workers(255, false), 0);
+        assert_eq!(parallel_serialize_workers(256, true), 0);
+        assert_eq!(
+            parallel_serialize_workers(256, false),
+            crate::pool::worker_count(4)
+        );
     }
 }

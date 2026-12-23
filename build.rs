@@ -1,90 +1,76 @@
-use glob::glob;
 use std::env;
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write as _};
 use std::path::Path;
 
-fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    watch_test_dirs(Path::new("tests/testsuite"));
-    watch_test_dirs(Path::new("tests/customsuite"));
+fn main() -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "cargo:rerun-if-changed=build.rs")?;
 
-    let out_dir = env::var("OUT_DIR").unwrap();
+    let mut resources = Vec::new();
+    collect_test_resources(Path::new("tests/testsuite"), &mut resources, &mut stdout)?;
+    collect_test_resources(Path::new("tests/customsuite"), &mut resources, &mut stdout)?;
+
+    let out_dir = env::var_os("OUT_DIR")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "OUT_DIR is not set"))?;
     let dest_path = Path::new(&out_dir).join("generated_tests.rs");
-    let mut file = fs::File::create(dest_path).unwrap();
 
-    let resources = {
-        let mut r = get_test_resources("tests/testsuite/**/*.json");
-        r.extend(get_test_resources("tests/customsuite/**/*.json"));
-        r
-    };
-
+    let mut generated = String::with_capacity(resources.len() * 140);
     for resource in resources {
-        if resource.contains("/skip/") {
-            writeln!(
-                file,
-                r#"
-                #[test]
-                #[ignore]
-                fn test_{}() {{
-                    test_case(r"{}");
-                }}
-                "#,
-                sanitize_filename(&resource),
-                resource
-            )
-            .unwrap();
+        let ignored = if resource.contains("/skip/") {
+            "#[ignore]\n"
         } else {
-            writeln!(
-                file,
-                r#"
-                #[test]
-                fn test_{}() {{
-                    test_case(r"{}");
-                }}
-                "#,
-                sanitize_filename(&resource),
-                resource
-            )
-            .unwrap();
-        }
+            ""
+        };
+        let _ = write!(
+            generated,
+            "#[test]\n{ignored}fn test_{}() {{\n    test_case(r\"{resource}\");\n}}\n",
+            sanitize_filename(&resource),
+        );
     }
+
+    if fs::read_to_string(&dest_path).ok().as_deref() != Some(generated.as_str()) {
+        fs::write(&dest_path, generated)?;
+    }
+
+    Ok(())
 }
 
-fn watch_test_dirs(root: &Path) {
+fn collect_test_resources(
+    root: &Path,
+    resources: &mut Vec<String>,
+    stdout: &mut impl io::Write,
+) -> io::Result<()> {
     if !root.is_dir() {
-        return;
+        return Ok(());
     }
 
-    println!("cargo:rerun-if-changed={}", root.display());
+    writeln!(stdout, "cargo:rerun-if-changed={}", root.display())?;
 
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    let mut subdirs: Vec<_> = entries
+    let mut entries: Vec<_> = fs::read_dir(root)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir() && path.file_name() != Some(OsStr::new("datasets")))
         .collect();
-    subdirs.sort();
+    entries.sort();
 
-    for subdir in subdirs {
-        watch_test_dirs(&subdir);
+    for path in entries {
+        if path.is_dir() {
+            if path.file_name() != Some(OsStr::new("datasets")) {
+                collect_test_resources(&path, resources, stdout)?;
+            }
+        } else if path.extension() == Some(OsStr::new("json")) {
+            let normalized = path.to_string_lossy().replace('\\', "/");
+            resources.push(normalized);
+        }
     }
-}
 
-fn get_test_resources(pattern: &str) -> Vec<String> {
-    glob(pattern)
-        .expect("Failed to read glob pattern")
-        .filter_map(Result::ok)
-        .filter(|path| !path.to_string_lossy().contains("datasets")) // Exclude datasets folder
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect()
+    Ok(())
 }
 
 fn sanitize_filename(filename: &str) -> String {
-    let mut sanitized = String::new();
+    let mut sanitized = String::with_capacity(filename.len());
     let mut prev_was_underscore = false;
 
     for c in filename.chars() {

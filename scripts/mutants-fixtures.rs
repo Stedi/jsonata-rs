@@ -224,10 +224,23 @@ fn run_fixture(
 
     let mut eval_ctx = Context::new();
     for case in cases {
-        let timelimit = case
-            .get("timelimit")
-            .and_then(ValueRef::as_u64)
-            .map(Duration::from_millis);
+        let expected_code = case
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .or_else(|| case.get("code"))
+            .and_then(ValueRef::as_str);
+        let timelimit = case.get("timelimit").and_then(ValueRef::as_u64).map(|ms| {
+            let capped = if expected_code == Some("U1001")
+                && rel_str
+                    .replace('\\', "/")
+                    .ends_with("tail-recursion/case006.json")
+            {
+                ms.min(50)
+            } else {
+                ms
+            };
+            Duration::from_millis(capped)
+        });
         let depth = case
             .get("depth")
             .and_then(ValueRef::as_u64)

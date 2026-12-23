@@ -1,6 +1,6 @@
 use base64::Engine;
+use hashbrown::HashSet;
 use rand::RngExt;
-use std::collections::HashSet;
 use std::fmt;
 use uuid::Uuid;
 
@@ -974,10 +974,9 @@ pub fn fn_count<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args
-        .first()
-        .copied()
-        .unwrap_or_else(|| context.input.unwrap_wrapped());
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     let count = match arg {
         Value::Array(a, _) => a.len() as f64,
@@ -1494,17 +1493,28 @@ pub fn fn_distinct<'a>(
         return Ok(arr);
     }
 
-    let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::empty());
-    let mut set = HashSet::new();
-    for member in arr.members() {
-        if set.contains(member) {
-            continue;
+    let cap = arr.len().min(4096);
+    let mut out = BumpVec::with_capacity_in(cap, context.arena);
+    let mut set: HashSet<&'a Value<'a>> = HashSet::with_capacity(cap);
+    match arr {
+        Value::Array(items, _) => {
+            for &member in items.iter() {
+                if set.insert(member) {
+                    out.push(member);
+                }
+            }
         }
-        set.insert(member);
-        result.push(member);
+        Value::Range(_) => {
+            for member in arr.members() {
+                if set.insert(member) {
+                    out.push(member);
+                }
+            }
+        }
+        _ => unreachable!(),
     }
 
-    Ok(result)
+    Ok(Value::array_from(context.arena, out, ArrayFlags::empty()))
 }
 
 pub fn fn_join<'a>(
@@ -2673,28 +2683,8 @@ mod tests {
 
         assert_eq!(eval_with_range(&arena, "$count($r)", 1, 5).as_f64(), 5.0);
 
-        assert_eq!(
-            Expression::parse("$count()")
-                .unwrap()
-                .evaluate_json("[1, 2, 3]")
-                .unwrap()
-                .as_deref(),
-            Some("3")
-        );
-        assert_eq!(
-            Expression::parse("$count()")
-                .unwrap()
-                .evaluate_empty()
-                .unwrap()
-                .as_deref(),
-            Some("0")
-        );
-        assert!(matches!(
-            eval_err("$count(1, 2)", Some("{}")),
-            Error::T0410ArgumentNotValid(_, 2, _, _)
-        ));
-
         for expr in [
+            "$count()",
             "$max()",
             "$min()",
             "$merge()",
@@ -3326,5 +3316,73 @@ mod url_sift_clone_tests {
                 "{expr}"
             );
         }
+    }
+
+    #[test]
+    fn distinct_preserves_order_for_arrays_ranges_objects_and_large_sets() {
+        for (expr, input, expected) in [
+            (
+                "$distinct($)",
+                r#"[3, 1, 2, 1, "a", true, "a", null, false, true, null, 3]"#,
+                r#"[3,1,2,"a",true,null,false]"#,
+            ),
+            ("$distinct([-0, 0, 1])", "{}", "[0,1]"),
+            ("$distinct([1..5])", "{}", "[1,2,3,4,5]"),
+            ("$distinct([1..1])", "{}", "[1]"),
+            (
+                "$distinct($)",
+                r#"[{"a":1,"b":[2,3]},{"b":[2,3],"a":1},{"a":1,"b":[3,2]}]"#,
+                r#"[{"a":1,"b":[2,3]},{"a":1,"b":[3,2]}]"#,
+            ),
+        ] {
+            let out = Expression::parse(expr)
+                .unwrap()
+                .evaluate_json(input)
+                .unwrap()
+                .unwrap();
+            assert_eq!(out, expected, "for {expr}");
+        }
+
+        // Direct Value::Range input (not expanded by array constructor)
+        {
+            let arena = crate::Arena::new();
+            let ast = crate::parser::parse("$distinct($r)").unwrap();
+            let frame = Frame::new_in(&arena);
+            frame.bind("r", Value::range(&arena, 1, 5));
+            let eval = Evaluator::new(&arena, Value::undefined(), None, None);
+            let out = eval.evaluate(&ast, Value::undefined(), &frame).unwrap();
+            assert_eq!(out.serialize(false), "[1,2,3,4,5]");
+        }
+
+        // > 4096 unique items with interleaved duplicates must preserve exact order
+        let unique_count = 5000usize;
+        let mut items = Vec::with_capacity(unique_count * 2);
+        for i in 0..unique_count {
+            items.push(format!("\"k{i}\""));
+        }
+        for i in (0..unique_count).step_by(2) {
+            items.push(format!("\"k{i}\""));
+        }
+        let input = format!("[{}]", items.join(","));
+        let mut ctx = crate::Context::new();
+        let parsed = Expression::parse("$distinct($)").unwrap();
+        let out = ctx.evaluate_json(&parsed, &input).unwrap();
+        assert_eq!(out.len(), unique_count);
+        assert_eq!(
+            out.get_index(0).and_then(crate::ValueRef::as_str),
+            Some("k0")
+        );
+        assert_eq!(
+            out.get_index(4095).and_then(crate::ValueRef::as_str),
+            Some("k4095")
+        );
+        assert_eq!(
+            out.get_index(4096).and_then(crate::ValueRef::as_str),
+            Some("k4096")
+        );
+        assert_eq!(
+            out.get_index(4999).and_then(crate::ValueRef::as_str),
+            Some("k4999")
+        );
     }
 }
