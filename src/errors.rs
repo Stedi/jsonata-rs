@@ -1,7 +1,7 @@
 use std::{char, error, fmt};
 
 use crate::evaluator::value::serialize::serialize_wtf8_json;
-use crate::Wtf8Buf;
+use crate::wtf8::Wtf8Buf;
 
 /// User-facing error codes and messages. These codes are defined in the Javascript implementation here:
 /// <https://github.com/jsonata-js/jsonata/blob/9e6b8e6d081e34fbd72fe24ccd703afa9248fec5/src/jsonata.js#L1941>
@@ -122,8 +122,9 @@ pub enum Error {
     // Features of JSONata this implementation does not support
     U2000PartialApplicationUnsupported(usize),
 
-    // Input parsing errors
+    // Input parsing and binding errors
     InvalidJson(String),
+    InvalidBinding(String),
 }
 
 impl error::Error for Error {}
@@ -257,8 +258,9 @@ impl Error {
 
             Error::U2000PartialApplicationUnsupported(..) => "U2000",
 
-            // Input parsing errors
+            // Input parsing and binding errors
             Error::InvalidJson(..) => "InvalidJson",
+            Error::InvalidBinding(..) => "InvalidBinding",
         }
     }
 
@@ -656,14 +658,18 @@ impl Error {
                 write!(f, "Partial function application is not supported"),
             Self::InvalidJson(ref msg) =>
                 write!(f, "Invalid JSON input: {msg}"),
+            Self::InvalidBinding(ref msg) =>
+                write!(f, "Invalid binding value: {msg}"),
         }
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::InvalidJson(ref msg) = *self {
-            return write!(f, "Invalid JSON input: {msg}");
+        match *self {
+            Self::InvalidJson(ref msg) => return write!(f, "Invalid JSON input: {msg}"),
+            Self::InvalidBinding(ref msg) => return write!(f, "Invalid binding value: {msg}"),
+            _ => {}
         }
 
         write!(f, "{} @ ", self.code())?;
@@ -676,17 +682,14 @@ impl fmt::Display for Error {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
     use super::Error;
-    use crate::JsonAta;
+    use crate::Expression;
 
     #[test]
     fn error_accessors_cover_location_token_message_index_function_and_value() {
-        let arena = Bump::new();
         let eval_err = |expr: &str| {
-            JsonAta::new(expr, &arena)
-                .and_then(|e| e.evaluate(None, None))
+            Expression::parse(expr)
+                .and_then(|e| e.evaluate_empty())
                 .unwrap_err()
         };
 

@@ -60,7 +60,7 @@ if command -v rustup >/dev/null; then
     toolchain=$(dirname "$(rustup which cargo)")
     export PATH="$toolchain:$PATH"
 fi
-export CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=none
+export CARGO_PROFILE_TEST_OPT_LEVEL=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_STRIP=none
 export CARGO_PROFILE_TEST_CODEGEN_UNITS=16
 export RUST_TEST_THREADS=1
 export JSONATA_TESTS_DIR="$PWD/tests"

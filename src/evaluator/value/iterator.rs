@@ -1,7 +1,8 @@
 use std::iter::Iterator;
 use std::slice;
 
-use super::{Range, Value};
+use super::object::ObjectIter;
+use super::{Range, Value, ValueRef};
 
 #[derive(Debug)]
 enum MemberIterKind<'a> {
@@ -13,7 +14,7 @@ enum MemberIterKind<'a> {
 }
 
 #[derive(Debug)]
-pub struct MemberIterator<'a> {
+pub(crate) struct MemberIterator<'a> {
     kind: MemberIterKind<'a>,
 }
 
@@ -66,6 +67,93 @@ impl<'a> DoubleEndedIterator for MemberIterator<'a> {
 }
 
 impl ExactSizeIterator for MemberIterator<'_> {}
+
+/// Iterator over the elements of a JSONata array or range [`ValueRef`].
+///
+/// For non-array values, this iterator is empty.
+#[derive(Debug)]
+pub struct ValueMembers<'a>(Option<MemberIterator<'a>>);
+
+impl<'a> ValueMembers<'a> {
+    pub(crate) fn new(value: &'a Value<'a>) -> Self {
+        match value {
+            Value::Array(..) | Value::Range(..) => Self(Some(MemberIterator::new(value))),
+            _ => Self(None),
+        }
+    }
+}
+
+impl<'a> Iterator for ValueMembers<'a> {
+    type Item = ValueRef<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.as_mut().and_then(Iterator::next).map(ValueRef)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.as_ref().map_or((0, Some(0)), Iterator::size_hint)
+    }
+}
+
+impl DoubleEndedIterator for ValueMembers<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0
+            .as_mut()
+            .and_then(DoubleEndedIterator::next_back)
+            .map(ValueRef)
+    }
+}
+
+impl ExactSizeIterator for ValueMembers<'_> {
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, ExactSizeIterator::len)
+    }
+}
+
+/// Iterator over the key-value entries of a JSONata object [`ValueRef`] in insertion order.
+///
+/// For non-object values, this iterator is empty.
+#[derive(Debug)]
+pub struct ValueEntries<'a>(Option<ObjectIter<'a, 'a>>);
+
+impl<'a> ValueEntries<'a> {
+    pub(crate) fn new(value: &'a Value<'a>) -> Self {
+        match value {
+            Value::Object(map) => Self(Some(map.iter())),
+            _ => Self(None),
+        }
+    }
+}
+
+impl<'a> Iterator for ValueEntries<'a> {
+    type Item = (&'a str, ValueRef<'a>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0
+            .as_mut()
+            .and_then(Iterator::next)
+            .map(|(k, &v)| (k, ValueRef(v)))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.as_ref().map_or((0, Some(0)), Iterator::size_hint)
+    }
+}
+
+impl DoubleEndedIterator for ValueEntries<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0
+            .as_mut()
+            .and_then(DoubleEndedIterator::next_back)
+            .map(|(k, &v)| (k, ValueRef(v)))
+    }
+}
+
+impl ExactSizeIterator for ValueEntries<'_> {
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, ExactSizeIterator::len)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -128,12 +216,12 @@ mod tests {
     #[test]
     fn empty_and_single_element_arrays() {
         let arena = Bump::new();
-        let empty = Value::array(&arena, crate::ArrayFlags::empty());
+        let empty = Value::array(&arena, super::super::ArrayFlags::empty());
         let mut iter = MemberIterator::new(empty);
         assert!(iter.next().is_none());
         assert!(iter.next_back().is_none());
 
-        let single = Value::array(&arena, crate::ArrayFlags::empty());
+        let single = Value::array(&arena, super::super::ArrayFlags::empty());
         single.push(Value::number(&arena, 7.0));
         let mut iter = MemberIterator::new(single);
         assert_eq!(*iter.next().unwrap(), 7_isize);
@@ -225,7 +313,7 @@ mod tests {
                 Step::Next => iter.next(),
                 Step::NextBack => iter.next_back(),
             };
-            got.map(Value::as_isize)
+            got.map(|v| v.as_f64() as isize)
         }
 
         fn check_mode(mode: Mode) {

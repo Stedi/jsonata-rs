@@ -1,9 +1,8 @@
-use bumpalo::Bump;
-use jsonata_rs::{Error, JsonAta, Result};
+use jsonata_rs::{Context, Error, Expression, Result};
 
 #[test]
 fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
-    let arena = Bump::new();
+    let mut ctx = Context::new();
     for (expr, index) in [
         ("$pad('x', 3, 5)", 3),
         ("$pad('long', 1, false)", 3),
@@ -25,7 +24,8 @@ fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
         ("$split(missing, ',', false)", 3),
         ("$each()", 1),
     ] {
-        let result = JsonAta::new(expr, &arena)?.evaluate(Some("\"abc\""), None);
+        let parsed = Expression::parse(expr)?;
+        let result = ctx.evaluate_json(&parsed, "\"abc\"");
         assert!(
             matches!(result, Err(Error::T0410ArgumentNotValid(_, actual, _, _)) if actual == index),
             "{expr} expected T0410 at argument {index}, got {result:?}"
@@ -36,7 +36,7 @@ fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
 
 #[test]
 fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
-    let arena = Bump::new();
+    let mut ctx = Context::new();
     for (expr, code) in [
         ("$replace('a', 'b', -0.5)", "D3011"),
         ("$split(',', -1)", "D3020"),
@@ -53,15 +53,16 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
         ("$replace('abc', /b/, |$|{'x':1}|)", "D3012"),
         ("$replace('abc', /b/, |$|1|)", "T2011"),
     ] {
-        let result = JsonAta::new(expr, &arena)?.evaluate(Some("\"abc\""), None);
+        let parsed = Expression::parse(expr)?;
+        let result = ctx.evaluate_json(&parsed, "\"abc\"");
         assert!(
             matches!(&result, Err(e) if e.code() == code),
             "{expr}: {result:?}"
         );
     }
 
-    let formatted = JsonAta::new("$replace('abc', /b/, $string)", &arena)?.evaluate(None, None)?;
-    let formatted = formatted.as_str();
+    let formatted = ctx.evaluate_empty(&Expression::parse("$replace('abc', /b/, $string)")?)?;
+    let formatted = formatted.as_str().expect("expected string result");
     assert!(
         formatted.starts_with("a{") && formatted.ends_with("}c"),
         "expected object JSON inside replacement, got {formatted:?}"
@@ -71,7 +72,7 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
 
 #[test]
 fn incompatible_context_is_distinct_from_invalid_arguments() -> Result<()> {
-    let arena = Bump::new();
+    let mut ctx = Context::new();
     for expr in [
         "$length()",
         "$trim()",
@@ -80,7 +81,8 @@ fn incompatible_context_is_distinct_from_invalid_arguments() -> Result<()> {
         "$contains('a')",
         "$match(/a/)",
     ] {
-        let result = JsonAta::new(expr, &arena)?.evaluate(Some("42"), None);
+        let parsed = Expression::parse(expr)?;
+        let result = ctx.evaluate_json(&parsed, "42");
         assert!(
             matches!(result, Err(Error::T0411IncompatibleContext(_, 1, _))),
             "{expr}: {result:?}"

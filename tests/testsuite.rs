@@ -1,11 +1,11 @@
 #![cfg(test)]
 
-use bumpalo::Bump;
-use jsonata_rs::{ArrayFlags, Error, JsonAta, Value};
+use jsonata_rs::{Context, Error, Expression, ValueRef};
 use std::collections::HashMap;
 use std::fs;
 use std::path;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
 
@@ -22,74 +22,97 @@ fn load_dataset(subdir: &str, name: &str) -> String {
     content
 }
 
-fn assert_error(case: &Value<'_>, error: &Error, expr: &str) {
-    let expected_code = if case["error"]["code"].is_undefined() {
-        &case["code"]
-    } else {
-        &case["error"]["code"]
-    };
+fn assert_error(case: ValueRef<'_>, error: &Error, expr: &str) {
+    let expected_code = case
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .or_else(|| case.get("code"))
+        .and_then(ValueRef::as_str);
     assert_eq!(
-        *expected_code,
-        error.code(),
+        expected_code,
+        Some(error.code()),
         "Unexpected error code for {expr}: {error}"
     );
 
-    if !case["token"].is_undefined() {
+    if let Some(token) = case.get("token") {
         assert_eq!(
-            Some(case["token"].as_str().as_ref()),
+            Some(token.as_str_lossy().expect("token must be string").as_ref()),
             error.token(),
             "Unexpected error token for {expr}: {error:?}"
         );
     }
 
-    if case["error"].is_object() {
-        for (key, expected) in case["error"].entries() {
-            match key.as_str() {
+    if let Some(err_obj) = case.get("error").filter(|e| e.is_object()) {
+        for (key, expected) in err_obj.entries() {
+            match key {
                 "code" => {
                     assert_eq!(
-                        expected.as_str().as_ref(),
-                        error.code(),
+                        expected.as_str(),
+                        Some(error.code()),
                         "Unexpected error.code for {expr}: {error:?}"
                     );
                 }
                 "token" => {
                     assert_eq!(
-                        Some(expected.as_str().as_ref()),
+                        Some(
+                            expected
+                                .as_str_lossy()
+                                .expect("error.token must be string")
+                                .as_ref()
+                        ),
                         error.token(),
                         "Unexpected error.token for {expr}: {error:?}"
                     );
                 }
                 "position" => {
                     assert_eq!(
-                        Some(expected.as_usize()),
+                        Some(
+                            usize::try_from(
+                                expected.as_u64().expect("error.position must be integer")
+                            )
+                            .expect("error.position must fit in usize")
+                        ),
                         error.position(),
                         "Unexpected error.position for {expr}: {error:?}"
                     );
                 }
                 "message" => {
                     assert_eq!(
-                        expected.as_str().as_ref(),
+                        expected
+                            .as_str_lossy()
+                            .expect("error.message must be string")
+                            .as_ref(),
                         error.message(),
                         "Unexpected error.message for {expr}: {error:?}"
                     );
                 }
                 "index" => {
                     assert_eq!(
-                        Some(expected.as_usize()),
+                        Some(
+                            usize::try_from(
+                                expected.as_u64().expect("error.index must be integer")
+                            )
+                            .expect("error.index must fit in usize")
+                        ),
                         error.index(),
                         "Unexpected error.index for {expr}: {error:?}"
                     );
                 }
                 "functionName" => {
                     assert_eq!(
-                        Some(expected.as_str().as_ref()),
+                        Some(
+                            expected
+                                .as_str_lossy()
+                                .expect("error.functionName must be string")
+                                .as_ref()
+                        ),
                         error.function_name(),
                         "Unexpected error.functionName for {expr}: {error:?}"
                     );
                 }
                 "value" => {
                     assert_eq!(
-                        Some(expected.serialize(false)),
+                        expected.to_json(),
                         error.value_json(),
                         "Unexpected error.value for {expr}: {error:?}"
                     );
@@ -103,99 +126,85 @@ fn assert_error(case: &Value<'_>, error: &Error, expr: &str) {
 }
 
 fn test_case(resource: &str) {
-    let arena = Bump::new();
-    let test_jsonata = JsonAta::new(
-        &fs::read_to_string(path::Path::new(resource)).unwrap(),
-        &arena,
-    )
-    .unwrap();
-    let test = test_jsonata.evaluate(None, None).unwrap();
-    let test = Value::wrap_in_array_if_needed(&arena, test, ArrayFlags::empty());
+    let mut fixture_ctx = Context::new();
+    let fixture_expr =
+        Expression::parse(&fs::read_to_string(path::Path::new(resource)).unwrap()).unwrap();
+    let test = fixture_ctx.evaluate_empty(&fixture_expr).unwrap();
+    let cases: Vec<ValueRef<'_>> = if test.is_array() {
+        test.members().collect()
+    } else {
+        vec![test]
+    };
 
-    for case in test.members() {
-        let expected_code = if case["error"]["code"].is_undefined() {
-            &case["code"]
-        } else {
-            &case["error"]["code"]
-        };
+    let mut eval_ctx = Context::new();
+    for case in cases {
+        let timelimit = case
+            .get("timelimit")
+            .and_then(ValueRef::as_u64)
+            .map(Duration::from_millis);
+        let depth = case
+            .get("depth")
+            .and_then(ValueRef::as_u64)
+            .and_then(|n| usize::try_from(n).ok());
 
-        let timelimit = &case["timelimit"];
-        let timelimit = if timelimit.is_integer() {
-            Some(timelimit.as_usize())
-        } else {
-            None
-        };
-
-        let depth = &case["depth"];
-        let depth = if depth.is_integer() {
-            Some(depth.as_usize())
-        } else {
-            None
-        };
-
-        let expr = &case["expr"];
-        let expr_file = &case["expr-file"];
-
-        let expr = if let Value::String(s) = expr {
-            s.to_escaped_utf8().into_owned()
-        } else if expr_file.is_string() {
-            fs::read_to_string(
-                path::Path::new(resource)
-                    .parent()
-                    .unwrap()
-                    .join(expr_file.as_str().to_string()),
-            )
-            .unwrap()
+        let expr = if let Some(expr) = case.get("expr").and_then(ValueRef::as_wtf8) {
+            expr.to_escaped_utf8().into_owned()
+        } else if let Some(expr_file) = case.get("expr-file").and_then(ValueRef::as_str) {
+            fs::read_to_string(path::Path::new(resource).parent().unwrap().join(expr_file)).unwrap()
         } else {
             panic!("No expression")
         };
 
-        let data = &case["data"];
-        let dataset = &case["dataset"];
-
-        let data = if dataset.is_string() {
+        let data = if let Some(dataset) = case.get("dataset").and_then(ValueRef::as_str) {
             let subdir = if resource.contains("customsuite") {
                 "customsuite"
             } else {
                 "testsuite"
             };
-            load_dataset(subdir, &dataset.as_str())
-        } else if data.is_undefined() {
-            String::new()
+            load_dataset(subdir, dataset)
         } else {
-            data.serialize(false)
+            case.get("data")
+                .and_then(ValueRef::to_json)
+                .unwrap_or_default()
         };
 
-        let jsonata = JsonAta::new(&expr, &arena);
+        let expected_code = case
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .or_else(|| case.get("code"))
+            .and_then(ValueRef::as_str);
 
-        match jsonata {
-            Ok(jsonata) => {
-                if case["bindings"].is_object() {
-                    for (key, value) in case["bindings"].entries() {
-                        jsonata.assign_var(key, value);
+        match Expression::parse(&expr) {
+            Ok(expression) => {
+                eval_ctx.clear();
+                eval_ctx.set_max_depth(depth).set_time_limit(timelimit);
+                if let Some(bindings) = case.get("bindings").filter(|b| b.is_object()) {
+                    for (key, value) in bindings.entries() {
+                        eval_ctx.bind(key, value);
                     }
                 }
 
-                let data = if data.is_empty() {
-                    None
+                let result = if data.is_empty() {
+                    eval_ctx.evaluate_empty(&expression)
                 } else {
-                    Some(data.as_str())
+                    eval_ctx.evaluate_json(&expression, &data)
                 };
-
-                let result = jsonata.evaluate_timeboxed(data, depth, timelimit);
 
                 match result {
                     Ok(result) => {
                         // A case that expects an error must not pass by evaluating to undefined.
                         assert!(
-                            expected_code.is_undefined(),
-                            "Expected error {expected_code} for {expr}, got {result:?}",
+                            expected_code.is_none(),
+                            "Expected error {expected_code:?} for {expr}, got {result:?}",
                         );
-                        let expected_result = &case["result"];
 
-                        if case["undefinedResult"] == true {
-                            assert!(result.is_undefined());
-                        } else if case["unordered"] == true {
+                        if case.get("undefinedResult").and_then(ValueRef::as_bool) == Some(true) {
+                            assert!(
+                                result.is_undefined(),
+                                "Expected undefined for {expr}, got {result:?}"
+                            );
+                        } else if case.get("unordered").and_then(ValueRef::as_bool) == Some(true) {
+                            let expected_result = case.get("result").expect("missing result");
                             assert!(expected_result.is_array());
                             assert!(result.is_array());
                             let mut unmatched: Vec<_> = result.members().collect();
@@ -207,19 +216,25 @@ fn test_case(resource: &str) {
                                     .expect("Missing expected array member");
                                 unmatched.swap_remove(index);
                             }
-                        } else if case["result_re"].is_string() {
+                        } else if let Some(pattern) =
+                            case.get("result_re").and_then(ValueRef::as_str)
+                        {
                             // Ability to define a regular expression to match the result. This strategy is useful
                             // to validate the result of an expression that's not deterministic (like the $millis() function).
-                            let regex_pattern =
-                                regress::Regex::with_flags(case["result_re"].as_str().as_ref(), "")
-                                    .expect("Should have a valid regex expression");
-
+                            let regex_pattern = regress::Regex::with_flags(pattern, "")
+                                .expect("Should have a valid regex expression");
+                            let text = result.as_str().expect("Expected string result");
                             assert!(
-                                regex_pattern.find(&result.as_str()).is_some(),
+                                regex_pattern.find(text).is_some(),
                                 "Value: {result:?}, did not match expected result_re",
                             );
+                        } else if let Some(expected_result) = case.get("result") {
+                            assert_eq!(expected_result, result, "Mismatch for {expr}");
                         } else {
-                            assert_eq!(expected_result, result, "Unexpected result for {expr}");
+                            assert!(
+                                result.is_undefined(),
+                                "Expected undefined for {expr}, got {result:?}"
+                            );
                         }
                     }
                     Err(error) => {
