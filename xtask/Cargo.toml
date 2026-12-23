@@ -10,7 +10,7 @@ indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
-walkdir = "2"
+walkdir = "3"
 
 [dev-dependencies]
 tempfile = "3"
