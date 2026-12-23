@@ -228,33 +228,65 @@ impl From<i32> for Binding {
     }
 }
 
-impl From<i64> for Binding {
-    fn from(value: i64) -> Self {
-        Self(BoundValue::Number(value as f64))
-    }
-}
-
-impl From<isize> for Binding {
-    fn from(value: isize) -> Self {
-        Self(BoundValue::Number(value as f64))
-    }
-}
-
 impl From<u32> for Binding {
     fn from(value: u32) -> Self {
         Self(BoundValue::Number(f64::from(value)))
     }
 }
 
-impl From<u64> for Binding {
-    fn from(value: u64) -> Self {
-        Self(BoundValue::Number(value as f64))
+impl TryFrom<i64> for Binding {
+    type Error = Error;
+
+    /// Converts `value` into a [`Binding`] if it can round-trip exactly through `f64`
+    /// and [`ValueRef::as_i64`]. Cast explicitly (`value as f64`) when rounding is acceptable.
+    fn try_from(value: i64) -> Result<Self> {
+        const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+        let n = value as f64;
+        if n < TWO_POW_63 && (n as i64) == value {
+            Ok(Self(BoundValue::Number(n)))
+        } else {
+            Err(Error::InvalidBinding(format!(
+                "integer {value} cannot round-trip through f64"
+            )))
+        }
     }
 }
 
-impl From<usize> for Binding {
-    fn from(value: usize) -> Self {
-        Self(BoundValue::Number(value as f64))
+impl TryFrom<isize> for Binding {
+    type Error = Error;
+
+    /// Converts `value` into a [`Binding`] if it can round-trip exactly through `f64`.
+    /// Cast explicitly (`value as f64`) when rounding is acceptable.
+    fn try_from(value: isize) -> Result<Self> {
+        Self::try_from(value as i64)
+    }
+}
+
+impl TryFrom<u64> for Binding {
+    type Error = Error;
+
+    /// Converts `value` into a [`Binding`] if it can round-trip exactly through `f64`
+    /// and [`ValueRef::as_u64`]. Cast explicitly (`value as f64`) when rounding is acceptable.
+    fn try_from(value: u64) -> Result<Self> {
+        const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+        let n = value as f64;
+        if n < TWO_POW_64 && (n as u64) == value {
+            Ok(Self(BoundValue::Number(n)))
+        } else {
+            Err(Error::InvalidBinding(format!(
+                "integer {value} cannot round-trip through f64"
+            )))
+        }
+    }
+}
+
+impl TryFrom<usize> for Binding {
+    type Error = Error;
+
+    /// Converts `value` into a [`Binding`] if it can round-trip exactly through `f64`.
+    /// Cast explicitly (`value as f64`) when rounding is acceptable.
+    fn try_from(value: usize) -> Result<Self> {
+        Self::try_from(value as u64)
     }
 }
 
@@ -368,8 +400,10 @@ impl Context {
 
     /// Binds a value to variable `$name` for subsequent evaluations.
     ///
-    /// Accepts Rust primitives (`bool`, integers, `f64`, `&str`, `String`), WTF-8 strings,
-    /// [`ValueRef`] handles, and [`Binding::null`] / [`Binding::undefined`].
+    /// Accepts lossless Rust primitives (`bool`, `i32`, `u32`, `f64`, `&str`, `String`),
+    /// WTF-8 strings, [`ValueRef`] handles, and [`Binding::null`] / [`Binding::undefined`].
+    /// Wide integers (`i64`, `u64`, `isize`, `usize`) use checked [`Binding::try_from`]
+    /// so values that cannot round-trip through `f64` are rejected unless explicitly cast.
     /// A [`ValueRef`] is copied, preserving sequences and replacing any
     /// functions (including nested ones) with undefined.
     pub fn bind(&mut self, name: impl Into<String>, value: impl Into<Binding>) -> &mut Self {
@@ -924,10 +958,11 @@ mod tests {
         assert_eq!(out.to_json().as_deref(), Some(r#"[20,6,true,null,"hi",2]"#));
 
         // Invalid JSON is rejected immediately by bind_json.
-        assert!(matches!(
-            ctx2.bind_json("bad", "not json"),
-            Err(Error::InvalidJson(_))
-        ));
+        let invalid_json_err = ctx2.bind_json("bad", "not json").unwrap_err();
+        assert!(matches!(invalid_json_err, Error::InvalidJson(_)));
+        assert!(invalid_json_err
+            .to_string()
+            .starts_with("Invalid JSON input:"));
 
         // Non-JSON ValueRef (function) binds safely as undefined.
         let fn_expr = Expression::parse("function($x){$x}")?;
@@ -962,11 +997,11 @@ mod tests {
             .bind("bool_t", true)
             .bind("bool_f", false)
             .bind("i32_v", -32_i32)
-            .bind("i64_v", -64_i64)
-            .bind("isize_v", -15_isize)
+            .bind("i64_v", Binding::try_from(-64_i64)?)
+            .bind("isize_v", Binding::try_from(-15_isize)?)
             .bind("u32_v", 32_u32)
-            .bind("u64_v", 64_u64)
-            .bind("usize_v", 15_usize)
+            .bind("u64_v", Binding::try_from(64_u64)?)
+            .bind("usize_v", Binding::try_from(15_usize)?)
             .bind("f64_v", 2.5_f64)
             .bind("str_v", "hello")
             .bind("string_v", String::from("world"))
@@ -988,6 +1023,100 @@ mod tests {
         // WTF-8 bindings preserve lone surrogates and merge adjacent lead + trail surrogates.
         let merged = ctx.evaluate_empty(&Expression::parse("$wtf8_buf & $wtf8_slice")?)?;
         assert_eq!(merged.as_str(), Some("\u{10000}"));
+
+        // Checked wide integer bindings accept exact round-trip values and reject lossy ones.
+        let exact_u64 = 9_007_199_254_740_992_u64;
+        let max_exact_u64 = 18_446_744_073_709_549_568_u64; // 2^64 - 2048
+        let max_exact_i64 = 9_223_372_036_854_774_784_i64; // 2^63 - 1024
+        ctx.bind("exact_u64", Binding::try_from(exact_u64)?)
+            .bind("max_exact_u64", Binding::try_from(max_exact_u64)?)
+            .bind("min_i64", Binding::try_from(i64::MIN)?)
+            .bind("max_exact_i64", Binding::try_from(max_exact_i64)?);
+        assert_eq!(
+            ctx.evaluate_empty(&Expression::parse("$exact_u64")?)?
+                .as_u64(),
+            Some(exact_u64)
+        );
+        assert_eq!(
+            ctx.evaluate_empty(&Expression::parse("$max_exact_u64")?)?
+                .as_u64(),
+            Some(max_exact_u64)
+        );
+        assert_eq!(
+            ctx.evaluate_empty(&Expression::parse("$min_i64")?)?
+                .as_i64(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            ctx.evaluate_empty(&Expression::parse("$max_exact_i64")?)?
+                .as_i64(),
+            Some(max_exact_i64)
+        );
+
+        let err_u64 = Binding::try_from(9_007_199_254_740_993_u64).unwrap_err();
+        assert_eq!(err_u64.code(), "InvalidBinding");
+        assert!(err_u64.message().contains("9007199254740993"));
+        assert!(err_u64.to_string().starts_with("Invalid binding value:"));
+        assert!(matches!(
+            Binding::try_from(u64::MAX),
+            Err(Error::InvalidBinding(_))
+        ));
+        assert!(matches!(
+            Binding::try_from(9_007_199_254_740_993_i64),
+            Err(Error::InvalidBinding(_))
+        ));
+        assert!(matches!(
+            Binding::try_from(-9_007_199_254_740_993_i64),
+            Err(Error::InvalidBinding(_))
+        ));
+        assert!(matches!(
+            Binding::try_from(i64::MIN + 1),
+            Err(Error::InvalidBinding(_))
+        ));
+        assert!(matches!(
+            Binding::try_from(i64::MAX),
+            Err(Error::InvalidBinding(_))
+        ));
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(matches!(
+                Binding::try_from(9_007_199_254_740_993_usize),
+                Err(Error::InvalidBinding(_))
+            ));
+            assert!(matches!(
+                Binding::try_from(usize::MAX),
+                Err(Error::InvalidBinding(_))
+            ));
+            assert!(matches!(
+                Binding::try_from(9_007_199_254_740_993_isize),
+                Err(Error::InvalidBinding(_))
+            ));
+            assert!(matches!(
+                Binding::try_from(isize::MAX),
+                Err(Error::InvalidBinding(_))
+            ));
+        }
+
+        // Complete lone surrogates sliced from a WTF-8 buffer still work in both bindings
+        // and custom FunctionContext::string_wtf8, while splitting a code point returns None.
+        let mut with_surrogate = Wtf8Buf::from("a");
+        with_surrogate.push_code_point(wtf8::CodePoint::from_u16(0xD800));
+        with_surrogate.push_str("b");
+        let lone_slice = with_surrogate.as_wtf8().slice(1..4).unwrap();
+        assert!(Wtf8Slice::from_str("é").slice(0..1).is_none());
+
+        let mut sctx = Context::new();
+        sctx.bind("surr", lone_slice)
+            .register_function("mk_surr", 0, move |f, _| {
+                Ok(f.string_wtf8(with_surrogate.as_wtf8().slice(1..4).unwrap()))
+            });
+        let bound_val = sctx.evaluate_empty(&Expression::parse("$surr")?)?;
+        assert_eq!(bound_val.to_json().as_deref(), Some("\"\\ud800\""));
+        let mut streamed = Vec::new();
+        assert!(bound_val.write_json(&mut streamed).unwrap());
+        assert_eq!(streamed, br#""\ud800""#);
+        let fn_val = sctx.evaluate_empty(&Expression::parse("$mk_surr()")?)?;
+        assert_eq!(fn_val.to_json().as_deref(), Some("\"\\ud800\""));
         Ok(())
     }
 

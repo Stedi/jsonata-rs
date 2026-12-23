@@ -23,13 +23,43 @@ use crate::{Arena, Error, Result};
 type EvalResult<T> = std::result::Result<T, Box<Error>>;
 
 #[cfg(not(target_arch = "wasm32"))]
-const DESCENDANTS_PARALLEL_THRESHOLD: usize = 1024;
+const DESCENDANTS_PARALLEL_THRESHOLD: usize = 16_384;
 #[cfg(not(target_arch = "wasm32"))]
 const DESCENDANTS_MAX_WORKERS: usize = 16;
 #[cfg(not(target_arch = "wasm32"))]
 const FILTER_PARALLEL_THRESHOLD: usize = 16_384;
 #[cfg(not(target_arch = "wasm32"))]
 const FILTER_MAX_WORKERS: usize = 16;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn shallow_item_work(item: &Value<'_>) -> usize {
+    match item {
+        Value::Array(sub, _) => sub.len().max(1),
+        Value::Object(obj) => {
+            let mut work = 1usize;
+            for (_, &child) in obj.iter() {
+                if let Value::Array(sub, _) = child {
+                    work = work.saturating_add(sub.len());
+                }
+            }
+            work
+        }
+        _ => 1,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn descendants_work_estimate(items: &[&Value<'_>]) -> usize {
+    let len = items.len();
+    if len < 16 {
+        return len;
+    }
+    let sample = items
+        .first()
+        .map_or(1, |v| shallow_item_work(v))
+        .max(items.get(len / 2).map_or(1, |v| shallow_item_work(v)));
+    len.saturating_mul(sample)
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn parallel_workers_for_threshold(
@@ -3658,7 +3688,7 @@ impl<'a> Evaluator<'a> {
             (out, has_array)
         }
 
-        let chunk_size = crate::pool::parallel_chunk_size(items.len(), workers, 16, 256);
+        let chunk_size = crate::pool::parallel_chunk_size(items.len(), workers, 1, 256);
         let num_chunks = items.len().div_ceil(chunk_size);
         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
         let read_slice = ReadOnlyValueSlice(items);
@@ -3824,9 +3854,9 @@ impl<'a> Evaluator<'a> {
                         #[cfg(not(target_arch = "wasm32"))]
                         if let Some(workers) = parallel_workers_for_threshold(
                             self.has_limits,
-                            items.len(),
+                            descendants_work_estimate(items),
                             self.parallel_threshold,
-                            DESCENDANTS_MAX_WORKERS,
+                            DESCENDANTS_MAX_WORKERS.min(items.len()),
                         ) {
                             let chunks = Evaluator::collect_descendants_lookup_parallel(
                                 items, self.field, workers,
@@ -5776,8 +5806,8 @@ mod tests {
         );
         assert_par_eq_seq(&evaluator, mixed_big, "fee");
 
-        // Large array exercising the real DESCENDANTS_PARALLEL_THRESHOLD (1024)
-        let count = 2_600usize;
+        // Large array exercising the real DESCENDANTS_PARALLEL_THRESHOLD (16_384)
+        let count = DESCENDANTS_PARALLEL_THRESHOLD;
         let large_arr = Value::array_with_capacity(&arena, count, ArrayFlags::empty());
         for i in 0..count {
             match i % 5 {
@@ -5826,6 +5856,61 @@ mod tests {
             usize::MAX,
         );
         assert_eq!(par_real.serialize(false), seq_real.serialize(false));
+
+        // Grouped nested arrays (e.g. 32 groups x 1,024 orders) parallelize in one pass over
+        // groups rather than spawning per inner array.
+        let groups = Value::array_with_capacity(&arena, 32, ArrayFlags::empty());
+        for g in 0..32 {
+            let orders = Value::array_with_capacity(&arena, 1_024, ArrayFlags::empty());
+            for o in 0..1_024 {
+                let order = Value::object(&arena);
+                order.insert("fee", Value::number(&arena, (g * 1_024 + o) as f64));
+                orders.push(order);
+            }
+            let group = Value::object(&arena);
+            group.insert("orders", orders);
+            groups.push(group);
+        }
+        let groups_ref: &Value<'_> = groups;
+        let groups_root = Value::object(&arena);
+        groups_root.insert("groups", groups_ref);
+        assert_eq!(
+            descendants_work_estimate(match groups_ref {
+                Value::Array(items, _) => items.as_slice(),
+                _ => unreachable!(),
+            }),
+            32 * 1_025
+        );
+        let par_groups = evaluator.evaluate_descendants_lookup(groups_root, "fee", true, false);
+        let seq_groups = evaluator.evaluate_descendants_lookup_with_threshold(
+            groups_root,
+            "fee",
+            true,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(par_groups.serialize(false), seq_groups.serialize(false));
+
+        // Direct boundary checks for `shallow_item_work` and `descendants_work_estimate`.
+        let empty_sub = Value::array(&arena, ArrayFlags::empty());
+        let two_sub = Value::array_with_capacity(&arena, 2, ArrayFlags::empty());
+        two_sub.push(Value::number(&arena, 1));
+        two_sub.push(Value::number(&arena, 2));
+        let obj_with_subs = Value::object(&arena);
+        obj_with_subs.insert("a", two_sub);
+        obj_with_subs.insert("b", Value::number(&arena, 3));
+        obj_with_subs.insert("c", two_sub);
+        assert_eq!(shallow_item_work(Value::number(&arena, 1)), 1);
+        assert_eq!(shallow_item_work(empty_sub), 1);
+        assert_eq!(shallow_item_work(two_sub), 2);
+        assert_eq!(shallow_item_work(obj_with_subs), 5);
+        let mut fifteen = vec![obj_with_subs as &Value<'_>; 15];
+        assert_eq!(descendants_work_estimate(&fifteen), 15);
+        fifteen.push(obj_with_subs);
+        assert_eq!(descendants_work_estimate(&fifteen), 16 * 5);
+        let mut mid_heavy = vec![Value::number(&arena, 1) as &Value<'_>; 16];
+        mid_heavy[8] = obj_with_subs;
+        assert_eq!(descendants_work_estimate(&mid_heavy), 16 * 5);
 
         let root_obj = Value::object(&arena);
         root_obj.insert("orders", large_arr);

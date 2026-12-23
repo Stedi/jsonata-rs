@@ -122,8 +122,9 @@ pub enum Error {
     // Features of JSONata this implementation does not support
     U2000PartialApplicationUnsupported(usize),
 
-    // Input parsing errors
+    // Input parsing and binding errors
     InvalidJson(String),
+    InvalidBinding(String),
 }
 
 impl error::Error for Error {}
@@ -257,8 +258,9 @@ impl Error {
 
             Error::U2000PartialApplicationUnsupported(..) => "U2000",
 
-            // Input parsing errors
+            // Input parsing and binding errors
             Error::InvalidJson(..) => "InvalidJson",
+            Error::InvalidBinding(..) => "InvalidBinding",
         }
     }
 
@@ -656,14 +658,18 @@ impl Error {
                 write!(f, "Partial function application is not supported"),
             Self::InvalidJson(ref msg) =>
                 write!(f, "Invalid JSON input: {msg}"),
+            Self::InvalidBinding(ref msg) =>
+                write!(f, "Invalid binding value: {msg}"),
         }
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Self::InvalidJson(ref msg) = *self {
-            return write!(f, "Invalid JSON input: {msg}");
+        match *self {
+            Self::InvalidJson(ref msg) => return write!(f, "Invalid JSON input: {msg}"),
+            Self::InvalidBinding(ref msg) => return write!(f, "Invalid binding value: {msg}"),
+            _ => {}
         }
 
         write!(f, "{} @ ", self.code())?;

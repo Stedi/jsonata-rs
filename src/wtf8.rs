@@ -212,7 +212,17 @@ impl<'a> Wtf8Slice<'a> {
         self.code_points().map(CodePoint::len_utf16).sum()
     }
 
+    pub fn is_code_point_boundary(&self, index: usize) -> bool {
+        if index == self.0.len() {
+            return true;
+        }
+        self.0.get(index).is_some_and(|&b| (b & 0xC0) != 0x80)
+    }
+
     pub fn slice(&self, range: Range<usize>) -> Option<Self> {
+        if !self.is_code_point_boundary(range.start) || !self.is_code_point_boundary(range.end) {
+            return None;
+        }
         self.0.get(range).map(Self)
     }
 
@@ -670,5 +680,26 @@ mod tests {
         let split_empty = slice.split_wtf8(Wtf8Slice::from_str(""), Some(6));
         assert_eq!(split_empty.len(), 6);
         assert_eq!(split_empty[5], needle.as_wtf8());
+
+        // `slice` rejects ranges splitting multi-byte UTF-8 or lone surrogates,
+        // while accepting complete code points (including complete 3-byte surrogates).
+        let e_acute = Wtf8Slice::from_str("é");
+        assert_eq!(e_acute.slice(0..0), Some(Wtf8Slice::from_str("")));
+        assert_eq!(e_acute.slice(0..2), Some(e_acute));
+        assert_eq!(e_acute.slice(2..2), Some(Wtf8Slice::from_str("")));
+        assert_eq!(e_acute.slice(0..1), None);
+        assert_eq!(e_acute.slice(1..2), None);
+        assert_eq!(e_acute.slice(Range { start: 2, end: 0 }), None);
+        assert_eq!(e_acute.slice(0..3), None);
+
+        // Surrogate at byte offsets 14..17 inside `slice` ("aé\u{0801}😀\u{10FFFF}\u{D800}b").
+        assert_eq!(slice.slice(14..17), Some(needle.as_wtf8()));
+        assert_eq!(slice.slice(14..15), None);
+        assert_eq!(slice.slice(14..16), None);
+        assert_eq!(slice.slice(15..17), None);
+        assert_eq!(slice.slice(16..17), None);
+        assert_eq!(slice.slice(6..10), Some(Wtf8Slice::from_str("😀")));
+        assert_eq!(slice.slice(6..9), None);
+        assert_eq!(slice.slice(7..10), None);
     }
 }

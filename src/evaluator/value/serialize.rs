@@ -256,6 +256,78 @@ impl<T: Formatter> Serializer<T> {
         Ok(())
     }
 
+    fn write_slice_streaming<W: Write>(
+        &mut self,
+        slice: &[u8],
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        for chunk in slice.chunks(STREAM_FLUSH_BYTES) {
+            self.flush_if_full(writer)?;
+            let take = chunk.len().min(STREAM_FLUSH_BYTES - self.output.len());
+            let (head, tail) = chunk.split_at(take);
+            self.output.extend_from_slice(head);
+            self.flush_if_full(writer)?;
+            self.output.extend_from_slice(tail);
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn write_wtf8_complex_streaming<W: Write>(
+        &mut self,
+        mut rest: &[u8],
+        mut next_special: usize,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        while let Some((clean, after)) = rest.split_at_checked(next_special) {
+            self.write_slice_streaming(clean, writer)?;
+            let Some((&ch, tail)) = after.split_first() else {
+                break;
+            };
+            if ch == 0xED {
+                if let Some(surrogate) = decode_surrogate_at(after, 0) {
+                    let _ = write!(self.output, "\\u{surrogate:04x}");
+                    rest = after.get(3..).unwrap_or(&[]);
+                } else {
+                    self.write_char(ch);
+                    rest = tail;
+                }
+            } else {
+                let escape = ESCAPED.get(usize::from(ch)).copied().unwrap_or(0);
+                self.write(&[b'\\', escape]);
+                if escape == b'u' {
+                    let _ = write!(self.output, "{ch:04x}");
+                }
+                rest = tail;
+            }
+            self.flush_if_full(writer)?;
+            match scan_json_escape_special(rest) {
+                Some(hit) => next_special = hit,
+                None => {
+                    self.write_slice_streaming(rest, writer)?;
+                    break;
+                }
+            }
+        }
+        self.write_char(b'"');
+        self.flush_if_full(writer)
+    }
+
+    fn write_wtf8_streaming<W: Write>(
+        &mut self,
+        bytes: &[u8],
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        self.write_char(b'"');
+        self.flush_if_full(writer)?;
+        if let Some(hit) = scan_json_escape_special(bytes) {
+            return self.write_wtf8_complex_streaming(bytes, hit, writer);
+        }
+        self.write_slice_streaming(bytes, writer)?;
+        self.write_char(b'"');
+        self.flush_if_full(writer)
+    }
+
     #[inline(always)]
     fn write(&mut self, slice: &[u8]) {
         self.output.extend_from_slice(slice);
@@ -434,10 +506,7 @@ impl<T: Formatter> Serializer<T> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn serialize_array_chunks_parallel<'a>(
-        items: &[&'a Value<'a>],
-        workers: usize,
-    ) -> Vec<Vec<u8>> {
+    fn write_array_compact_parallel<'a>(&mut self, items: &[&'a Value<'a>], workers: usize) {
         struct ReadOnlySlice<'s, 'a>(&'s [&'a Value<'a>]);
         // SAFETY: `Serializer::write_json` performs strictly read-only traversal over
         // `Value` (including `Value::Range` formatted directly via `start..=end`,
@@ -489,12 +558,6 @@ impl<T: Formatter> Serializer<T> {
                 parts.push(buf);
             }
         }
-        parts
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn write_array_compact_parallel<'a>(&mut self, items: &[&'a Value<'a>], workers: usize) {
-        let parts = Self::serialize_array_chunks_parallel(items, workers);
         let total_bytes: usize = parts.iter().map(Vec::len).sum();
         self.output.reserve(total_bytes);
         self.output.push(b'[');
@@ -518,7 +581,7 @@ impl<T: Formatter> Serializer<T> {
         if let Some((key, value)) = iter.next() {
             self.formatter.indent();
             self.formatter.new_line(&mut self.output);
-            self.write_string(key);
+            self.write_wtf8_streaming(key.as_bytes(), writer)?;
             self.formatter.write_min(&mut self.output, b": ", b':');
             self.write_json_streaming(value, writer)?;
             self.flush_if_full(writer)?;
@@ -530,7 +593,7 @@ impl<T: Formatter> Serializer<T> {
         for (key, value) in iter {
             self.write_char(b',');
             self.formatter.new_line(&mut self.output);
-            self.write_string(key);
+            self.write_wtf8_streaming(key.as_bytes(), writer)?;
             self.formatter.write_min(&mut self.output, b": ", b':');
             self.write_json_streaming(value, writer)?;
             self.flush_if_full(writer)?;
@@ -568,29 +631,6 @@ impl<T: Formatter> Serializer<T> {
             return Ok(());
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
-        if T::IS_COMPACT {
-            if let Value::Array(items, _) = array {
-                let workers = parallel_serialize_workers(items.len(), self.fail_on_invalid_numbers);
-                if workers >= 2 {
-                    let parts = Self::serialize_array_chunks_parallel(items.as_slice(), workers);
-                    if !self.output.is_empty() {
-                        writer.write_all(&self.output)?;
-                        self.output.clear();
-                    }
-                    writer.write_all(b"[")?;
-                    for (i, part) in parts.iter().enumerate() {
-                        if i > 0 {
-                            writer.write_all(b",")?;
-                        }
-                        writer.write_all(part)?;
-                    }
-                    writer.write_all(b"]")?;
-                    return Ok(());
-                }
-            }
-        }
-
         self.write_char(b'[');
         let mut iter = array.members();
 
@@ -625,8 +665,10 @@ impl<T: Formatter> Serializer<T> {
         match value {
             Value::Array(..) | Value::Range(..) => self.write_array_streaming(value, writer)?,
             Value::Object(..) => self.write_object_streaming(value, writer)?,
+            Value::String(ref string) => self.write_wtf8_streaming(string.as_bytes(), writer)?,
             _ => {
                 let _ = self.write_json(value);
+                self.flush_if_full(writer)?;
             }
         }
         Ok(())
@@ -1164,10 +1206,12 @@ mod tests {
         struct CountingWriter {
             buf: Vec<u8>,
             writes: usize,
+            max_write_len: usize,
         }
         impl Write for CountingWriter {
             fn write(&mut self, data: &[u8]) -> io::Result<usize> {
                 self.writes += 1;
+                self.max_write_len = self.max_write_len.max(data.len());
                 self.buf.extend_from_slice(data);
                 Ok(data.len())
             }
@@ -1198,6 +1242,7 @@ mod tests {
         let mut w = CountingWriter {
             buf: Vec::new(),
             writes: 0,
+            max_write_len: 0,
         };
         assert!(!ValueRef(Value::undefined()).write_json(&mut w).unwrap());
         assert!(!ValueRef(Value::undefined())
@@ -1246,6 +1291,7 @@ mod tests {
                 let mut out = CountingWriter {
                     buf: Vec::new(),
                     writes: 0,
+                    max_write_len: 0,
                 };
                 let written = if pretty {
                     ValueRef(val).write_json_pretty(&mut out).unwrap()
@@ -1254,6 +1300,11 @@ mod tests {
                 };
                 assert!(written);
                 assert_eq!(String::from_utf8(out.buf).unwrap(), val.serialize(pretty));
+                assert!(
+                    out.max_write_len <= STREAM_FLUSH_BYTES + 64,
+                    "write chunk exceeded streaming bound: {}",
+                    out.max_write_len
+                );
             }
         }
 
@@ -1261,6 +1312,7 @@ mod tests {
         let mut range_out = CountingWriter {
             buf: Vec::new(),
             writes: 0,
+            max_write_len: 0,
         };
         ValueRef(big_range).write_json(&mut range_out).unwrap();
         assert!(
@@ -1272,6 +1324,7 @@ mod tests {
         let mut pretty_out = CountingWriter {
             buf: Vec::new(),
             writes: 0,
+            max_write_len: 0,
         };
         ValueRef(root_obj)
             .write_json_pretty(&mut pretty_out)
@@ -1282,7 +1335,73 @@ mod tests {
             pretty_out.writes
         );
 
-        // Small compact array (< 256 items, workers == 0) stays on the buffered sequential path (1 write).
+        // Large clean strings, escaped strings (including lone surrogates, 0xED non-surrogate
+        // UTF-8, and control chars), and large object keys stream in bounded <= 16 KiB chunks.
+        let large_clean = Value::string(&arena, &"a".repeat(STREAM_FLUSH_BYTES * 3 + 17));
+        let mut escaped_buf = crate::wtf8::Wtf8Buf::new();
+        for _ in 0..4_000 {
+            escaped_buf.push_str("xy\"\x01\u{D000}");
+            escaped_buf.push_code_point(crate::wtf8::CodePoint::from_u16(0xD800));
+        }
+        escaped_buf.push_str(&"z".repeat(STREAM_FLUSH_BYTES * 2 + 5));
+        let large_escaped = Value::string_wtf8(&arena, escaped_buf.as_wtf8());
+        let large_key_str = "k".repeat(STREAM_FLUSH_BYTES * 2 + 11);
+        let large_key_obj = Value::object(&arena);
+        large_key_obj.insert(&large_key_str, large_clean);
+        large_key_obj.insert("escaped", large_escaped);
+
+        for (label, val) in [
+            ("large_clean", large_clean as &Value<'_>),
+            ("large_escaped", large_escaped as &Value<'_>),
+            ("large_key_obj", large_key_obj as &Value<'_>),
+        ] {
+            for pretty in [false, true] {
+                let mut out = CountingWriter {
+                    buf: Vec::new(),
+                    writes: 0,
+                    max_write_len: 0,
+                };
+                if pretty {
+                    ValueRef(val).write_json_pretty(&mut out).unwrap();
+                } else {
+                    ValueRef(val).write_json(&mut out).unwrap();
+                }
+                assert_eq!(
+                    String::from_utf8(out.buf).unwrap(),
+                    val.serialize(pretty),
+                    "streaming mismatch for {label} (pretty={pretty})"
+                );
+                assert!(
+                    out.writes >= 3,
+                    "expected incremental flushes for {label}, got {} writes",
+                    out.writes
+                );
+                assert!(
+                    out.max_write_len <= STREAM_FLUSH_BYTES + 64,
+                    "unbounded write of {} bytes for {label}",
+                    out.max_write_len
+                );
+            }
+        }
+
+        // Large compact array (>= 256 items) also streams incrementally and starts writing
+        // before formatting the full array (bounded memory on early writer failure).
+        let mut compact_arr_out = CountingWriter {
+            buf: Vec::new(),
+            writes: 0,
+            max_write_len: 0,
+        };
+        ValueRef(large_arr)
+            .write_json(&mut compact_arr_out)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(compact_arr_out.buf).unwrap(),
+            large_arr.serialize(false)
+        );
+        assert!(compact_arr_out.writes >= 3);
+        assert!(compact_arr_out.max_write_len <= STREAM_FLUSH_BYTES + 64);
+
+        // Small compact array stays on a single buffered write.
         let small_arr = Value::array_with_capacity(&arena, 8, ArrayFlags::empty());
         for i in 0..8 {
             small_arr.push(Value::number(&arena, i as f64));
@@ -1290,13 +1409,18 @@ mod tests {
         let mut small_out = CountingWriter {
             buf: Vec::new(),
             writes: 0,
+            max_write_len: 0,
         };
         ValueRef(small_arr).write_json(&mut small_out).unwrap();
         assert_eq!(small_out.writes, 1);
 
-        // I/O errors propagate cleanly.
+        // I/O errors propagate cleanly across compact, pretty, and string streaming paths.
         let mut failing = FailAfterWriter { remaining: 0 };
         assert!(ValueRef(root_obj).write_json(&mut failing).is_err());
+        let mut failing_str = FailAfterWriter { remaining: 0 };
+        assert!(ValueRef(large_escaped)
+            .write_json(&mut failing_str)
+            .is_err());
         let mut failing_mid = FailAfterWriter { remaining: 1 };
         assert!(ValueRef(root_obj)
             .write_json_pretty(&mut failing_mid)
