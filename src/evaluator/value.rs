@@ -112,8 +112,8 @@ pub enum Value<'a> {
         delete: Option<std::boxed::Box<Ast>>,
     },
     RegexNext {
-        regex: std::boxed::Box<RegexLiteral>,
-        text: BumpString<'a>,
+        regex: &'a RegexLiteral,
+        text: &'a str,
         offset: usize,
     },
 }
@@ -646,8 +646,8 @@ impl<'a> Value<'a> {
                 text,
                 offset,
             } => arena.alloc(Value::RegexNext {
-                regex: regex.clone(),
-                text: BumpString::from_str_in(text.as_str(), arena),
+                regex,
+                text,
                 offset: *offset,
             }),
         }
