@@ -9,6 +9,9 @@ use crate::parser::ast::{Ast, AstKind, BinaryOp, TemplatePart, UnaryOp};
 pub(crate) enum FieldMask {
     /// Materialize the entire JSON value without pruning any keys.
     Full,
+    /// Keep all object keys (and recurse through arrays of objects), skipping all
+    /// field values and storing `Value::null_ref()` as placeholder.
+    KeysOnly,
     /// When deserializing an object, keep only the listed keys (recursing with
     /// each child mask). When deserializing an array, apply this same mask to
     /// each element to preserve JSONata path auto-mapping through arrays.
@@ -46,6 +49,7 @@ impl FieldMask {
         };
         match self {
             FieldMask::Full => {}
+            FieldMask::KeysOnly => *self = FieldMask::Full,
             FieldMask::Fields(fields) => {
                 if let Some((_, child)) = fields.iter_mut().find(|(k, _)| k.as_str() == key) {
                     child.mark_full_at(rest);
@@ -58,12 +62,42 @@ impl FieldMask {
         }
     }
 
+    fn mark_keys_only_at(&mut self, path: &[&str]) {
+        let Some((&key, rest)) = path.split_first() else {
+            match self {
+                FieldMask::Full | FieldMask::KeysOnly => {}
+                FieldMask::Fields(fields) => {
+                    *self = if fields.is_empty() {
+                        FieldMask::KeysOnly
+                    } else {
+                        FieldMask::Full
+                    };
+                }
+            }
+            return;
+        };
+        match self {
+            FieldMask::Full => {}
+            FieldMask::KeysOnly => *self = FieldMask::Full,
+            FieldMask::Fields(fields) => {
+                if let Some((_, child)) = fields.iter_mut().find(|(k, _)| k.as_str() == key) {
+                    child.mark_keys_only_at(rest);
+                } else {
+                    let mut child = FieldMask::Fields(Vec::new());
+                    child.mark_keys_only_at(rest);
+                    fields.push((key.to_owned(), child));
+                }
+            }
+        }
+    }
+
     fn ensure_path(&mut self, path: &[&str]) {
         let Some((&key, rest)) = path.split_first() else {
             return;
         };
         match self {
             FieldMask::Full => {}
+            FieldMask::KeysOnly => *self = FieldMask::Full,
             FieldMask::Fields(fields) => {
                 if let Some((_, child)) = fields.iter_mut().find(|(k, _)| k.as_str() == key) {
                     child.ensure_path(rest);
@@ -284,6 +318,14 @@ impl<'a> Analyzer<'a> {
     fn mark_context_full(&mut self, ctx: Context) {
         match ctx {
             Context::RootPath => self.root.mark_full_at(&self.path),
+            Context::Derived => {}
+            Context::Unknown => self.bail_full(),
+        }
+    }
+
+    fn mark_context_keys_only(&mut self, ctx: Context) {
+        match ctx {
+            Context::RootPath => self.root.mark_keys_only_at(&self.path),
             Context::Derived => {}
             Context::Unknown => self.bail_full(),
         }
@@ -540,6 +582,16 @@ impl<'a> Analyzer<'a> {
             &[acc_binding, elem_binding, VarBinding::Derived, arr_binding],
         );
         true
+    }
+
+    fn extract_plain_string(node: &'a Ast) -> Option<&'a str> {
+        if !is_plain_node(node) {
+            return None;
+        }
+        match &node.kind {
+            AstKind::String(s) => s.as_str(),
+            _ => None,
+        }
     }
 
     fn extract_builtin_filter_args(node: &'a Ast) -> Option<(&'a Ast, &'a Ast)> {
@@ -809,6 +861,45 @@ impl<'a> Analyzer<'a> {
                                 ctx,
                             ) =>
                         {
+                            return;
+                        }
+                        ("keys", None, []) => {
+                            self.mark_context_keys_only(ctx);
+                            return;
+                        }
+                        ("keys", Some(arg), []) | ("keys", None, [arg]) => {
+                            if let Some(p) = self.analyze_for_path(arg, ctx) {
+                                self.root.mark_keys_only_at(&p);
+                            }
+                            return;
+                        }
+                        ("lookup", None, [key_ast]) => {
+                            self.analyze(key_ast, ctx, true);
+                            if let Some(key) = Self::extract_plain_string(key_ast) {
+                                match ctx {
+                                    Context::RootPath => {
+                                        self.path.push(key);
+                                        self.root.mark_full_at(&self.path);
+                                        self.path.pop();
+                                    }
+                                    Context::Derived => {}
+                                    Context::Unknown => self.bail_full(),
+                                }
+                            } else {
+                                self.mark_context_full(ctx);
+                            }
+                            return;
+                        }
+                        ("lookup", Some(obj_ast), [key_ast])
+                        | ("lookup", None, [obj_ast, key_ast]) => {
+                            let obj_path = self.analyze_for_path(obj_ast, ctx);
+                            self.analyze(key_ast, ctx, true);
+                            if let Some(mut p) = obj_path {
+                                if let Some(key) = Self::extract_plain_string(key_ast) {
+                                    p.push(key);
+                                }
+                                self.root.mark_full_at(&p);
+                            }
                             return;
                         }
                         _ => {}
@@ -1469,8 +1560,6 @@ mod tests {
             "$not()",
             "$number()",
             "$round()",
-            "$keys()",
-            "$keys($)",
             "$string()",
             "$each(function($v, $k) { $k })",
             "$eval('price')",
@@ -2332,6 +2421,121 @@ mod tests {
             ])
         );
         assert_projected_matches_full(w6, doc);
+    }
+
+    #[test]
+    fn keys_only_and_static_lookup_projection() {
+        for expr in ["$keys()", "$keys($)", "$ ~> $keys()"] {
+            assert_eq!(
+                FieldMask::from_ast(Expression::parse(expr).unwrap().ast()),
+                Some(FieldMask::KeysOnly),
+                "for {expr}"
+            );
+        }
+        for expr in ["$keys(a)", "a.$keys()", "a ~> $keys()"] {
+            assert_eq!(
+                FieldMask::from_ast(Expression::parse(expr).unwrap().ast()),
+                Some(FieldMask::Fields(vec![("a".into(), FieldMask::KeysOnly)])),
+                "for {expr}"
+            );
+        }
+        for expr in [
+            r#"{"k": $keys(a), "b": a.b}"#,
+            r#"{"b": a.b, "k": $keys(a)}"#,
+            r#"{"k": $keys(a), "e": $exists(a.b)}"#,
+            r#"{"k": $keys(a), "c": $keys(a.b)}"#,
+            r#"$lookup(a, $k)"#,
+            r#"a ~> $lookup($k)"#,
+            r#"a.$lookup($k)"#,
+        ] {
+            assert_eq!(
+                FieldMask::from_ast(Expression::parse(expr).unwrap().ast()),
+                Some(FieldMask::Fields(vec![("a".into(), FieldMask::Full)])),
+                "for {expr}"
+            );
+        }
+        for expr in [
+            r#"$lookup($, "foo")"#,
+            r#"$lookup("foo")"#,
+            r#"$ ~> $lookup("foo")"#,
+        ] {
+            assert_eq!(
+                FieldMask::from_ast(Expression::parse(expr).unwrap().ast()),
+                Some(FieldMask::Fields(vec![("foo".into(), FieldMask::Full)])),
+                "for {expr}"
+            );
+        }
+        for expr in [
+            r#"$lookup(a, "foo")"#,
+            r#"a.$lookup("foo")"#,
+            r#"a ~> $lookup("foo")"#,
+        ] {
+            assert_eq!(
+                FieldMask::from_ast(Expression::parse(expr).unwrap().ast()),
+                Some(FieldMask::Fields(vec![(
+                    "a".into(),
+                    FieldMask::Fields(vec![("foo".into(), FieldMask::Full)]),
+                )])),
+                "for {expr}"
+            );
+        }
+        // Combining root KeysOnly with any field access or dynamic $lookup upgrades to Full (None).
+        for expr in [
+            r#"{"k": $keys($), "x": a}"#,
+            r#"{"x": a, "k": $keys($)}"#,
+            r#"{"k": $keys($), "all": $string($)}"#,
+            r#"{"all": $string($), "k": $keys($)}"#,
+            r#"$lookup($, $k)"#,
+            r#"$lookup($k)"#,
+            r#"$ ~> $lookup($k)"#,
+            r#"function() { $keys() }"#,
+            r#"function() { $lookup($k) }"#,
+            r#"function() { $lookup("foo") }"#,
+        ] {
+            assert_eq!(
+                FieldMask::from_ast(Expression::parse(expr).unwrap().ast()),
+                None,
+                "expected Full (None) for {expr}"
+            );
+        }
+        // Derived context does not taint root mask.
+        for expr in [
+            r#"{"x": 1}.$keys()"#,
+            r#"{"x": 1}.$lookup($k)"#,
+            r#"{"x": 1}.$lookup("x")"#,
+        ] {
+            assert_eq!(
+                FieldMask::from_ast(Expression::parse(expr).unwrap().ast()),
+                Some(FieldMask::Fields(Vec::new())),
+                "for {expr}"
+            );
+        }
+        assert_eq!(
+            FieldMask::from_ast(
+                Expression::parse(r#"{"k": $keys(a.b), "c": a.b.c}"#)
+                    .unwrap()
+                    .ast()
+            ),
+            Some(FieldMask::Fields(vec![(
+                "a".into(),
+                FieldMask::Fields(vec![("b".into(), FieldMask::Full)]),
+            )]))
+        );
+
+        let doc = r#"{"target":"small","small":{"v":42,"nested":{"ok":7}},"big":[{"n":1},{"n":2}],"arr":[{"k1":1,"k2":2},{"k2":3,"k3":4}]}"#;
+        for expr in [
+            "$keys()",
+            "$keys($)",
+            "$keys(arr)",
+            "arr.$keys()",
+            r#"{"k": $keys(arr), "v": small.v}"#,
+            r#"$lookup($, "small").v"#,
+            r#"$lookup($, "big")[1].n"#,
+            r#"$lookup(small, "nested").ok"#,
+            r#"small.$lookup("v")"#,
+        ] {
+            assert_projected_matches_full(expr, doc);
+        }
     }
 
     #[test]

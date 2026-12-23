@@ -1567,9 +1567,123 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         }
     }
 
+    fn parse_keys_only(&mut self, depth: usize) -> Result<&'a Value<'a>> {
+        let Some(b) = self.peek_byte() else {
+            return Err(Error::InvalidJson("unexpected EOF".to_string()));
+        };
+        match b {
+            b'{' => self.parse_object_keys_only(depth),
+            b'[' => self.parse_array_keys_only(depth),
+            _ => self.parse_full(depth),
+        }
+    }
+
+    fn parse_array_keys_only(&mut self, depth: usize) -> Result<&'a Value<'a>> {
+        if depth == MAX_JSON_DEPTH {
+            return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+        }
+        if let Some(after) = self.rest.strip_prefix('[') {
+            self.rest = after;
+        }
+        self.skip_ws();
+        if let Some(after) = self.rest.strip_prefix(']') {
+            self.rest = after;
+            return Ok(Value::array(self.arena, ArrayFlags::empty()));
+        }
+
+        let start = self.scratch_vals.len();
+        loop {
+            let elem = self.parse_keys_only(depth + 1)?;
+            self.scratch_vals.push(elem);
+            self.skip_ws();
+            if let Some(after) = self.rest.strip_prefix(',') {
+                self.rest = after;
+                self.skip_ws();
+            } else if let Some(after) = self.rest.strip_prefix(']') {
+                self.rest = after;
+                break;
+            } else {
+                return Err(Error::InvalidJson(
+                    "expected ',' or ']' in array".to_string(),
+                ));
+            }
+        }
+
+        let vals = self.scratch_vals.get(start..).unwrap_or(&[]);
+        let mut arr = BumpVec::with_capacity_in(vals.len(), self.arena);
+        arr.extend_from_slice(vals);
+        self.scratch_vals.truncate(start);
+        Ok(Value::array_from(self.arena, arr, ArrayFlags::empty()))
+    }
+
+    fn parse_object_keys_only(&mut self, depth: usize) -> Result<&'a Value<'a>> {
+        if depth == MAX_JSON_DEPTH {
+            return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+        }
+        if let Some(after) = self.rest.strip_prefix('{') {
+            self.rest = after;
+        }
+        self.skip_ws();
+        if let Some(after) = self.rest.strip_prefix('}') {
+            self.rest = after;
+            return Ok(Value::object(self.arena));
+        }
+
+        let arena = self.arena;
+        let start = self.scratch_entries.len();
+        let mut seen = KeySeenBitset::new();
+        let mut maybe_dup = false;
+        loop {
+            if self.peek_byte() != Some(b'"') {
+                return Err(Error::InvalidJson("expected object key string".to_string()));
+            }
+            let (key, slot) = self.parse_key_with_slot()?;
+            maybe_dup |= seen.mark(slot);
+            self.skip_ws();
+            let Some(after_colon) = self.rest.strip_prefix(':') else {
+                return Err(Error::InvalidJson(
+                    "expected ':' after object key".to_string(),
+                ));
+            };
+            self.rest = after_colon;
+            self.skip_ws();
+            self.skip_value(depth + 1)?;
+            self.scratch_entries.push((key, Value::null_ref()));
+            self.skip_ws();
+            if let Some(after) = self.rest.strip_prefix(',') {
+                self.rest = after;
+                self.skip_ws();
+            } else if let Some(after) = self.rest.strip_prefix('}') {
+                self.rest = after;
+                break;
+            } else {
+                return Err(Error::InvalidJson(
+                    "expected ',' or '}' in object".to_string(),
+                ));
+            }
+        }
+
+        let slice = self.scratch_entries.get_mut(start..).unwrap_or(&mut []);
+        let write_len = if !maybe_dup {
+            slice.len()
+        } else if use_hash_dedup(slice.len()) {
+            dedup_entries_hash(slice, &mut self.dedup_table, &mut self.dedup_hasher)
+        } else {
+            dedup_entries_linear(slice)
+        };
+
+        let mut entries = BumpVec::with_capacity_in(write_len, arena);
+        entries.extend(self.scratch_entries.drain(start..).take(write_len));
+        Ok(Value::object_from_map(
+            arena,
+            ObjectMap::from_unique_entries_in(entries, arena),
+        ))
+    }
+
     fn parse_projected(&mut self, mask: &FieldMask, depth: usize) -> Result<&'a Value<'a>> {
         let fields = match mask {
             FieldMask::Full => return self.parse_full(depth),
+            FieldMask::KeysOnly => return self.parse_keys_only(depth),
             FieldMask::Fields(f) => f.as_slice(),
         };
 
@@ -3244,5 +3358,109 @@ mod conformance_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn keys_only_parser_handles_edge_cases_and_errors() {
+        use super::{FieldMask, MAX_JSON_DEPTH};
+
+        let arena = Bump::new();
+
+        // Empty containers, nested arrays, scalars, linear + hash key dedup
+        let empty_obj =
+            Value::from_json_str_projected(&arena, "{}", Some(&FieldMask::KeysOnly)).unwrap();
+        assert!(empty_obj.is_object() && empty_obj.entries().len() == 0);
+        let empty_arr =
+            Value::from_json_str_projected(&arena, "[]", Some(&FieldMask::KeysOnly)).unwrap();
+        assert!(empty_arr.is_array() && empty_arr.is_empty());
+        let scalar =
+            Value::from_json_str_projected(&arena, "42", Some(&FieldMask::KeysOnly)).unwrap();
+        assert_eq!(scalar.as_f64(), 42.0);
+
+        let arr_objs = Value::from_json_str_projected(
+            &arena,
+            r#"[{"a": [1,2,3], "b": {"x": 1}, "a": 9}, 7]"#,
+            Some(&FieldMask::KeysOnly),
+        )
+        .unwrap();
+        let members: Vec<&Value<'_>> = arr_objs.members().collect();
+        assert_eq!(members.len(), 2);
+        let keys: Vec<&str> = members[0].entries().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["a", "b"]);
+        assert!(members[0].get_entry("a").is_null());
+        assert!(members[0].get_entry("b").is_null());
+        assert_eq!(members[1].as_f64(), 7.0);
+
+        let root_keys_only = Value::from_json_str_projected(
+            &arena,
+            r#"{"a": [1, 2], "b": {"c": 3}}"#,
+            Some(&FieldMask::KeysOnly),
+        )
+        .unwrap();
+        assert!(root_keys_only.get_entry("a").is_null());
+        assert!(root_keys_only.get_entry("b").is_null());
+
+        // >12 keys with duplicate exercises hash dedup in parse_object_keys_only
+        let mut many_keys = String::from("{");
+        for i in 0..16 {
+            many_keys.push_str(&format!(r#""k{i}":{{"v":{i}}},"#));
+        }
+        many_keys.push_str(r#""k3":99}"#);
+        let deduped =
+            Value::from_json_str_projected(&arena, &many_keys, Some(&FieldMask::KeysOnly)).unwrap();
+        assert_eq!(deduped.entries().len(), 16);
+
+        // Syntax errors and exact MAX_JSON_DEPTH boundary
+        for bad in [
+            "",
+            "[1 2]",
+            "{1: 2}",
+            r#"{"a" 1}"#,
+            r#"{"a": 1 "b": 2}"#,
+            r#"{"a": [bad]}"#,
+        ] {
+            assert!(
+                Value::from_json_str_projected(&arena, bad, Some(&FieldMask::KeysOnly)).is_err(),
+                "expected error for KeysOnly `{bad}`"
+            );
+        }
+        let deep_arr = format!(
+            "{}{}",
+            "[".repeat(MAX_JSON_DEPTH + 2),
+            "]".repeat(MAX_JSON_DEPTH + 2)
+        );
+        assert!(
+            Value::from_json_str_projected(&arena, &deep_arr, Some(&FieldMask::KeysOnly)).is_err()
+        );
+        let exact_limit_arr = format!(
+            r#"{{"a":{}{}}}"#,
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        assert!(Value::from_json_str_projected(
+            &arena,
+            &exact_limit_arr,
+            Some(&FieldMask::KeysOnly)
+        )
+        .is_err());
+        let under_limit_arr = format!(
+            r#"{{"a":{}{}}}"#,
+            "[".repeat(MAX_JSON_DEPTH - 1),
+            "]".repeat(MAX_JSON_DEPTH - 1)
+        );
+        assert!(Value::from_json_str_projected(
+            &arena,
+            &under_limit_arr,
+            Some(&FieldMask::KeysOnly)
+        )
+        .is_ok());
+        let deep_obj = format!(
+            "{}1{}",
+            r#"{"a":"#.repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1)
+        );
+        assert!(
+            Value::from_json_str_projected(&arena, &deep_obj, Some(&FieldMask::KeysOnly)).is_err()
+        );
     }
 }
