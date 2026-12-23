@@ -1130,7 +1130,7 @@ impl<'a> Evaluator<'a> {
             for (key, value) in tuple_stream[i].entries() {
                 let new_value = fn_append(
                     self.fn_context("append", char_index, input, frame),
-                    &[result.get_entry(&key[..]), value],
+                    &[result.get_entry(key), value],
                 )?;
                 result.insert(key, new_value);
             }

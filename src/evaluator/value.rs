@@ -706,6 +706,18 @@ impl<'a> Value<'a> {
         }
     }
 
+    pub(crate) fn serialize_to_writer<W: std::io::Write>(
+        &'a self,
+        writer: &mut W,
+        pretty: bool,
+    ) -> std::io::Result<()> {
+        if pretty {
+            Serializer::new(PrettyFormatter::default(), false).serialize_to_writer(self, writer)
+        } else {
+            Serializer::new(DumpFormatter, false).serialize_to_writer(self, writer)
+        }
+    }
+
     // TODO: I don't have a good way to make modifications to values right now, so here's this absolutely
     // no good, very bad, shouldn't exist reference transmuter :(
     //
@@ -967,6 +979,36 @@ impl<'a> ValueRef<'a> {
             None
         } else {
             Some(self.0.serialize(true))
+        }
+    }
+
+    /// Streams this value as compact JSON into `writer`.
+    ///
+    /// Returns `Ok(false)` without writing anything when this value is `undefined`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error reported by `writer`.
+    pub fn write_json(self, writer: &mut impl std::io::Write) -> std::io::Result<bool> {
+        if self.0.is_undefined() {
+            Ok(false)
+        } else {
+            self.0.serialize_to_writer(writer, false)?;
+            Ok(true)
+        }
+    }
+
+    /// Like [`Self::write_json`], with pretty-printed output.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error reported by `writer`.
+    pub fn write_json_pretty(self, writer: &mut impl std::io::Write) -> std::io::Result<bool> {
+        if self.0.is_undefined() {
+            Ok(false)
+        } else {
+            self.0.serialize_to_writer(writer, true)?;
+            Ok(true)
         }
     }
 }
