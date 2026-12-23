@@ -7,6 +7,46 @@ fix:
     cargo shear --fix || cargo shear
     cargo sort --workspace --grouped
 
+# Fast local check using kache automatically when installed.
+check *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v kache >/dev/null; then
+        export RUSTC_WRAPPER=kache
+        export KACHE_CACHE_EXECUTABLES="${KACHE_CACHE_EXECUTABLES:-1}"
+    fi
+    cargo check --all-targets --all-features "$@"
+
+# Fast local test run using kache automatically when installed.
+test *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v kache >/dev/null; then
+        export RUSTC_WRAPPER=kache
+        export KACHE_CACHE_EXECUTABLES="${KACHE_CACHE_EXECUTABLES:-1}"
+    fi
+    cargo test --all-features "$@"
+
+# Inner-loop tests skipping the 1,485-function testsuite binary while iterating.
+test-fast *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v kache >/dev/null; then
+        export RUSTC_WRAPPER=kache
+        export KACHE_CACHE_EXECUTABLES="${KACHE_CACHE_EXECUTABLES:-1}"
+    fi
+    cargo test --all-features --lib --test regressions "$@"
+
+# Fast local WASM test run using kache automatically when installed.
+test-wasm *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "${RUSTC_WRAPPER+x}" ]] && command -v kache >/dev/null; then
+        export RUSTC_WRAPPER=kache
+        export KACHE_CACHE_EXECUTABLES="${KACHE_CACHE_EXECUTABLES:-1}"
+    fi
+    cargo test --target wasm32-wasip1 "$@"
+
 # Enable tracked git hooks (pre-push diff mutation tests) for this repository and its worktrees.
 install-hooks:
     git config core.hooksPath .githooks
