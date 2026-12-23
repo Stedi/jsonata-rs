@@ -135,6 +135,7 @@ pub struct Evaluator<'a> {
     arena: &'a Arena,
     root_input: &'a Value<'a>,
     has_limits: bool,
+    timestamp_millis: i64,
     internal: RefCell<EvaluatorInternal>,
 }
 
@@ -149,8 +150,10 @@ impl<'a> Evaluator<'a> {
         let started_at = time_limit.map(|_| Instant::now());
         Evaluator {
             arena,
-            root_input,
+            // Path evaluation wraps array inputs as a single item. `$$` refers to the original document.
+            root_input: root_input.unwrap_wrapped(),
             has_limits,
+            timestamp_millis: crate::datetime::now_millis(),
             internal: RefCell::new(EvaluatorInternal {
                 depth: 0,
                 started_at,
@@ -158,6 +161,10 @@ impl<'a> Evaluator<'a> {
                 time_limit,
             }),
         }
+    }
+
+    pub(crate) fn timestamp_millis(&self) -> i64 {
+        self.timestamp_millis
     }
 
     fn fn_context<'e>(
@@ -1224,14 +1231,6 @@ impl<'a> Evaluator<'a> {
                     Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
                 };
                 result = self.evaluate(step, step_input, frame)?;
-                if !result.is_undefined()
-                    && !result.is_array()
-                    && steps_iter.peek().is_some_and(|&(_, next)| {
-                        !next.tuple && !matches!(next.kind, AstKind::Sort(..))
-                    })
-                {
-                    result = Value::array(self.arena, ArrayFlags::SEQUENCE);
-                }
             } else if is_tuple_stream {
                 let step_input =
                     if tuple_bindings.is_undefined() && step_index == 0 && first_step_is_var {
@@ -2258,7 +2257,7 @@ impl<'a> Evaluator<'a> {
                 regex,
                 text,
                 offset,
-            } => self.build_regex_match_boxed(char_index, regex, text.as_str(), *offset, true),
+            } => self.build_regex_match_boxed(char_index, regex, text, *offset, true),
             _ => Err(Box::new(Error::T1006InvokedNonFunction(
                 char_index,
                 token.to_string(),
@@ -2384,7 +2383,7 @@ impl<'a> Evaluator<'a> {
         &self,
         char_index: usize,
         regex_literal: &'a RegexLiteral,
-        text: &str,
+        text: &'a str,
         offset: usize,
         is_next: bool,
     ) -> EvalResult<&'a Value<'a>> {
@@ -2401,18 +2400,21 @@ impl<'a> Evaluator<'a> {
         let Some(arg) = evaluated_args.first().copied() else {
             return Ok(Value::undefined());
         };
-        if !arg.is_string() {
+        let Value::String(ref s) = arg else {
             return Ok(Value::undefined());
-        }
-        let text = arg.as_str();
-        self.build_regex_match(char_index, regex_literal, &text, 0, false)
+        };
+        let text: &'a str = match s.as_str() {
+            Some(valid) => valid,
+            None => self.arena.alloc_str(&s.to_string_lossy()),
+        };
+        self.build_regex_match(char_index, regex_literal, text, 0, false)
     }
 
     fn build_regex_match(
         &self,
         char_index: usize,
         regex_literal: &'a RegexLiteral,
-        text: &str,
+        text: &'a str,
         offset: usize,
         is_next: bool,
     ) -> Result<&'a Value<'a>> {
@@ -2444,7 +2446,7 @@ impl<'a> Evaluator<'a> {
         obj.insert("groups", groups);
         let next_fn = self.arena.alloc(Value::RegexNext {
             regex: regex_literal,
-            text: bumpalo::collections::String::from_str_in(text, self.arena),
+            text,
             offset: m.end(),
         });
         obj.insert("next", next_fn);
@@ -2805,18 +2807,31 @@ mod tests {
     #[test]
     fn path_step_after_filtered_array_constructor_does_not_panic() {
         let mut ctx = Context::new();
-        for (expr_src, input) in [
-            ("[a][0].a", r#"[[{"a":1}]]"#),
-            ("[a][b=1].a", r#"[{"a":{"b":1}}]"#),
-            (r#"[a][b=1].{"k":b}"#, r#"{"a":{"b":1}}"#),
+        for (expr_src, input, expected) in [
+            ("[a][0].a", r#"[[{"a":1}]]"#, None),
+            ("[a][b=1].a", r#"[{"a":{"b":1}}]"#, None),
+            (
+                r#"[a][b=1].{"k":b}"#,
+                r#"{"a":{"b":1}}"#,
+                Some(r#"{"k":1}"#),
+            ),
         ] {
             let expr = Expression::parse(expr_src).unwrap();
             let out = ctx.evaluate_json(&expr, input).unwrap();
-            assert!(
-                out.is_undefined(),
-                "expected undefined for {expr_src} on {input}, got {:?}",
-                out.to_json()
-            );
+            match expected {
+                None => assert!(
+                    out.is_undefined(),
+                    "expected undefined for {expr_src} on {input}, got {:?}",
+                    out.to_json()
+                ),
+                Some(expected) => {
+                    assert_eq!(
+                        out.to_json().as_deref(),
+                        Some(expected),
+                        "for {expr_src} on {input}"
+                    );
+                }
+            }
         }
     }
 

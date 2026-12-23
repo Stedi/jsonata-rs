@@ -2,7 +2,6 @@ use base64::Engine;
 use rand::RngExt;
 use std::collections::HashSet;
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::datetime;
@@ -472,6 +471,30 @@ pub fn fn_each<'a>(
     Ok(result)
 }
 
+fn collect_keys<'a>(
+    arena: &'a Bump,
+    value: &'a Value<'a>,
+    seen: &mut HashSet<&'a str>,
+    result: &mut Value<'a>,
+) {
+    match value {
+        Value::Object(map) => {
+            for key in map.keys() {
+                let key_str = key.as_str();
+                if seen.insert(key_str) {
+                    result.push(Value::string(arena, key_str));
+                }
+            }
+        }
+        Value::Array(members, _) => {
+            for member in members {
+                collect_keys(arena, member, seen, result);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn fn_keys<'a>(
     context: FunctionContext<'a, '_>,
     args: &[&'a Value<'a>],
@@ -488,31 +511,10 @@ pub fn fn_keys<'a>(
         return Ok(Value::undefined());
     }
 
-    if obj.is_array() && obj.members().all(|member| member.is_object()) {
-        let mut keys: BumpVec<'a, &'a str> = BumpVec::new_in(context.arena);
-        for sub_object in obj.members() {
-            for (key, _) in sub_object.entries() {
-                let key_str = key.as_str();
-                if !keys.contains(&key_str) {
-                    keys.push(key_str);
-                }
-            }
-        }
-        let result = Value::array_with_capacity(context.arena, keys.len(), ArrayFlags::SEQUENCE);
-        for key in keys {
-            result.push(Value::string(context.arena, key));
-        }
-        Ok(result)
-    } else if obj.is_object() {
-        let entries = obj.entries();
-        let result = Value::array_with_capacity(context.arena, entries.len(), ArrayFlags::SEQUENCE);
-        for (key, _) in entries {
-            result.push(Value::string(context.arena, key.as_str()));
-        }
-        Ok(result)
-    } else {
-        Ok(Value::array(context.arena, ArrayFlags::SEQUENCE))
-    }
+    let result = Value::array(context.arena, ArrayFlags::SEQUENCE);
+    let mut seen = HashSet::new();
+    collect_keys(context.arena, obj, &mut seen, result);
+    Ok(result)
 }
 
 pub fn fn_merge<'a>(
@@ -763,7 +765,7 @@ pub fn fn_substring<'a>(
         if length <= 0.0 {
             return Ok(Value::string(context.arena, ""));
         }
-        let base = if start < 0.0 {
+        let base = if start <= -1.0 {
             count as f64 + start
         } else {
             start
@@ -972,9 +974,10 @@ pub fn fn_count<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let Some(&arg) = args.first() else {
-        bad_arg!(context, 1);
-    };
+    let arg = args
+        .first()
+        .copied()
+        .unwrap_or_else(|| context.input.unwrap_wrapped());
 
     let count = match arg {
         Value::Array(a, _) => a.len() as f64,
@@ -1182,7 +1185,7 @@ pub fn fn_now<'a>(
         None => 0,
     };
     let formatted = datetime::format_date(
-        datetime::now_millis() as f64,
+        context.evaluator.timestamp_millis() as f64,
         picture.as_deref(),
         Some(offset),
     )?;
@@ -1229,14 +1232,10 @@ pub fn fn_millis<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 0);
 
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards");
-
-    Ok(Value::number_from_u128(
+    Ok(Value::number(
         context.arena,
-        timestamp.as_millis(),
-    )?)
+        context.evaluator.timestamp_millis() as f64,
+    ))
 }
 
 pub fn fn_uuid<'a>(
@@ -2674,8 +2673,28 @@ mod tests {
 
         assert_eq!(eval_with_range(&arena, "$count($r)", 1, 5).as_f64(), 5.0);
 
+        assert_eq!(
+            Expression::parse("$count()")
+                .unwrap()
+                .evaluate_json("[1, 2, 3]")
+                .unwrap()
+                .as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            Expression::parse("$count()")
+                .unwrap()
+                .evaluate_empty()
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+        assert!(matches!(
+            eval_err("$count(1, 2)", Some("{}")),
+            Error::T0410ArgumentNotValid(_, 2, _, _)
+        ));
+
         for expr in [
-            "$count()",
             "$max()",
             "$min()",
             "$merge()",

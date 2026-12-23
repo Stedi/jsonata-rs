@@ -94,9 +94,11 @@ fn builtin_uses_implicit_ctx(name: &str, arg_count: usize) -> bool {
     match name {
         "formatNumber" | "fromMillis" => arg_count < 3,
         "each" | "formatInteger" | "lookup" | "parseInteger" | "power" | "sift" => arg_count < 2,
-        "abs" | "boolean" | "ceil" | "clone" | "decodeUrl" | "decodeUrlComponent" | "encodeUrl"
-        | "encodeUrlComponent" | "floor" | "formatBase" | "keys" | "length" | "merge" | "not"
-        | "number" | "round" | "spread" | "sqrt" | "string" | "toMillis" => arg_count == 0,
+        "abs" | "boolean" | "ceil" | "clone" | "count" | "decodeUrl" | "decodeUrlComponent"
+        | "encodeUrl" | "encodeUrlComponent" | "floor" | "formatBase" | "keys" | "length"
+        | "merge" | "not" | "number" | "round" | "spread" | "sqrt" | "string" | "toMillis" => {
+            arg_count == 0
+        }
         _ => false,
     }
 }
@@ -612,6 +614,7 @@ mod tests {
             "*",
             "**.price",
             "$boolean()",
+            "$count()",
             "$not()",
             "$number()",
             "$round()",
@@ -654,6 +657,7 @@ mod tests {
         for name in [
             "abs",
             "ceil",
+            "count",
             "decodeUrl",
             "decodeUrlComponent",
             "encodeUrl",
@@ -695,6 +699,10 @@ mod tests {
                 "a".into(),
                 FieldMask::Fields(vec![("b".into(), FieldMask::Full)]),
             )]))
+        );
+        assert_eq!(
+            FieldMask::from_ast(Expression::parse("items.$count()").unwrap().ast()),
+            Some(FieldMask::Fields(vec![("items".into(), FieldMask::Full)]))
         );
         assert_eq!(
             FieldMask::from_ast(Expression::parse("$count(a.(b; c))").unwrap().ast()),
@@ -887,6 +895,8 @@ mod tests {
             "truthyObj ? 'yes' : 'no'",
             "emptyObj ? 'yes' : 'no'",
             "$boolean(truthyObj)",
+            "$count()",
+            "items.$count()",
             "$count(items[price >= 20])",
             "$exists(truthyObj)",
             "$exists(missing)",

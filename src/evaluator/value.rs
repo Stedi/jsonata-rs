@@ -121,7 +121,7 @@ pub(crate) enum Value<'a> {
     },
     RegexNext {
         regex: &'a RegexLiteral,
-        text: BumpString<'a>,
+        text: &'a str,
         offset: usize,
     },
 }
@@ -148,15 +148,6 @@ impl<'a> Value<'a> {
 
     pub fn number(arena: &'a Bump, value: impl Into<f64>) -> &'a mut Value<'a> {
         arena.alloc(Value::Number(value.into()))
-    }
-
-    pub fn number_from_u128(arena: &'a Bump, value: u128) -> Result<&'a mut Value<'a>> {
-        let value_f64 = value as f64;
-        if value_f64 as u128 != value {
-            // number is too large to retain precision
-            return Err(Error::d1001(value_f64));
-        };
-        Ok(arena.alloc(Value::Number(value_f64)))
     }
 
     pub fn string(arena: &'a Bump, value: &str) -> &'a mut Value<'a> {
@@ -630,7 +621,7 @@ impl<'a> Value<'a> {
                 offset,
             } => arena.alloc(Value::RegexNext {
                 regex,
-                text: BumpString::from_str_in(text.as_str(), arena),
+                text,
                 offset: *offset,
             }),
         }

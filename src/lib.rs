@@ -1461,6 +1461,60 @@ mod tests {
     }
 
     #[test]
+    fn timestamp_cached_per_evaluation_not_across_evaluations() {
+        let within =
+            Expression::parse("[$millis(), $now(), ($pause(); $millis()), $now()]").unwrap();
+        let mut ctx = Context::new();
+        ctx.register_function("pause", 0, |f, _| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            Ok(f.undefined())
+        });
+        let result = ctx.evaluate_empty(&within).unwrap();
+        let members: Vec<ValueRef<'_>> = result.members().collect();
+        assert_eq!(members[0], members[2]);
+        assert_eq!(members[1], members[3]);
+
+        let pre_read =
+            Expression::parse("($after := $pause(); [$after, $millis(), $now()])").unwrap();
+        let mut pre_ctx = Context::new();
+        pre_ctx.register_function("pause", 0, |f, _| {
+            let start = datetime::now_millis();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while datetime::now_millis() <= start && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(f.number(datetime::now_millis() as f64))
+        });
+        let before_eval = datetime::now_millis() as f64;
+        let pre_result = pre_ctx.evaluate_empty(&pre_read).unwrap();
+        let pre_members: Vec<ValueRef<'_>> = pre_result.members().collect();
+        let after_pause = pre_members[0].as_f64().unwrap();
+        let eval_millis = pre_members[1].as_f64().unwrap();
+        assert!(
+            eval_millis >= before_eval && eval_millis < after_pause,
+            "Expected eval timestamp ({eval_millis}) in [{before_eval}, {after_pause})"
+        );
+        assert_eq!(
+            pre_members[2].as_str().unwrap(),
+            datetime::format_date(eval_millis, None, Some(0)).unwrap()
+        );
+
+        let expr = Expression::parse("$millis()").unwrap();
+        let mut single_ctx = Context::new();
+        let first = single_ctx.evaluate_empty(&expr).unwrap().as_f64().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut second = first;
+        while second <= first && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            second = single_ctx.evaluate_empty(&expr).unwrap().as_f64().unwrap();
+        }
+        assert!(
+            second > first,
+            "Expected second evaluation timestamp ({second}) > first ({first})"
+        );
+    }
+
+    #[test]
     fn test_from_millis_formats_date() {
         let before = datetime::now_millis();
         let expr = Expression::parse("$fromMillis($millis(),'[Y01][M01][D01]')").unwrap();
