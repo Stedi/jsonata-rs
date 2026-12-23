@@ -123,7 +123,9 @@ impl<T: Formatter> Serializer<T> {
     }
 
     pub fn serialize<'a>(mut self, value: &'a Value<'a>) -> Result<String> {
-        self.write_json(value)?;
+        if !value.is_undefined() {
+            self.write_json(value)?;
+        }
 
         // SAFETY: Original strings were unicode, numbers are all ASCII,
         // therefore this is safe.
@@ -228,7 +230,7 @@ impl<T: Formatter> Serializer<T> {
     #[inline(always)]
     fn write_object<'a>(&mut self, object: &'a Value<'a>) -> Result<()> {
         self.write_char(b'{');
-        let mut iter = object.entries();
+        let mut iter = object.entries().filter(|(_, value)| !value.is_undefined());
 
         if let Some((key, value)) = iter.next() {
             self.formatter.indent();
@@ -285,8 +287,9 @@ impl<T: Formatter> Serializer<T> {
 
     fn write_json<'a>(&mut self, value: &'a Value<'a>) -> Result<()> {
         match value {
-            Value::Undefined => {}
-            Value::Null => self.write(b"null"),
+            // Top-level undefined has no JSON representation. Inside arrays,
+            // preserve indices, including when a custom function returns holes.
+            Value::Undefined | Value::Null => self.write(b"null"),
             Value::String(ref string) => self.write_wtf8(string.as_bytes()),
             Value::Number(n) => {
                 if self.fail_on_invalid_numbers && !value.is_valid_number()? {

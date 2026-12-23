@@ -188,19 +188,11 @@ impl std::fmt::Display for ValueRef<'_> {
     }
 }
 
-impl Hash for ValueRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-    }
-}
-
 impl<'b> PartialEq<ValueRef<'b>> for ValueRef<'_> {
     fn eq(&self, other: &ValueRef<'b>) -> bool {
         *self.0 == *other.0
     }
 }
-
-impl Eq for ValueRef<'_> {}
 
 impl PartialEq<bool> for ValueRef<'_> {
     fn eq(&self, other: &bool) -> bool {

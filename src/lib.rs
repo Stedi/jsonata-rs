@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bumpalo::Bump;
 
+mod bindings;
 mod datetime;
 mod errors;
 mod evaluator;
@@ -16,6 +17,7 @@ pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ValueEntries, ValueKind, ValueMembers, ValueRef};
 
+use bindings::StoredValue;
 use evaluator::{
     frame::Frame,
     functions::{lookup_builtin, UserFn},
@@ -121,7 +123,7 @@ enum BoundValue {
     Bool(bool),
     Number(f64),
     String(Wtf8Buf),
-    Array(Vec<BoundValue>),
+    Array(Vec<BoundValue>, ArrayFlags),
     Object(Vec<(String, BoundValue)>),
     Range(isize, isize),
 }
@@ -143,8 +145,8 @@ impl BoundValue {
                 buf.push_wtf8(s.as_wtf8());
                 Self::String(buf)
             }
-            Value::Array(items, _) => {
-                Self::Array(items.iter().map(|v| Self::from_value(v)).collect())
+            Value::Array(items, flags) => {
+                Self::Array(items.iter().map(|v| Self::from_value(v)).collect(), *flags)
             }
             Value::Object(map) => Self::Object(
                 map.iter()
@@ -162,8 +164,8 @@ impl BoundValue {
             Self::Bool(b) => Value::bool(*b),
             Self::Number(n) => Value::number(arena, *n),
             Self::String(s) => Value::string_wtf8(arena, s.as_wtf8()),
-            Self::Array(items) => {
-                let array = Value::array_with_capacity(arena, items.len(), ArrayFlags::empty());
+            Self::Array(items, flags) => {
+                let array = Value::array_with_capacity(arena, items.len(), *flags);
                 for item in items {
                     array.push(item.to_value(arena));
                 }
@@ -279,12 +281,23 @@ impl From<ValueRef<'_>> for Binding {
     }
 }
 
+enum Entry {
+    Data(StoredValue),
+    Function {
+        arity: usize,
+        implementation: Box<UserFn>,
+    },
+}
+
 /// Reusable evaluation context holding variable bindings, custom functions, limits,
 /// and internal arena storage.
+///
+/// Variables and custom functions share a namespace. Binding or registering
+/// the same name replaces its previous value. Data is stored once per binding
+/// and remains available across evaluations and [`Context::reset`].
 pub struct Context {
     arena: Bump,
-    bindings: Vec<(String, BoundValue)>,
-    functions: Vec<(String, usize, Box<UserFn>)>,
+    bindings: Vec<(String, Entry)>,
     max_depth: Option<usize>,
     time_limit: Option<Duration>,
 }
@@ -292,14 +305,8 @@ pub struct Context {
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let bindings: Vec<&str> = self.bindings.iter().map(|(k, _)| k.as_str()).collect();
-        let functions: Vec<(&str, usize)> = self
-            .functions
-            .iter()
-            .map(|(name, arity, _)| (name.as_str(), *arity))
-            .collect();
         f.debug_struct("Context")
             .field("bindings", &bindings)
-            .field("functions", &functions)
             .field("max_depth", &self.max_depth)
             .field("time_limit", &self.time_limit)
             .finish_non_exhaustive()
@@ -319,13 +326,12 @@ impl Context {
         Self {
             arena: Bump::new(),
             bindings: Vec::new(),
-            functions: Vec::new(),
             max_depth: None,
             time_limit: None,
         }
     }
 
-    fn set_binding(&mut self, name: String, value: BoundValue) {
+    fn set_binding(&mut self, name: String, value: Entry) {
         if let Some((_, existing)) = self.bindings.iter_mut().find(|(k, _)| *k == name) {
             *existing = value;
         } else {
@@ -339,10 +345,8 @@ impl Context {
     ///
     /// Returns [`Error::InvalidJson`] if `json` is not valid JSON.
     pub fn bind_json(&mut self, name: impl Into<String>, json: &str) -> Result<&mut Self> {
-        let temp = Bump::new();
-        let parsed = Value::from_json_str(&temp, json)?;
-        let bound = BoundValue::from_value(parsed);
-        self.set_binding(name.into(), bound);
+        let value = StoredValue::from_json(json)?;
+        self.set_binding(name.into(), Entry::Data(value));
         Ok(self)
     }
 
@@ -350,8 +354,10 @@ impl Context {
     ///
     /// Accepts Rust primitives (`bool`, integers, `f64`, `&str`, `String`), WTF-8 strings,
     /// [`ValueRef`] handles, and [`Binding::null`] / [`Binding::undefined`].
+    /// A [`ValueRef`] is copied, preserving sequences and replacing any
+    /// functions (including nested ones) with undefined.
     pub fn bind(&mut self, name: impl Into<String>, value: impl Into<Binding>) -> &mut Self {
-        self.set_binding(name.into(), value.into().0);
+        self.set_binding(name.into(), Entry::Data(StoredValue::new(&value.into().0)));
         self
     }
 
@@ -374,15 +380,13 @@ impl Context {
         if lookup_builtin(&name).is_some() {
             return self;
         }
-        let boxed: Box<UserFn> = Box::new(implementation);
-        if let Some((_, existing_arity, existing_fn)) =
-            self.functions.iter_mut().find(|(k, _, _)| *k == name)
-        {
-            *existing_arity = arity;
-            *existing_fn = boxed;
-        } else {
-            self.functions.push((name, arity, boxed));
-        }
+        self.set_binding(
+            name,
+            Entry::Function {
+                arity,
+                implementation: Box::new(implementation),
+            },
+        );
         self
     }
 
@@ -401,7 +405,6 @@ impl Context {
     /// Clears all bindings, custom functions, and limits, and resets internal arena storage.
     pub fn clear(&mut self) -> &mut Self {
         self.bindings.clear();
-        self.functions.clear();
         self.max_depth = None;
         self.time_limit = None;
         self.arena.reset();
@@ -409,11 +412,9 @@ impl Context {
     }
 
     fn can_project(&self) -> bool {
-        self.functions.is_empty()
-            && !self
-                .bindings
-                .iter()
-                .any(|(name, _)| lookup_builtin(name).is_some())
+        self.bindings
+            .iter()
+            .all(|(name, entry)| matches!(entry, Entry::Data(_)) && lookup_builtin(name).is_none())
     }
 
     fn evaluate_parsed<'a>(
@@ -424,14 +425,15 @@ impl Context {
         let input = wrap_root_input(&self.arena, input);
         let evaluator = Evaluator::new(&self.arena, input, self.max_depth, self.time_limit);
         let frame = Frame::new_in(&self.arena);
-        for (name, value) in &self.bindings {
-            frame.bind(name, value.to_value(&self.arena));
-        }
-        for (name, arity, func) in &self.functions {
-            frame.bind(
-                name,
-                Value::nativefn_user(&self.arena, name, *arity, func.as_ref()),
-            );
+        for (name, entry) in &self.bindings {
+            let value = match entry {
+                Entry::Data(value) => value.get(),
+                Entry::Function {
+                    arity,
+                    implementation,
+                } => Value::nativefn_user(&self.arena, name, *arity, implementation.as_ref()),
+            };
+            frame.bind(name, value);
         }
         evaluator.evaluate(&expr.ast, input, &frame).map(ValueRef)
     }
@@ -502,12 +504,130 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
     use regress::Regex;
 
     use super::*;
+
+    #[test]
+    fn nested_undefined_serializes_as_valid_json() -> Result<()> {
+        let mut ctx = Context::new();
+        ctx.register_function("build", 0, |f, _| {
+            let u = f.undefined();
+            Ok(f.object([
+                ("first", u),
+                ("array", f.array([u, f.number(1), u, f.number(3), u])),
+                ("middle", u),
+                ("empty", f.object([("u", u)])),
+                ("last", u),
+            ]))
+        });
+        let result = ctx.evaluate_empty(&Expression::parse("$build()")?)?;
+        let expected = r#"{"array":[null,1,null,3,null],"empty":{}}"#;
+        assert_eq!(result.to_json().as_deref(), Some(expected));
+        let pretty = result.to_json_pretty().unwrap();
+        let parser = Context::new();
+        assert_eq!(parser.parse_json(&pretty)?, parser.parse_json(expected)?);
+        assert_eq!(
+            ctx.evaluate_empty(&Expression::parse("$string($build())")?)?,
+            expected
+        );
+        assert_eq!(Value::undefined().serialize(false), "");
+
+        let mut source = Context::new();
+        let matched = source.evaluate_empty(&Expression::parse(r#"(/a/)("aba")"#)?)?;
+        ctx.bind("matched", matched);
+        assert_eq!(
+            ctx.evaluate_empty(&Expression::parse("$matched")?)?
+                .to_json()
+                .as_deref(),
+            Some(r#"{"match":"a","start":0,"end":1,"groups":[]}"#)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rebinding_preserves_sequence_focus_and_plain_arrays() -> Result<()> {
+        let mut ctx = Context::new();
+        let eval = Expression::parse(r#"$eval("a[0]", $items)"#)?;
+        for (path, expected) in [("items[a>0]", "[1,2]"), ("items", "1")] {
+            let mut source = Context::new();
+            let items = source
+                .evaluate_json(&Expression::parse(path)?, r#"{"items":[{"a":1},{"a":2}]}"#)?;
+            ctx.bind("items", items);
+            drop(source);
+            assert_eq!(
+                ctx.evaluate_empty(&eval)?.to_json().as_deref(),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_share_storage_across_evaluations_and_reset() -> Result<()> {
+        let mut ctx = Context::new();
+        ctx.bind_json("data", r#"{"items":[1,2,3]}"#)?;
+        let expr = Expression::parse("$data.items")?;
+        let doc = ctx.parse_json("{}")?;
+        let first = ctx.evaluate(&expr, doc)?;
+        let second = ctx.evaluate(&expr, doc)?;
+        assert!(std::ptr::eq(first.0, second.0));
+        let ptr = std::ptr::from_ref(first.0).cast::<()>();
+        ctx.reset();
+        for i in 0..32 {
+            ctx.bind(format!("v{i}"), i);
+        }
+        let mut moved = Box::new(ctx);
+        let after_reset = moved.evaluate_json(&expr, "{}")?;
+        assert_eq!(std::ptr::from_ref(after_reset.0).cast::<()>(), ptr);
+        assert_eq!(after_reset.to_json().as_deref(), Some("[1,2,3]"));
+        moved.bind_json("data", r#"{"items":[4]}"#)?;
+        assert_eq!(
+            moved.evaluate_empty(&expr)?.to_json().as_deref(),
+            Some("[4]")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn last_binding_wins_across_functions_and_values() -> Result<()> {
+        let mut ctx = Context::new();
+        let variable = Expression::parse("$x")?;
+        let call = Expression::parse("$x()")?;
+        ctx.register_function("x", 0, |f, _| Ok(f.number(2)))
+            .bind("x", 5);
+        assert_eq!(ctx.evaluate_empty(&variable)?, 5_i64);
+        assert!(ctx.evaluate_empty(&call).is_err());
+        assert!(ctx.can_project());
+        ctx.register_function("x", 0, |f, _| Ok(f.number(3)));
+        assert!(!ctx.can_project());
+        assert!(ctx.bind_json("x", "{").is_err());
+        assert_eq!(ctx.evaluate_empty(&call)?, 3_i64);
+        ctx.bind_json("x", "7")?;
+        assert_eq!(ctx.evaluate_empty(&variable)?, 7_i64);
+        ctx.register_function("x", 0, |f, _| Ok(f.number(4)))
+            .bind("x", Binding::undefined());
+        assert!(ctx.evaluate_empty(&variable)?.is_undefined());
+        Ok(())
+    }
+
+    #[test]
+    fn value_ref_partial_equality_and_checked_truthiness() -> Result<()> {
+        let mut ctx = Context::new();
+        for src in ["function($x){$x}", "$sum", "0/0", "[0/0]"] {
+            let value = ctx.evaluate_empty(&Expression::parse(src)?)?;
+            let copy = value;
+            assert_ne!(value, copy);
+        }
+        for src in ["1/0", "[1, 1/0]", "[0, [-1/0]]"] {
+            let value = ctx.evaluate_empty(&Expression::parse(src)?)?;
+            assert_eq!(value.is_truthy().unwrap_err().code(), "D1001");
+        }
+        assert!(!ctx
+            .evaluate_empty(&Expression::parse("$missing")?)?
+            .is_truthy()?);
+        Ok(())
+    }
 
     #[test]
     fn register_function_simple() {
@@ -1472,20 +1592,13 @@ mod tests {
         let v2 = ctx2.evaluate_empty(&expr)?;
         assert_eq!(v1, v2);
 
-        // Hash consistency across contexts.
-        let hash_val = |v: ValueRef<'_>| {
-            let mut h = DefaultHasher::new();
-            v.hash(&mut h);
-            h.finish()
-        };
-        assert_eq!(hash_val(v1), hash_val(v2));
         assert!(format!("{v1:?}").contains("42"));
         assert!(format!("{v1}").contains("42"));
 
         // Predicates and typed getters.
         assert!(v1.is_object());
         assert!(!v1.is_array());
-        assert!(v1.is_truthy());
+        assert!(v1.is_truthy()?);
         assert_eq!(v1.len(), 9);
         assert!(!v1.is_empty());
         assert_eq!(v1.as_bool(), None);
@@ -1497,7 +1610,7 @@ mod tests {
         assert_eq!(v1.get("missing"), None);
 
         let b = v1.get("b").unwrap();
-        assert!(b.is_bool() && b.is_truthy() && b.as_bool() == Some(true));
+        assert!(b.is_bool() && b.is_truthy()? && b.as_bool() == Some(true));
         assert_eq!(b, true);
         assert_ne!(b, false);
         assert_ne!(b, v1);
@@ -1522,7 +1635,6 @@ mod tests {
         assert_ne!(n, 41_u64);
         assert_eq!(n, 42_i64);
         assert_ne!(n, 41_i64);
-        assert_ne!(hash_val(n), hash_val(b));
 
         let neg = v1.get("neg").unwrap();
         assert_eq!(neg.as_u64(), None);
@@ -1539,7 +1651,7 @@ mod tests {
         assert_ne!(s, "bye");
 
         let nu = v1.get("nu").unwrap();
-        assert!(nu.is_null() && !nu.is_truthy());
+        assert!(nu.is_null() && !nu.is_truthy()?);
 
         // Array and range iterators (forward, backward, exact size, Debug).
         let arr = v1.get("arr").unwrap();

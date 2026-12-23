@@ -268,7 +268,7 @@ impl<'a> Value<'a> {
     }
 
     pub fn range_from(arena: &'a Bump, range: &'a Range) -> &'a mut Value<'a> {
-        arena.alloc(Value::Range(range.clone()))
+        Value::range(arena, range.start(), range.end())
     }
 
     pub fn is_undefined(&self) -> bool {
@@ -601,8 +601,8 @@ impl<'a> Value<'a> {
             Self::Null => Value::null(arena),
             Self::Number(n) => Value::number(arena, *n),
             Self::Bool(b) => arena.alloc(Value::Bool(*b)),
-            Self::String(s) => arena.alloc(Value::String(s.clone())),
-            Self::Array(a, f) => Value::array_from(arena, a.clone(), *f),
+            Self::String(s) => Value::string_wtf8(arena, s.as_wtf8()),
+            Self::Array(_, flags) => self.clone_array_with_flags(arena, *flags),
             Self::Object(o) => Value::object_from(o, arena),
             Self::Lambda { ast, input, frame } => Value::lambda(arena, ast, input, *frame),
             Self::NativeFn { name, arity, func } => arena.alloc(Value::NativeFn {
@@ -631,7 +631,13 @@ impl<'a> Value<'a> {
 
     pub fn clone_array_with_flags(&self, arena: &'a Bump, flags: ArrayFlags) -> &'a mut Value<'a> {
         match *self {
-            Value::Array(ref array, _) => arena.alloc(Value::Array(array.clone(), flags)),
+            // The source may be a persistent binding. Keep temporary copies
+            // in the evaluation arena so reset reclaims their backing storage.
+            Value::Array(ref array, _) => Value::array_from(
+                arena,
+                BumpVec::from_iter_in(array.iter().copied(), arena),
+                flags,
+            ),
             _ => panic!("Not an array"),
         }
     }
@@ -681,6 +687,9 @@ pub enum ValueKind<'a> {
 }
 
 /// Read-only view of a JSONata value tied to an evaluation [`Context`](crate::Context).
+///
+/// Equality follows JSONata semantics. For example, lambdas and NaN compare
+/// unequal even to themselves, so this type implements only [`PartialEq`].
 #[derive(Clone, Copy)]
 pub struct ValueRef<'a>(pub(crate) &'a Value<'a>);
 
@@ -758,10 +767,13 @@ impl<'a> ValueRef<'a> {
         self.0.is_function()
     }
 
-    /// Returns `true` if this value is truthy according to JSONata's `$boolean` rules.
-    #[must_use]
-    pub fn is_truthy(self) -> bool {
-        self.0.is_truthy()
+    /// Applies JSONata's boolean coercion, treating undefined as false.
+    ///
+    /// # Errors
+    ///
+    /// Returns `D1001` for infinity, including infinity in an array.
+    pub fn is_truthy(self) -> Result<bool> {
+        self.0.is_truthy_checked()
     }
 
     /// Returns the boolean value if this value is a boolean.
@@ -884,6 +896,7 @@ impl<'a> ValueRef<'a> {
     }
 
     /// Serializes this value to compact JSON, returning `None` for `undefined`.
+    /// Undefined fields are omitted and undefined array members become `null`.
     #[must_use]
     pub fn to_json(self) -> Option<String> {
         if self.0.is_undefined() {
@@ -893,7 +906,7 @@ impl<'a> ValueRef<'a> {
         }
     }
 
-    /// Serializes this value to pretty-printed JSON, returning `None` for `undefined`.
+    /// Like [`Self::to_json`], with pretty-printed output.
     #[must_use]
     pub fn to_json_pretty(self) -> Option<String> {
         if self.0.is_undefined() {
