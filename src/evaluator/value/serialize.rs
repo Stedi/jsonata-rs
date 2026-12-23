@@ -547,12 +547,10 @@ mod tests {
     fn regex_and_escaped_strings_produce_valid_json() {
         let arena = Bump::new();
         let arr = Value::array(&arena, ArrayFlags::empty());
-        let regex_backslash = arena.alloc(Value::Regex(Box::new(
-            RegexLiteral::new(r"\d+", false, false).unwrap(),
-        )));
-        let regex_quote = arena.alloc(Value::Regex(Box::new(
-            RegexLiteral::new("\"", false, false).unwrap(),
-        )));
+        let regex_backslash = RegexLiteral::new(r"\d+", false, false).unwrap();
+        let regex_backslash = arena.alloc(Value::Regex(&regex_backslash));
+        let regex_quote = RegexLiteral::new("\"", false, false).unwrap();
+        let regex_quote = arena.alloc(Value::Regex(&regex_quote));
         arr.push(regex_backslash);
         arr.push(regex_quote);
         assert_eq!(arr.serialize(false), r#"["",""]"#);

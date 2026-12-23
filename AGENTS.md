@@ -17,7 +17,7 @@
 
 ## Public API
 
-The crate exports `Expression`, `Context`, `Binding`, `ValueRef`, `ValueKind`, `ValueMembers`, `ValueEntries`, `FunctionContext`, `Error`, `Result`, and the `wtf8` module. Internal arena allocation (`bumpalo`) and object map storage (`hashbrown`) are crate-private and must not appear in public types or signatures.
+The crate exports `Expression`, `Context`, `Binding`, `ValueRef`, `ValueKind`, `ValueMembers`, `ValueEntries`, `FunctionContext`, `Error`, `Result`, and the `wtf8` module. Internal arena allocation (`bumpalo`) and object map storage (`hashbrown`) are crate-private and must not appear in public types or signatures. Heap-owning callable state lives in `src/arena.rs` typed arenas so destructors run on reset and drop.
 
 ## Releases and dependency updates
 

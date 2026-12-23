@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bumpalo::Bump;
 
+mod arena;
 mod bindings;
 mod datetime;
 mod errors;
@@ -17,6 +18,7 @@ pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ValueEntries, ValueKind, ValueMembers, ValueRef};
 
+pub(crate) use arena::Arena;
 use bindings::StoredValue;
 use evaluator::{
     frame::Frame,
@@ -162,11 +164,9 @@ impl BoundValue {
             Self::Range(_, _) => true,
             Self::Array(items, _) => items.iter().any(Self::contains_range),
             Self::Object(entries) => entries.iter().any(|(_, value)| value.contains_range()),
-            Self::Undefined
-            | Self::Null
-            | Self::Bool(_)
-            | Self::Number(_)
-            | Self::String(_) => false,
+            Self::Undefined | Self::Null | Self::Bool(_) | Self::Number(_) | Self::String(_) => {
+                false
+            }
         }
     }
 
@@ -310,7 +310,7 @@ enum Entry {
 /// the same name replaces its previous value. Data is stored once per binding
 /// and remains available across evaluations and [`Context::reset`].
 pub struct Context {
-    arena: Bump,
+    arena: Arena,
     bindings: Vec<(String, Entry)>,
     max_depth: Option<usize>,
     time_limit: Option<Duration>,
@@ -338,7 +338,7 @@ impl Context {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            arena: Bump::new(),
+            arena: Arena::new(),
             bindings: Vec::new(),
             max_depth: None,
             time_limit: None,
@@ -1969,7 +1969,7 @@ mod tests {
         let eval = |expr: &str, input: &str| Expression::parse(expr).unwrap().evaluate_json(input);
 
         // Empty array must not eagerly validate a variable predicate.
-        let arena = Bump::new();
+        let arena = Arena::new();
         let ast = parser::parse("[][$x]").unwrap();
         let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
         let frame = Frame::new_in(&arena);

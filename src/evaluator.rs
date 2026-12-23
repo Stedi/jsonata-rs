@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::parser::ast::*;
 use crate::wtf8::Wtf8String;
-use crate::{Error, Result};
+use crate::{Arena, Error, Result};
 
 type EvalResult<T> = std::result::Result<T, Box<Error>>;
 
@@ -132,7 +132,7 @@ struct EvaluatorInternal {
 
 #[derive(Debug)]
 pub struct Evaluator<'a> {
-    arena: &'a Bump,
+    arena: &'a Arena,
     root_input: &'a Value<'a>,
     has_limits: bool,
     internal: RefCell<EvaluatorInternal>,
@@ -140,7 +140,7 @@ pub struct Evaluator<'a> {
 
 impl<'a> Evaluator<'a> {
     pub fn new(
-        arena: &'a Bump,
+        arena: &'a Arena,
         root_input: &'a Value<'a>,
         max_depth: Option<usize>,
         time_limit: Option<Duration>,
@@ -262,7 +262,7 @@ impl<'a> Evaluator<'a> {
                 ref pattern,
                 ref update,
                 ref delete,
-            } => Value::transformer(self.arena, pattern, update, delete),
+            } => Value::transformer(self.arena, pattern, update, delete.as_deref()),
             AstKind::Regex(ref regex_literal) => self.evaluate_regex(regex_literal),
             AstKind::PartialArg => return Self::err_partial_arg(node.char_index),
             _ => unimplemented!("TODO: node kind not yet supported: {:#?}", node.kind),
@@ -372,7 +372,7 @@ impl<'a> Evaluator<'a> {
     #[inline(never)]
     fn evaluate_regex(&self, regex_literal: &RegexLiteral) -> &'a Value<'a> {
         self.arena
-            .alloc(Value::Regex(Box::new(regex_literal.clone())))
+            .alloc(Value::Regex(self.arena.store_regex(regex_literal)))
     }
 
     #[inline(never)]
@@ -2122,7 +2122,7 @@ impl<'a> Evaluator<'a> {
         // Trampoline loop for tail-call optimization
         // TODO: This loop needs help
         while let Value::Lambda {
-            ref ast,
+            ast,
             input: lambda_input,
             frame: lambda_frame,
             ..
@@ -2214,7 +2214,7 @@ impl<'a> Evaluator<'a> {
     ) -> EvalResult<&'a Value<'a>> {
         match evaluated_proc {
             Value::Lambda {
-                ref ast,
+                ast,
                 frame: lambda_frame,
                 input: lambda_input,
                 ..
@@ -2247,16 +2247,16 @@ impl<'a> Evaluator<'a> {
                 self.call_native_fn(name, *func, char_index, input, evaluated_args, frame)
             }
             Value::Transformer {
-                ref pattern,
-                ref update,
-                ref delete,
-            } => self.call_transformer(char_index, evaluated_args, pattern, update, delete, frame),
-            Value::Regex(ref regex_literal) => {
+                pattern,
+                update,
+                delete,
+            } => self.call_transformer(char_index, evaluated_args, pattern, update, *delete, frame),
+            Value::Regex(regex_literal) => {
                 self.apply_regex_boxed(char_index, regex_literal, evaluated_args)
             }
             Value::RegexNext {
-                ref regex,
-                ref text,
+                regex,
+                text,
                 offset,
             } => self.build_regex_match_boxed(char_index, regex, text.as_str(), *offset, true),
             _ => Err(Box::new(Error::T1006InvokedNonFunction(
@@ -2341,7 +2341,7 @@ impl<'a> Evaluator<'a> {
         evaluated_args: &[&'a Value<'a>],
         pattern: &Ast,
         update: &Ast,
-        delete: &Option<Box<Ast>>,
+        delete: Option<&Ast>,
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
         let input = match evaluated_args {
@@ -2372,7 +2372,7 @@ impl<'a> Evaluator<'a> {
     fn apply_regex_boxed(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         evaluated_args: &[&'a Value<'a>],
     ) -> EvalResult<&'a Value<'a>> {
         self.apply_regex(char_index, regex_literal, evaluated_args)
@@ -2383,7 +2383,7 @@ impl<'a> Evaluator<'a> {
     fn build_regex_match_boxed(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         text: &str,
         offset: usize,
         is_next: bool,
@@ -2395,7 +2395,7 @@ impl<'a> Evaluator<'a> {
     fn apply_regex(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         evaluated_args: &[&'a Value<'a>],
     ) -> Result<&'a Value<'a>> {
         let Some(arg) = evaluated_args.first().copied() else {
@@ -2411,7 +2411,7 @@ impl<'a> Evaluator<'a> {
     fn build_regex_match(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         text: &str,
         offset: usize,
         is_next: bool,
@@ -2443,7 +2443,7 @@ impl<'a> Evaluator<'a> {
         }
         obj.insert("groups", groups);
         let next_fn = self.arena.alloc(Value::RegexNext {
-            regex: std::boxed::Box::new(regex_literal.clone()),
+            regex: regex_literal,
             text: bumpalo::collections::String::from_str_in(text, self.arena),
             offset: m.end(),
         });
@@ -2456,7 +2456,7 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         pattern_ast: &Ast,
         update_ast: &Ast,
-        delete_ast: &Option<Box<Ast>>,
+        delete_ast: Option<&Ast>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         if input.is_undefined() {
@@ -2763,7 +2763,7 @@ mod tests {
         );
 
         // Deeply nested object inside array of arrays must not mutate caller-owned Value
-        let arena = Bump::new();
+        let arena = Arena::new();
         let inner = Value::object(&arena);
         inner.insert("x", Value::number(&arena, 1.0));
         let inner_arr = Value::array(&arena, ArrayFlags::empty());
@@ -2862,7 +2862,7 @@ mod tests {
         }
 
         // Nested Value::Range inside an array in input belongs to the cloned copy and must not falsely trigger D1014
-        let arena = Bump::new();
+        let arena = Arena::new();
         let range_arr = Value::array(&arena, ArrayFlags::empty());
         range_arr.push(Value::range(&arena, 1, 3));
         let root_with_range = Value::object(&arena);
@@ -3111,7 +3111,7 @@ mod tests {
 
     #[test]
     fn partial_arg_outside_function_call_returns_u2000() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
         let frame = Frame::new_in(&arena);
         let ast = Ast::new(AstKind::PartialArg, 7);

@@ -118,7 +118,7 @@ pub struct FunctionContext<'a, 'e> {
     pub(crate) input: &'a Value<'a>,
     pub(crate) frame: Frame<'a>,
     pub(crate) evaluator: &'e Evaluator<'a>,
-    pub(crate) arena: &'a Bump,
+    pub(crate) arena: &'a crate::Arena,
 }
 
 impl fmt::Debug for FunctionContext<'_, '_> {
@@ -2490,14 +2490,17 @@ mod simple_builtin_tests {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
     use crate::evaluator::frame::Frame;
     use crate::evaluator::value::Value;
     use crate::evaluator::Evaluator;
-    use crate::{Context, Error, Expression};
+    use crate::{Arena, Context, Error, Expression};
 
-    fn eval_with_range<'a>(arena: &'a Bump, expr: &str, start: isize, end: isize) -> &'a Value<'a> {
+    fn eval_with_range<'a>(
+        arena: &'a Arena,
+        expr: &str,
+        start: isize,
+        end: isize,
+    ) -> &'a Value<'a> {
         let ast = crate::parser::parse(expr).expect("expression should parse");
         let evaluator = Evaluator::new(arena, Value::undefined(), None, None);
         let frame = Frame::new_in(arena);
@@ -2519,7 +2522,7 @@ mod tests {
 
     #[test]
     fn append_preserves_array_and_range_flags_and_validates_args() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         assert_eq!(
             Expression::parse("$append([], 1)")
@@ -2563,7 +2566,7 @@ mod tests {
 
     #[test]
     fn boolean_handles_range_variants_and_implicit_context() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         for (start, end, expected) in [
             (0, 0, false),
@@ -2614,7 +2617,7 @@ mod tests {
 
     #[test]
     fn range_values_work_with_reduce_zip_sort_and_single() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         assert_eq!(
             eval_with_range(&arena, "$reduce($r, function($a, $b) { $a + $b })", 1, 4).as_f64(),
@@ -2667,7 +2670,7 @@ mod tests {
 
     #[test]
     fn count_handles_range_and_required_arg_checks() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         assert_eq!(eval_with_range(&arena, "$count($r)", 1, 5).as_f64(), 5.0);
 
@@ -2790,16 +2793,14 @@ mod pattern_tests {
 
 #[cfg(test)]
 mod url_sift_clone_tests {
-    use bumpalo::Bump;
-
     use crate::evaluator::frame::Frame;
     use crate::evaluator::value::Value;
     use crate::evaluator::Evaluator;
-    use crate::{Context, Error, Expression};
+    use crate::{Arena, Context, Error, Expression};
 
     #[test]
     fn clone_deep_copies_nested_objects_and_arrays() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let frame = Frame::new_in(&arena);
         let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
 

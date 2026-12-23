@@ -546,15 +546,13 @@ impl<'a> Analyzer<'a> {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
     use super::{builtin_uses_implicit_ctx, has_modifiers, FieldMask};
     use crate::evaluator::frame::Frame;
     use crate::evaluator::value::{ArrayFlags, Value};
     use crate::evaluator::Evaluator;
-    use crate::Expression;
+    use crate::{Arena, Expression};
 
-    fn eval_value<'a>(arena: &'a Bump, expr: &Expression, input: &'a Value<'a>) -> &'a Value<'a> {
+    fn eval_value<'a>(arena: &'a Arena, expr: &Expression, input: &'a Value<'a>) -> &'a Value<'a> {
         let input = if input.is_array() && !input.has_flags(ArrayFlags::WRAPPED) {
             Value::wrap_in_array(arena, input, ArrayFlags::WRAPPED)
         } else {
@@ -569,11 +567,11 @@ mod tests {
         let expr = Expression::parse(expr_str).unwrap();
         let mask = FieldMask::from_ast(expr.ast());
 
-        let arena_full = Bump::new();
+        let arena_full = Arena::new();
         let full_input = Value::from_json_str(&arena_full, json).unwrap();
         let full_res = eval_value(&arena_full, &expr, full_input);
 
-        let arena_proj = Bump::new();
+        let arena_proj = Arena::new();
         let proj_input = Value::from_json_str_projected(&arena_proj, json, mask.as_ref()).unwrap();
         let proj_res = eval_value(&arena_proj, &expr, proj_input);
 
@@ -913,7 +911,7 @@ mod tests {
             let compiled = Expression::parse(expr).unwrap();
             let mut ctx = crate::Context::new();
             let via_eval_json = ctx.evaluate_json(&compiled, doc).unwrap();
-            let arena_b = Bump::new();
+            let arena_b = Arena::new();
             let full_val = Value::from_json_str(&arena_b, doc).unwrap();
             let via_full = eval_value(&arena_b, &compiled, full_val);
             assert_eq!(via_eval_json.0, via_full);
@@ -941,7 +939,7 @@ mod tests {
         assert!(mask.is_some());
 
         // Malformed JSON inside a skipped key must still return InvalidJson.
-        let arena = Bump::new();
+        let arena = Arena::new();
         let bad = r#"{"a": {"b": 1}, "skipped": [1, 2, tru]}"#;
         assert!(Value::from_json_str_projected(&arena, bad, mask.as_ref()).is_err());
 
@@ -1056,7 +1054,7 @@ mod tests {
             let compiled = Expression::parse(expr).unwrap();
             let mut ctx = crate::Context::new();
             let via_eval_json = ctx.evaluate_json(&compiled, &doc).unwrap();
-            let arena_b = Bump::new();
+            let arena_b = Arena::new();
             let full_val = Value::from_json_str(&arena_b, &doc).unwrap();
             let via_full = eval_value(&arena_b, &compiled, full_val);
             assert_eq!(

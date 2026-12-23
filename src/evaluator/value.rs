@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
-use bumpalo::boxed::Box;
 use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
@@ -10,7 +9,7 @@ use super::frame::Frame;
 use super::functions::{BuiltinFn, UserFn};
 use crate::parser::ast::{Ast, AstKind, RegexLiteral};
 use crate::wtf8::{Wtf8Slice, Wtf8String};
-use crate::{Error, Result};
+use crate::{Arena, Error, Result};
 
 pub mod impls;
 pub mod iterator;
@@ -93,20 +92,20 @@ pub const FALSE: Value = Value::Bool(false);
 /// cloning any part of the input that should be kept in the output, avoiding heap allocations for
 /// every Value, and allowing structural sharing.
 ///
-/// Values are all allocated in a Bump arena, making them contiguous in memory and further avoiding
-/// heap allocations for every one.
+/// Values use the bump allocator in [`Arena`]. Callable values borrow their
+/// syntax trees and compiled regexes so resetting or dropping the arena releases them.
 pub(crate) enum Value<'a> {
     Undefined,
     Null,
     Number(f64),
     Bool(bool),
     String(Wtf8String<'a>),
-    Regex(std::boxed::Box<RegexLiteral>),
+    Regex(&'a RegexLiteral),
     Array(BumpVec<'a, &'a Value<'a>>, ArrayFlags),
     Object(ObjectMap<'a>),
     Range(Range<'a>),
     Lambda {
-        ast: Box<'a, Ast>,
+        ast: &'a Ast,
         input: &'a Value<'a>,
         frame: Frame<'a>,
     },
@@ -116,12 +115,12 @@ pub(crate) enum Value<'a> {
         func: NativeFunc<'a>,
     },
     Transformer {
-        pattern: std::boxed::Box<Ast>,
-        update: std::boxed::Box<Ast>,
-        delete: Option<std::boxed::Box<Ast>>,
+        pattern: &'a Ast,
+        update: &'a Ast,
+        delete: Option<&'a Ast>,
     },
     RegexNext {
-        regex: std::boxed::Box<RegexLiteral>,
+        regex: &'a RegexLiteral,
         text: BumpString<'a>,
         offset: usize,
     },
@@ -212,13 +211,13 @@ impl<'a> Value<'a> {
     }
 
     pub fn lambda(
-        arena: &'a Bump,
+        arena: &'a Arena,
         node: &Ast,
         input: &'a Value<'a>,
         frame: Frame<'a>,
     ) -> &'a mut Value<'a> {
         arena.alloc(Value::Lambda {
-            ast: Box::new_in(node.clone(), arena),
+            ast: arena.store_ast(node),
             input,
             frame,
         })
@@ -251,15 +250,15 @@ impl<'a> Value<'a> {
     }
 
     pub fn transformer(
-        arena: &'a Bump,
-        pattern: &std::boxed::Box<Ast>,
-        update: &std::boxed::Box<Ast>,
-        delete: &Option<std::boxed::Box<Ast>>,
+        arena: &'a Arena,
+        pattern: &Ast,
+        update: &Ast,
+        delete: Option<&Ast>,
     ) -> &'a mut Value<'a> {
         arena.alloc(Value::Transformer {
-            pattern: pattern.clone(),
-            update: update.clone(),
-            delete: delete.clone(),
+            pattern: arena.store_ast(pattern),
+            update: arena.store_ast(update),
+            delete: delete.map(|node| arena.store_ast(node)),
         })
     }
 
@@ -448,7 +447,7 @@ impl<'a> Value<'a> {
 
     pub fn arity(&self) -> usize {
         match *self {
-            Value::Lambda { ref ast, .. } => {
+            Value::Lambda { ast, .. } => {
                 if let AstKind::Lambda { ref args, .. } = ast.kind {
                     args.len()
                 } else {
@@ -604,7 +603,11 @@ impl<'a> Value<'a> {
             Self::String(s) => Value::string_wtf8(arena, s.as_wtf8()),
             Self::Array(_, flags) => self.clone_array_with_flags(arena, *flags),
             Self::Object(o) => Value::object_from(o, arena),
-            Self::Lambda { ast, input, frame } => Value::lambda(arena, ast, input, *frame),
+            Self::Lambda { ast, input, frame } => arena.alloc(Value::Lambda {
+                ast,
+                input,
+                frame: *frame,
+            }),
             Self::NativeFn { name, arity, func } => arena.alloc(Value::NativeFn {
                 name: arena.alloc_str(name),
                 arity: *arity,
@@ -614,15 +617,19 @@ impl<'a> Value<'a> {
                 pattern,
                 update,
                 delete,
-            } => Value::transformer(arena, pattern, update, delete),
+            } => arena.alloc(Value::Transformer {
+                pattern,
+                update,
+                delete: *delete,
+            }),
             Self::Range(range) => Value::range_from(arena, range),
-            Self::Regex(regex) => arena.alloc(Value::Regex(regex.clone())),
+            Self::Regex(regex) => arena.alloc(Value::Regex(regex)),
             Self::RegexNext {
                 regex,
                 text,
                 offset,
             } => arena.alloc(Value::RegexNext {
-                regex: regex.clone(),
+                regex,
                 text: BumpString::from_str_in(text.as_str(), arena),
                 offset: *offset,
             }),
@@ -951,9 +958,8 @@ mod tests {
         assert!(Value::range(&arena, -1, -1).is_truthy());
         assert!(Value::range(&arena, 0, 1).is_truthy());
         assert!(Value::range(&arena, -1, 0).is_truthy());
-        let regex = arena.alloc(Value::Regex(Box::new(
-            crate::parser::expressions::RegexLiteral::new("abc", false, false).unwrap(),
-        )));
+        let literal = crate::parser::expressions::RegexLiteral::new("abc", false, false).unwrap();
+        let regex = arena.alloc(Value::Regex(&literal));
         assert!(!regex.is_truthy());
         assert!(!regex.is_truthy_checked().unwrap());
     }
@@ -1004,7 +1010,7 @@ mod tests {
 
     #[test]
     fn transformer_arity_and_map() {
-        let arena = Bump::new();
+        let arena = crate::Arena::new();
         let transformer_ast = crate::parser::parse(r#"|$|{"b": 2}|"#).unwrap();
         let evaluator = crate::evaluator::Evaluator::new(&arena, Value::undefined(), None, None);
         let frame = crate::evaluator::frame::Frame::new_in(&arena);
