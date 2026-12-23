@@ -8,6 +8,7 @@ fix:
     cargo sort --workspace --grouped
 
 # Fast local check using kache automatically when installed.
+[positional-arguments]
 check *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -18,6 +19,7 @@ check *args:
     cargo check --all-targets --all-features "$@"
 
 # Fast local test run using kache automatically when installed.
+[positional-arguments]
 test *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -28,6 +30,7 @@ test *args:
     cargo test --all-features "$@"
 
 # Inner-loop tests skipping the 1,485-function testsuite binary while iterating.
+[positional-arguments]
 test-fast *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -38,6 +41,7 @@ test-fast *args:
     cargo test --all-features --lib --test regressions "$@"
 
 # Fast local WASM test run using kache automatically when installed.
+[positional-arguments]
 test-wasm *args:
     #!/usr/bin/env bash
     set -euo pipefail
