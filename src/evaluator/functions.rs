@@ -874,10 +874,9 @@ pub fn fn_count<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 1);
 
-    let arg = args
-        .first()
-        .copied()
-        .unwrap_or_else(|| context.input.unwrap_wrapped());
+    let Some(&arg) = args.first() else {
+        bad_arg!(context, 1);
+    };
 
     let count = match arg {
         Value::Array(a, _) => a.len() as f64,
@@ -2527,14 +2526,8 @@ mod tests {
             5.0
         );
 
-        assert_eq!(eval_ok(&arena, "$count()", Some("[1, 2, 3]")).as_f64(), 3.0);
-        assert_eq!(eval_ok(&arena, "$count()", None).as_f64(), 0.0);
-        assert!(matches!(
-            eval_err("$count(1, 2)", Some("{}")),
-            Error::T0410ArgumentNotValid(_, 2, _, _)
-        ));
-
         for expr in [
+            "$count()",
             "$max()",
             "$min()",
             "$merge()",
