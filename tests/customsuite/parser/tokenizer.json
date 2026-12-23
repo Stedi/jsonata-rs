@@ -73,19 +73,34 @@
     "result": true
   },
   {
-    "comment": "Duplicate i flag rejected",
+    "comment": "Duplicate i flag rejected in function call",
     "expr": "$contains(\"a\", /a/ii)",
-    "code": "S0303"
+    "code": "S0202"
   },
   {
-    "comment": "Duplicate m flag rejected",
+    "comment": "Duplicate m flag rejected in function call",
     "expr": "$contains(\"a\", /a/mm)",
-    "code": "S0303"
+    "code": "S0202"
   },
   {
-    "comment": "Unsupported g flag rejected",
+    "comment": "Unsupported g flag rejected in function call",
     "expr": "$contains(\"a\", /a/g)",
-    "code": "S0303"
+    "code": "S0202"
+  },
+  {
+    "comment": "Standalone duplicate i flag is a syntax error",
+    "expr": "/a/ii",
+    "code": "S0201"
+  },
+  {
+    "comment": "Standalone duplicate m flag is a syntax error",
+    "expr": "/a/mm",
+    "code": "S0201"
+  },
+  {
+    "comment": "Standalone unsupported g flag is a syntax error",
+    "expr": "/a/g",
+    "code": "S0201"
   },
   {
     "comment": "Regex literal as object constructor value after colon",
