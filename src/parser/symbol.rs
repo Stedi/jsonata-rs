@@ -310,24 +310,24 @@ impl Symbol for Token {
                     parser.expect(TokenKind::LeftBrace)?;
                     let body = Box::new(parser.expression(0)?);
                     func = Ast::new(
-                        AstKind::Lambda {
+                        AstKind::Lambda(Box::new(LambdaAst {
                             name,
                             args,
                             body,
                             signature,
                             thunk: false,
-                        },
+                        })),
                         self.char_index,
                     );
                     parser.expect(TokenKind::RightBrace)?;
                 } else {
                     func = Ast::new(
-                        AstKind::Function {
+                        AstKind::Function(Box::new(FunctionAst {
                             name,
                             proc: Box::new(left),
                             args,
                             is_partial,
-                        },
+                        })),
                         self.char_index,
                     );
                 }
@@ -491,7 +491,7 @@ fn invalid_param_token(kind: &AstKind) -> String {
         AstKind::Unary(UnaryOp::ObjectConstructor(_)) | AstKind::GroupBy(..) => "{".to_string(),
         AstKind::Binary(op, ..) => op.to_string(),
         AstKind::OrderBy(..) => "^".to_string(),
-        AstKind::Block(..) | AstKind::Function { .. } | AstKind::Lambda { .. } => "(".to_string(),
+        AstKind::Block(..) | AstKind::Function(..) | AstKind::Lambda(..) => "(".to_string(),
         AstKind::Wildcard => "*".to_string(),
         AstKind::Descendent => "**".to_string(),
         AstKind::Parent(_) => "%".to_string(),

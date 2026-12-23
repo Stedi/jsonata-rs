@@ -102,19 +102,17 @@ fn is_parallel_readonly_bool_ast(ast: &Ast, frame: Frame<'_>) -> bool {
             is_plain_name_path_readonly(lhs)
                 && (is_ord_lit(rhs) || is_plain_name_path_readonly(rhs))
         }
-        AstKind::Function {
-            ref proc,
-            ref args,
-            is_partial: false,
-            ..
-        } => {
-            let [arg0, arg1] = args.as_slice() else {
+        AstKind::Function(ref func) if !func.is_partial => {
+            let [arg0, arg1] = func.args.as_slice() else {
                 return false;
             };
-            if !is_plain_ast(proc) || !is_plain_ast(arg1) || !is_plain_name_path_readonly(arg0) {
+            if !is_plain_ast(&func.proc)
+                || !is_plain_ast(arg1)
+                || !is_plain_name_path_readonly(arg0)
+            {
                 return false;
             }
-            let AstKind::Var(ref name) = proc.kind else {
+            let AstKind::Var(ref name) = func.proc.kind else {
                 return false;
             };
             match name.as_str() {
@@ -283,16 +281,11 @@ fn try_eval_bool_readonly<'a>(ast: &Ast, input: &'a Value<'a>) -> Option<bool> {
                 _ => None,
             }
         }
-        AstKind::Function {
-            ref proc,
-            ref args,
-            is_partial: false,
-            ..
-        } => {
-            let [arg0, arg1] = args.as_slice() else {
+        AstKind::Function(ref func) if !func.is_partial => {
+            let [arg0, arg1] = func.args.as_slice() else {
                 return None;
             };
-            let AstKind::Var(ref name) = proc.kind else {
+            let AstKind::Var(ref name) = func.proc.kind else {
                 return None;
             };
             match name.as_str() {
@@ -352,16 +345,17 @@ fn chain_ast() -> Result<&'static Ast> {
 }
 
 fn is_plain_ast(ast: &Ast) -> bool {
-    ast.predicates.is_none()
-        && ast.stages.is_none()
-        && ast.group_by.is_none()
-        && !ast.keep_array
+    !ast.keep_array
         && !ast.keep_singleton_array
         && !ast.cons_array
+        && ast
+            .modifiers
+            .as_deref()
+            .is_none_or(|m| m.predicates.is_none() && m.stages.is_none() && m.group_by.is_none())
 }
 
 fn is_plain_step(step: &Ast) -> bool {
-    is_plain_ast(step) && step.index.is_none() && !step.tuple
+    is_plain_ast(step) && step.index().is_none() && !step.tuple
 }
 
 fn push_flattened<'a>(out: &mut BumpVec<'a, &'a Value<'a>>, item: &'a Value<'a>) {
@@ -531,13 +525,9 @@ fn is_guaranteed_non_numeric_predicate(ast: &Ast, frame: Frame<'_>) -> bool {
             _,
             _,
         ) => true,
-        AstKind::Function {
-            ref proc,
-            is_partial: false,
-            ..
-        } => {
-            if is_plain_ast(proc) {
-                if let AstKind::Var(ref name) = proc.kind {
+        AstKind::Function(ref func) if !func.is_partial => {
+            if is_plain_ast(&func.proc) {
+                if let AstKind::Var(ref name) = func.proc.kind {
                     return (name == "contains" || name == "match") && frame.lookup(name).is_none();
                 }
             }
@@ -668,19 +658,14 @@ impl<'a> Evaluator<'a> {
             } => self.evaluate_ternary(cond, truthy, falsy.as_deref(), input, frame)?,
             AstKind::Path(ref steps) => self.evaluate_path_boxed(node, steps, input, frame)?,
             AstKind::Name(ref name) => fn_lookup_internal(self.arena, input, name),
-            AstKind::Lambda { .. } => Value::lambda(self.arena, node, input, frame),
-            AstKind::Function {
-                ref name,
-                ref proc,
-                ref args,
-                is_partial,
-            } => self.evaluate_function(
+            AstKind::Lambda(..) => Value::lambda(self.arena, node, input, frame),
+            AstKind::Function(ref func) => self.evaluate_function(
                 node.char_index,
-                name,
+                &func.name,
                 input,
-                proc,
-                args,
-                is_partial,
+                &func.proc,
+                &func.args,
+                func.is_partial,
                 frame,
                 None,
             )?,
@@ -700,13 +685,16 @@ impl<'a> Evaluator<'a> {
             _ => unimplemented!("TODO: node kind not yet supported: {:#?}", node.kind),
         };
 
-        if let Some(filters) = &node.predicates {
-            result = self.apply_node_predicates(filters, result, frame)?;
-        }
+        if let Some(mods) = node.modifiers.as_deref() {
+            if let Some(ref filters) = mods.predicates {
+                result = self.apply_node_predicates(filters, result, frame)?;
+            }
 
-        if !matches!(node.kind, AstKind::Path(..)) {
-            if let Some((char_index, ref object)) = node.group_by {
-                result = self.evaluate_group_expression_boxed(char_index, object, result, frame)?;
+            if !matches!(node.kind, AstKind::Path(..)) {
+                if let Some((char_index, ref object)) = mods.group_by {
+                    result =
+                        self.evaluate_group_expression_boxed(char_index, object, result, frame)?;
+                }
             }
         }
 
@@ -1600,25 +1588,22 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
-        if let AstKind::Function {
-            ref name,
-            ref proc,
-            ref args,
-            is_partial: false,
-        } = rhs_ast.kind
+        if let AstKind::Function(ref func) = rhs_ast.kind {
+            if !func.is_partial {
+                // Function invocation with lhs as the first argument
+                return self.evaluate_function(
+                    rhs_ast.char_index,
+                    &func.name,
+                    input,
+                    &func.proc,
+                    &func.args,
+                    false,
+                    frame,
+                    Some(lhs),
+                );
+            }
+        }
         {
-            // Function invocation with lhs as the first argument
-            self.evaluate_function(
-                rhs_ast.char_index,
-                name,
-                input,
-                proc,
-                args,
-                false,
-                frame,
-                Some(lhs),
-            )
-        } else {
             let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
 
             if !rhs.is_function() {
@@ -1727,9 +1712,9 @@ impl<'a> Evaluator<'a> {
             // Fast path: plain field lookup on a single object with no limits, stages, or index binding.
             if !is_tuple_stream
                 && !self.has_limits
-                && step.index.is_none()
-                && step.stages.is_none()
-                && step.predicates.is_none()
+                && step.modifiers.as_deref().is_none_or(|m| {
+                    m.index.is_none() && m.stages.is_none() && m.predicates.is_none()
+                })
             {
                 if let (AstKind::Name(ref name), Value::Object(obj)) = (&step.kind, input) {
                     let found = obj
@@ -1848,7 +1833,7 @@ impl<'a> Evaluator<'a> {
             );
         }
 
-        if let Some((char_index, ref object)) = node.group_by {
+        if let Some(&(char_index, ref object)) = node.group_by() {
             self.evaluate_group_expression(
                 char_index,
                 object,
@@ -1880,7 +1865,7 @@ impl<'a> Evaluator<'a> {
                 input
             };
             let mut result = self.evaluate_sort(step.char_index, sort_terms, sort_input, frame)?;
-            if let Some(ref stages) = step.stages {
+            if let Some(stages) = step.stages() {
                 result = self.evaluate_stages(stages, result, frame)?;
             }
             return Ok(result);
@@ -1944,13 +1929,13 @@ impl<'a> Evaluator<'a> {
 
         // Evaluate the step on each member of the input
         for (item_index, item) in input.members().enumerate() {
-            if let Some(ref index_var) = step.index {
+            if let Some(index_var) = step.index() {
                 frame.bind(index_var, Value::number(self.arena, item_index as f64));
             }
 
             let mut item_result = self.evaluate(step, item, frame)?;
 
-            if let Some(ref stages) = step.stages {
+            if let Some(stages) = step.stages() {
                 let mut iter = stages.iter().peekable();
                 while let Some(stage) = iter.next() {
                     if let AstKind::Filter(ref expr) = stage.kind {
@@ -2010,13 +1995,13 @@ impl<'a> Evaluator<'a> {
         last_step: bool,
         next_is_sort: bool,
     ) -> Result<&'a Value<'a>> {
-        if let Some(ref index_var) = step.index {
+        if let Some(index_var) = step.index() {
             frame.bind(index_var, Value::number(self.arena, 0.0));
         }
 
         let mut item_result = self.evaluate(step, item, &frame)?;
 
-        if let Some(ref stages) = step.stages {
+        if let Some(stages) = step.stages() {
             let mut iter = stages.iter().peekable();
             while let Some(stage) = iter.next() {
                 if let AstKind::Filter(ref expr) = stage.kind {
@@ -2082,7 +2067,7 @@ impl<'a> Evaluator<'a> {
                 for (item_index, item) in sorted.members().enumerate() {
                     let tuple = Value::object(self.arena);
                     tuple.insert("@", item);
-                    if let Some(ref index_var) = step.index {
+                    if let Some(index_var) = step.index() {
                         tuple.insert(index_var, Value::number(self.arena, item_index as f64));
                     }
                     result.push(tuple);
@@ -2092,7 +2077,7 @@ impl<'a> Evaluator<'a> {
                 self.evaluate_sort(step.char_index, sort_terms, tuple_bindings, frame)?
             };
 
-            if let Some(ref stages) = step.stages {
+            if let Some(stages) = step.stages() {
                 result = self.evaluate_stages(stages, result, frame)?;
             }
 
@@ -2120,7 +2105,7 @@ impl<'a> Evaluator<'a> {
             let mut binding_sequence = self.evaluate(step, &tuple["@"], &step_frame)?;
             if !binding_sequence.is_undefined() {
                 if !binding_sequence.is_array()
-                    || (binding_sequence.has_flags(ArrayFlags::CONS) && step.stages.is_none())
+                    || (binding_sequence.has_flags(ArrayFlags::CONS) && step.stages().is_none())
                 {
                     binding_sequence =
                         Value::wrap_in_array(self.arena, binding_sequence, ArrayFlags::empty());
@@ -2135,17 +2120,17 @@ impl<'a> Evaluator<'a> {
                             output_tuple.insert(key, value);
                         }
                     } else {
-                        if let Some(ref focus_var) = step.focus {
+                        if let Some(focus_var) = step.focus() {
                             output_tuple.insert(focus_var, binding);
                             output_tuple.insert("@", &tuple["@"]);
                         } else {
                             output_tuple.insert("@", binding);
                         }
-                        if let Some(ref index_var) = step.index {
+                        if let Some(index_var) = step.index() {
                             output_tuple
                                 .insert(index_var, Value::number(self.arena, binding_index as f64));
                         }
-                        if let Some(ref ancestor_label) = step.ancestor {
+                        if let Some(ancestor_label) = step.ancestor() {
                             output_tuple.insert(ancestor_label, tuple.get_entry("@"));
                         }
                     }
@@ -2155,7 +2140,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let mut result = &*result;
-        if let Some(ref stages) = step.stages {
+        if let Some(stages) = step.stages() {
             result = self.evaluate_stages(stages, result, frame)?;
         }
 
@@ -2492,19 +2477,14 @@ impl<'a> Evaluator<'a> {
                     _ => None,
                 }
             }
-            AstKind::Function {
-                ref proc,
-                ref args,
-                is_partial: false,
-                ..
-            } => {
-                let [arg0, arg1] = args.as_slice() else {
+            AstKind::Function(ref func) if !func.is_partial => {
+                let [arg0, arg1] = func.args.as_slice() else {
                     return None;
                 };
-                if !is_plain_ast(proc) || !is_plain_ast(arg1) {
+                if !is_plain_ast(&func.proc) || !is_plain_ast(arg1) {
                     return None;
                 }
-                let AstKind::Var(ref name) = proc.kind else {
+                let AstKind::Var(ref name) = func.proc.kind else {
                     return None;
                 };
                 match name.as_str() {
@@ -2971,7 +2951,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let body = Ast::new(
-            AstKind::Function {
+            AstKind::Function(Box::new(FunctionAst {
                 name: String::new(),
                 proc: Box::new(Ast::new(
                     AstKind::Var(proc_var.to_string()),
@@ -2979,17 +2959,17 @@ impl<'a> Evaluator<'a> {
                 )),
                 args: call_args,
                 is_partial: false,
-            },
+            })),
             proc.char_index,
         );
         let lambda_ast = Ast::new(
-            AstKind::Lambda {
+            AstKind::Lambda(Box::new(LambdaAst {
                 name: String::new(),
                 args: lambda_params,
                 body: Box::new(body),
                 signature: None,
                 thunk: false,
-            },
+            })),
             proc.char_index,
         );
 
@@ -3110,36 +3090,29 @@ impl<'a> Evaluator<'a> {
             ..
         } = result
         {
-            if let AstKind::Lambda {
-                ref body,
-                thunk: true,
-                ..
-            } = ast.kind
-            {
-                if let AstKind::Function {
-                    ref name,
-                    ref proc,
-                    ref args,
-                    ..
-                } = body.kind
-                {
-                    let next = self.evaluate_inner(proc, lambda_input, *lambda_frame)?;
+            if let AstKind::Lambda(ref lambda) = ast.kind {
+                if !lambda.thunk {
+                    break;
+                }
+                if let AstKind::Function(ref func) = lambda.body.kind {
+                    let next = self.evaluate_inner(&func.proc, lambda_input, *lambda_frame)?;
                     let mut stack_args = [Value::undefined(); 8];
-                    if let Some(arg_slice) = stack_args.get_mut(..args.len()) {
-                        for (slot, arg) in arg_slice.iter_mut().zip(args) {
+                    if let Some(arg_slice) = stack_args.get_mut(..func.args.len()) {
+                        for (slot, arg) in arg_slice.iter_mut().zip(&func.args) {
                             *slot = self.evaluate_inner(arg, lambda_input, *lambda_frame)?;
                         }
                         result = self.apply_function_inner(
-                            proc.char_index,
-                            name,
+                            func.proc.char_index,
+                            &func.name,
                             lambda_input,
                             next,
                             arg_slice,
                             *lambda_frame,
                         )?;
                     } else {
-                        let mut evaluated_args = BumpVec::with_capacity_in(args.len(), self.arena);
-                        for arg in args {
+                        let mut evaluated_args =
+                            BumpVec::with_capacity_in(func.args.len(), self.arena);
+                        for arg in &func.args {
                             evaluated_args.push(self.evaluate_inner(
                                 arg,
                                 lambda_input,
@@ -3147,8 +3120,8 @@ impl<'a> Evaluator<'a> {
                             )?);
                         }
                         result = self.apply_function_inner(
-                            proc.char_index,
-                            name,
+                            func.proc.char_index,
+                            &func.name,
                             lambda_input,
                             next,
                             &evaluated_args,
@@ -3201,14 +3174,8 @@ impl<'a> Evaluator<'a> {
                 input: lambda_input,
                 ..
             } => {
-                if let AstKind::Lambda {
-                    ref body,
-                    ref args,
-                    ref signature,
-                    ..
-                } = ast.kind
-                {
-                    let frame = if signature.is_some() {
+                if let AstKind::Lambda(ref lambda) = ast.kind {
+                    let frame = if lambda.signature.is_some() {
                         self.bind_validated_lambda_args(
                             ast,
                             char_index,
@@ -3217,10 +3184,10 @@ impl<'a> Evaluator<'a> {
                             *lambda_frame,
                         )?
                     } else {
-                        Self::bind_lambda_args(args, evaluated_args, *lambda_frame)
+                        Self::bind_lambda_args(&lambda.args, evaluated_args, *lambda_frame)
                     };
 
-                    self.evaluate_inner(body, lambda_input, frame)
+                    self.evaluate_inner(&lambda.body, lambda_input, frame)
                 } else {
                     unreachable!()
                 }
@@ -3280,19 +3247,20 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         parent: Frame<'a>,
     ) -> EvalResult<Frame<'a>> {
-        let AstKind::Lambda {
-            ref name,
-            ref args,
-            signature: Some(ref sig),
-            ..
-        } = ast.kind
-        else {
+        let AstKind::Lambda(ref lambda) = ast.kind else {
+            unreachable!()
+        };
+        let Some(ref sig) = lambda.signature else {
             unreachable!()
         };
         let validated = sig
-            .validate(self.arena, char_index, name, evaluated_args, input)
+            .validate(self.arena, char_index, &lambda.name, evaluated_args, input)
             .map_err(Box::new)?;
-        Ok(Self::bind_lambda_args(args, validated.as_slice(), parent))
+        Ok(Self::bind_lambda_args(
+            &lambda.args,
+            validated.as_slice(),
+            parent,
+        ))
     }
 
     #[inline(never)]
@@ -5143,7 +5111,7 @@ mod tests {
         with_keep_array.keep_array = true;
         assert!(!is_plain_step(&with_keep_array));
         let mut with_index = plain.clone();
-        with_index.index = Some("i".to_string());
+        with_index.modifiers_mut().index = Some("i".to_string());
         assert!(!is_plain_step(&with_index));
         let mut with_tuple = plain;
         with_tuple.tuple = true;
@@ -5367,15 +5335,15 @@ mod tests {
             .try_eval_bool(&non_plain_cmp_rhs, input, bound_frame)
             .is_none());
         let mut non_plain_fn_proc = crate::parser::parse(r#"$contains(s, "b")"#).unwrap();
-        if let AstKind::Function { ref mut proc, .. } = non_plain_fn_proc.kind {
-            proc.keep_array = true;
+        if let AstKind::Function(ref mut func) = non_plain_fn_proc.kind {
+            func.proc.keep_array = true;
         }
         assert!(eval
             .try_eval_bool(&non_plain_fn_proc, input, bound_frame)
             .is_none());
         let mut non_plain_fn_arg1 = crate::parser::parse(r#"$contains(s, "b")"#).unwrap();
-        if let AstKind::Function { ref mut args, .. } = non_plain_fn_arg1.kind {
-            args[1].keep_array = true;
+        if let AstKind::Function(ref mut func) = non_plain_fn_arg1.kind {
+            func.args[1].keep_array = true;
         }
         assert!(eval
             .try_eval_bool(&non_plain_fn_arg1, input, bound_frame)

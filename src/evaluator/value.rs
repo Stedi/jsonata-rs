@@ -494,8 +494,8 @@ impl<'a> Value<'a> {
     pub fn arity(&self) -> usize {
         match *self {
             Value::Lambda { ast, .. } => {
-                if let AstKind::Lambda { ref args, .. } = ast.kind {
-                    args.len()
+                if let AstKind::Lambda(ref lambda) = ast.kind {
+                    lambda.args.len()
                 } else {
                     panic!("Not a lambda function")
                 }

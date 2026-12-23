@@ -145,11 +145,13 @@ struct Analyzer<'a> {
 }
 
 fn has_modifiers(node: &Ast) -> bool {
-    node.stages.is_some() || node.predicates.is_some() || node.group_by.is_some()
+    node.modifiers
+        .as_deref()
+        .is_some_and(|m| m.stages.is_some() || m.predicates.is_some() || m.group_by.is_some())
 }
 
 fn is_plain_node(node: &Ast) -> bool {
-    !has_modifiers(node) && node.focus.is_none() && !node.tuple
+    !has_modifiers(node) && node.focus().is_none() && !node.tuple
 }
 
 fn is_guaranteed_defined(node: &Ast) -> bool {
@@ -256,12 +258,12 @@ impl<'a> Analyzer<'a> {
         pre_ctx: Context,
         pre_path: Option<Vec<&'a str>>,
     ) -> bool {
-        if let Some(ref var) = step.index {
+        if let Some(var) = step.index() {
             if !self.bind_index_var(var) {
                 return false;
             }
         }
-        if let Some(ref label) = step.ancestor {
+        if let Some(label) = step.ancestor() {
             match pre_ctx {
                 Context::RootPath => {
                     self.bind_in_current_frame(
@@ -293,15 +295,12 @@ impl<'a> Analyzer<'a> {
         if !is_plain_node(node) {
             return None;
         }
-        let AstKind::Lambda {
-            args,
-            body,
-            signature,
-            ..
-        } = &node.kind
-        else {
+        let AstKind::Lambda(lambda) = &node.kind else {
             return None;
         };
+        let args = &lambda.args;
+        let body = &lambda.body;
+        let signature = &lambda.signature;
         if args.iter().any(|arg| {
             matches!(
                 &arg.kind,
@@ -340,7 +339,7 @@ impl<'a> Analyzer<'a> {
             return None;
         }
         match &fn_ast.kind {
-            AstKind::Lambda { .. } => self.extract_plain_lambda(fn_ast, ctx),
+            AstKind::Lambda(..) => self.extract_plain_lambda(fn_ast, ctx),
             AstKind::Var(name) => {
                 if name == "eval" {
                     self.bail_full();
@@ -416,7 +415,7 @@ impl<'a> Analyzer<'a> {
             if self.bail {
                 return;
             }
-            if stage.focus.is_some() || stage.tuple {
+            if stage.focus().is_some() || stage.tuple {
                 self.bail_full();
                 return;
             }
@@ -442,14 +441,16 @@ impl<'a> Analyzer<'a> {
     }
 
     fn analyze_node_modifiers(&mut self, node: &'a Ast, ctx: Context) {
-        if let Some(stages) = &node.stages {
-            self.analyze_stages(stages, ctx);
-        }
-        if let Some(preds) = &node.predicates {
-            self.analyze_stages(preds, ctx);
-        }
-        if let Some((_, ref pairs)) = node.group_by {
-            self.analyze_group_by(pairs, ctx);
+        if let Some(mods) = node.modifiers.as_deref() {
+            if let Some(stages) = mods.stages.as_deref() {
+                self.analyze_stages(stages, ctx);
+            }
+            if let Some(preds) = mods.predicates.as_deref() {
+                self.analyze_stages(preds, ctx);
+            }
+            if let Some((_, ref pairs)) = mods.group_by {
+                self.analyze_group_by(pairs, ctx);
+            }
         }
     }
 
@@ -464,20 +465,20 @@ impl<'a> Analyzer<'a> {
         match path {
             Some(p) => {
                 let saved = std::mem::replace(&mut self.path, p);
-                if let Some(stages) = &node.stages {
+                if let Some(stages) = node.stages() {
                     self.analyze_stages(stages, Context::RootPath);
                 }
-                if let Some(preds) = &node.predicates {
+                if let Some(preds) = node.predicates() {
                     self.analyze_stages(preds, Context::RootPath);
                 }
                 let out = std::mem::replace(&mut self.path, saved);
                 (!self.bail).then_some(out)
             }
             None => {
-                if let Some(stages) = &node.stages {
+                if let Some(stages) = node.stages() {
                     self.analyze_stages(stages, Context::Derived);
                 }
-                if let Some(preds) = &node.predicates {
+                if let Some(preds) = node.predicates() {
                     self.analyze_stages(preds, Context::Derived);
                 }
                 None
@@ -544,16 +545,11 @@ impl<'a> Analyzer<'a> {
 
     fn extract_builtin_filter_args(node: &'a Ast) -> Option<(&'a Ast, &'a Ast)> {
         match &node.kind {
-            AstKind::Function {
-                proc,
-                args,
-                is_partial: false,
-                ..
-            } => {
-                if is_plain_node(proc)
-                    && matches!(&proc.kind, AstKind::Var(name) if name == "filter")
+            AstKind::Function(func) if !func.is_partial => {
+                if is_plain_node(&func.proc)
+                    && matches!(&func.proc.kind, AstKind::Var(name) if name == "filter")
                 {
-                    let [arr_ast, fn_ast] = args.as_slice() else {
+                    let [arr_ast, fn_ast] = func.args.as_slice() else {
                         return None;
                     };
                     Some((arr_ast, fn_ast))
@@ -562,19 +558,16 @@ impl<'a> Analyzer<'a> {
                 }
             }
             AstKind::Binary(BinaryOp::Apply, lhs, rhs) if is_plain_node(rhs) => {
-                let AstKind::Function {
-                    proc,
-                    args,
-                    is_partial: false,
-                    ..
-                } = &rhs.kind
-                else {
+                let AstKind::Function(func) = &rhs.kind else {
                     return None;
                 };
-                if is_plain_node(proc)
-                    && matches!(&proc.kind, AstKind::Var(name) if name == "filter")
+                if func.is_partial {
+                    return None;
+                }
+                if is_plain_node(&func.proc)
+                    && matches!(&func.proc.kind, AstKind::Var(name) if name == "filter")
                 {
-                    let [fn_ast] = args.as_slice() else {
+                    let [fn_ast] = func.args.as_slice() else {
                         return None;
                     };
                     Some((lhs, fn_ast))
@@ -593,11 +586,11 @@ impl<'a> Analyzer<'a> {
         if self.bail {
             return None;
         }
-        if node.focus.is_some() || node.tuple {
+        if node.focus().is_some() || node.tuple {
             self.bail_full();
             return None;
         }
-        if node.group_by.is_some() {
+        if node.group_by().is_some() {
             self.analyze(node, ctx, true);
             return None;
         }
@@ -605,10 +598,10 @@ impl<'a> Analyzer<'a> {
         match &node.kind {
             AstKind::Name(field) if matches!(ctx, Context::RootPath) => {
                 self.path.push(field.as_str());
-                if let Some(stages) = &node.stages {
+                if let Some(stages) = node.stages() {
                     self.analyze_stages(stages, Context::RootPath);
                 }
-                if let Some(preds) = &node.predicates {
+                if let Some(preds) = node.predicates() {
                     self.analyze_stages(preds, Context::RootPath);
                 }
                 self.root.ensure_path(&self.path);
@@ -627,30 +620,30 @@ impl<'a> Analyzer<'a> {
                         self.analyze(node, ctx, true);
                         return None;
                     }
-                    if let Some(stages) = &node.stages {
+                    if let Some(stages) = node.stages() {
                         self.analyze_stages(stages, Context::RootPath);
                     }
-                    if let Some(preds) = &node.predicates {
+                    if let Some(preds) = node.predicates() {
                         self.analyze_stages(preds, Context::RootPath);
                     }
                     self.root.ensure_path(&self.path);
                     (!self.bail).then(|| self.path.clone())
                 } else if name == "$" {
                     let saved = std::mem::take(&mut self.path);
-                    if let Some(stages) = &node.stages {
+                    if let Some(stages) = node.stages() {
                         self.analyze_stages(stages, Context::RootPath);
                     }
-                    if let Some(preds) = &node.predicates {
+                    if let Some(preds) = node.predicates() {
                         self.analyze_stages(preds, Context::RootPath);
                     }
                     self.path = saved;
                     (!self.bail).then(Vec::new)
                 } else if let Some(VarBinding::RootPath(p)) = self.lookup_var(name) {
                     let saved = std::mem::replace(&mut self.path, p);
-                    if let Some(stages) = &node.stages {
+                    if let Some(stages) = node.stages() {
                         self.analyze_stages(stages, Context::RootPath);
                     }
-                    if let Some(preds) = &node.predicates {
+                    if let Some(preds) = node.predicates() {
                         self.analyze_stages(preds, Context::RootPath);
                     }
                     self.root.ensure_path(&self.path);
@@ -665,10 +658,10 @@ impl<'a> Analyzer<'a> {
             AstKind::Parent(Some(label)) => {
                 if let Some(VarBinding::RootPath(p)) = self.lookup_var(label) {
                     let saved = std::mem::replace(&mut self.path, p);
-                    if let Some(stages) = &node.stages {
+                    if let Some(stages) = node.stages() {
                         self.analyze_stages(stages, Context::RootPath);
                     }
-                    if let Some(preds) = &node.predicates {
+                    if let Some(preds) = node.predicates() {
                         self.analyze_stages(preds, Context::RootPath);
                     }
                     self.root.ensure_path(&self.path);
@@ -699,7 +692,7 @@ impl<'a> Analyzer<'a> {
                 self.finish_path_modifiers(node, res)
             }
 
-            AstKind::Function { .. } | AstKind::Binary(BinaryOp::Apply, _, _) => {
+            AstKind::Function(..) | AstKind::Binary(BinaryOp::Apply, _, _) => {
                 if let Some((arr_ast, fn_ast)) = Self::extract_builtin_filter_args(node) {
                     match self.try_analyze_filter_call(arr_ast, fn_ast, ctx) {
                         FilterCallResult::Analyzed(arr_path) => {
@@ -837,7 +830,7 @@ impl<'a> Analyzer<'a> {
         if self.bail {
             return;
         }
-        if node.focus.is_some() || node.tuple {
+        if node.focus().is_some() || node.tuple {
             self.bail_full();
             return;
         }
@@ -855,13 +848,13 @@ impl<'a> Analyzer<'a> {
             AstKind::Name(field) => match ctx {
                 Context::RootPath => {
                     self.path.push(field.as_str());
-                    if let Some(stages) = &node.stages {
+                    if let Some(stages) = node.stages() {
                         self.analyze_stages(stages, Context::RootPath);
                     }
-                    if let Some(preds) = &node.predicates {
+                    if let Some(preds) = node.predicates() {
                         self.analyze_stages(preds, Context::RootPath);
                     }
-                    if let Some((_, ref pairs)) = node.group_by {
+                    if let Some((_, ref pairs)) = node.group_by() {
                         self.root.ensure_path(&self.path);
                         self.analyze_group_by(pairs, Context::RootPath);
                     } else if consume_as_full {
@@ -996,15 +989,20 @@ impl<'a> Analyzer<'a> {
                 }
                 BinaryOp::Apply => {
                     if is_plain_node(rhs) {
-                        if let AstKind::Function {
-                            proc,
-                            args,
-                            is_partial: false,
-                            ..
-                        } = &rhs.kind
-                        {
-                            let call_consume = consume_as_full || has_modifiers(node);
-                            self.analyze_function_call(proc, Some(lhs), args, ctx, call_consume);
+                        if let AstKind::Function(func) = &rhs.kind {
+                            if !func.is_partial {
+                                let call_consume = consume_as_full || has_modifiers(node);
+                                self.analyze_function_call(
+                                    &func.proc,
+                                    Some(lhs),
+                                    &func.args,
+                                    ctx,
+                                    call_consume,
+                                );
+                            } else {
+                                self.analyze(lhs, ctx, true);
+                                self.analyze(rhs, ctx, true);
+                            }
                         } else {
                             self.analyze(lhs, ctx, true);
                             self.analyze(rhs, ctx, true);
@@ -1098,21 +1096,18 @@ impl<'a> Analyzer<'a> {
                 return;
             }
 
-            AstKind::Function {
-                proc,
-                args,
-                is_partial,
-                ..
-            } => {
-                if *is_partial {
+            AstKind::Function(func) => {
+                if func.is_partial {
                     self.bail_full();
                     return;
                 }
                 let call_consume = consume_as_full || has_modifiers(node);
-                self.analyze_function_call(proc, None, args, ctx, call_consume);
+                self.analyze_function_call(&func.proc, None, &func.args, ctx, call_consume);
             }
 
-            AstKind::Lambda { args, body, .. } => {
+            AstKind::Lambda(lambda) => {
+                let args = &lambda.args;
+                let body = &lambda.body;
                 if args.iter().any(|arg| {
                     matches!(
                         &arg.kind,
@@ -1170,15 +1165,7 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        if let Some(stages) = &node.stages {
-            self.analyze_stages(stages, Context::Derived);
-        }
-        if let Some(preds) = &node.predicates {
-            self.analyze_stages(preds, Context::Derived);
-        }
-        if let Some((_, ref pairs)) = node.group_by {
-            self.analyze_group_by(pairs, Context::Derived);
-        }
+        self.analyze_node_modifiers(node, Context::Derived);
     }
 
     fn analyze_path_impl(
@@ -1201,7 +1188,7 @@ impl<'a> Analyzer<'a> {
             if self.bail {
                 break;
             }
-            if step.focus.is_some() {
+            if step.focus().is_some() {
                 self.bail_full();
                 break;
             }
@@ -1226,13 +1213,13 @@ impl<'a> Analyzer<'a> {
                     if !self.bind_step_tuple_vars(step, pre_ctx, pre_path) {
                         break;
                     }
-                    if let Some(stages) = &step.stages {
+                    if let Some(stages) = step.stages() {
                         self.analyze_stages(stages, cur);
                     }
-                    if let Some(preds) = &step.predicates {
+                    if let Some(preds) = step.predicates() {
                         self.analyze_stages(preds, cur);
                     }
-                    if let Some((_, ref pairs)) = step.group_by {
+                    if let Some((_, ref pairs)) = step.group_by() {
                         self.analyze_group_by(pairs, cur);
                         if matches!(cur, Context::RootPath) {
                             cur = Context::Derived;
@@ -1281,13 +1268,13 @@ impl<'a> Analyzer<'a> {
                     if !self.bind_step_tuple_vars(step, pre_ctx, pre_path) {
                         break;
                     }
-                    if let Some(stages) = &step.stages {
+                    if let Some(stages) = step.stages() {
                         self.analyze_stages(stages, cur);
                     }
-                    if let Some(preds) = &step.predicates {
+                    if let Some(preds) = step.predicates() {
                         self.analyze_stages(preds, cur);
                     }
-                    if let Some((_, ref pairs)) = step.group_by {
+                    if let Some((_, ref pairs)) = step.group_by() {
                         self.analyze_group_by(pairs, cur);
                         cur = Context::Derived;
                     }
@@ -1320,13 +1307,13 @@ impl<'a> Analyzer<'a> {
                     if !self.bind_step_tuple_vars(step, pre_ctx, pre_path) {
                         break;
                     }
-                    if let Some(stages) = &step.stages {
+                    if let Some(stages) = step.stages() {
                         self.analyze_stages(stages, cur);
                     }
-                    if let Some(preds) = &step.predicates {
+                    if let Some(preds) = step.predicates() {
                         self.analyze_stages(preds, cur);
                     }
-                    if let Some((_, ref pairs)) = step.group_by {
+                    if let Some((_, ref pairs)) = step.group_by() {
                         self.analyze_group_by(pairs, cur);
                         if matches!(cur, Context::RootPath) {
                             cur = Context::Derived;
@@ -1343,13 +1330,13 @@ impl<'a> Analyzer<'a> {
                     if !self.bind_step_tuple_vars(step, pre_ctx, pre_path) {
                         break;
                     }
-                    if let Some(stages) = &step.stages {
+                    if let Some(stages) = step.stages() {
                         self.analyze_stages(stages, cur);
                     }
-                    if let Some(preds) = &step.predicates {
+                    if let Some(preds) = step.predicates() {
                         self.analyze_stages(preds, cur);
                     }
-                    if let Some((_, ref pairs)) = step.group_by {
+                    if let Some((_, ref pairs)) = step.group_by() {
                         self.analyze_group_by(pairs, cur);
                     }
                 }
@@ -1365,13 +1352,13 @@ impl<'a> Analyzer<'a> {
 
         let mut result_path = None;
         if !self.bail {
-            if let Some(stages) = &node.stages {
+            if let Some(stages) = node.stages() {
                 self.analyze_stages(stages, cur);
             }
-            if let Some(preds) = &node.predicates {
+            if let Some(preds) = node.predicates() {
                 self.analyze_stages(preds, cur);
             }
-            if let Some((_, ref pairs)) = node.group_by {
+            if let Some((_, ref pairs)) = node.group_by() {
                 self.analyze_group_by(pairs, cur);
             } else if consume_as_full {
                 self.mark_context_full(cur);
@@ -1622,7 +1609,7 @@ mod tests {
         // Synthetic AST nodes for focus/tuple flags and unlowered binary operators bail to None.
         let mut focus_only =
             crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Name("a".into()), 0);
-        focus_only.focus = Some("f".into());
+        focus_only.modifiers_mut().focus = Some("f".into());
         assert!(FieldMask::from_ast(&focus_only).is_none());
 
         let mut tuple_only =
@@ -1637,10 +1624,10 @@ mod tests {
             ))),
             0,
         );
-        stage_focus.focus = Some("f".into());
+        stage_focus.modifiers_mut().focus = Some("f".into());
         let mut with_focus_stage =
             crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Name("a".into()), 0);
-        with_focus_stage.stages = Some(vec![stage_focus]);
+        with_focus_stage.modifiers_mut().stages = Some(vec![stage_focus]);
         assert!(FieldMask::from_ast(&with_focus_stage).is_none());
 
         let mut stage_tuple = crate::parser::ast::Ast::new(
@@ -1653,7 +1640,7 @@ mod tests {
         stage_tuple.tuple = true;
         let mut with_tuple_stage =
             crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Name("a".into()), 0);
-        with_tuple_stage.stages = Some(vec![stage_tuple]);
+        with_tuple_stage.modifiers_mut().stages = Some(vec![stage_tuple]);
         assert!(FieldMask::from_ast(&with_tuple_stage).is_none());
 
         let unlowered_map = crate::parser::ast::Ast::new(
@@ -1676,13 +1663,13 @@ mod tests {
         let plain = crate::parser::ast::Ast::new(crate::parser::ast::AstKind::Null, 0);
         assert!(!has_modifiers(&plain));
         let mut with_stages = plain.clone();
-        with_stages.stages = Some(Vec::new());
+        with_stages.modifiers_mut().stages = Some(Vec::new());
         assert!(has_modifiers(&with_stages));
         let mut with_preds = plain.clone();
-        with_preds.predicates = Some(Vec::new());
+        with_preds.modifiers_mut().predicates = Some(Vec::new());
         assert!(has_modifiers(&with_preds));
         let mut with_group = plain;
-        with_group.group_by = Some((0, Vec::new()));
+        with_group.modifiers_mut().group_by = Some((0, Vec::new()));
         assert!(has_modifiers(&with_group));
 
         // Parent AST nodes also force full parsing.
@@ -2576,10 +2563,10 @@ mod tests {
         let plain = Ast::new(AstKind::Null, 0);
         assert!(is_plain_node(&plain));
         let mut with_stages = plain.clone();
-        with_stages.stages = Some(Vec::new());
+        with_stages.modifiers_mut().stages = Some(Vec::new());
         assert!(!is_plain_node(&with_stages));
         let mut with_focus = plain.clone();
-        with_focus.focus = Some("f".into());
+        with_focus.modifiers_mut().focus = Some("f".into());
         assert!(!is_plain_node(&with_focus));
         let mut with_tuple = plain;
         with_tuple.tuple = true;
@@ -2673,7 +2660,7 @@ mod tests {
             ),
             0,
         );
-        modified_lambda_bind.stages = Some(Vec::new());
+        modified_lambda_bind.modifiers_mut().stages = Some(Vec::new());
         let modified_lambda_block = Ast::new(
             AstKind::Block(vec![
                 modified_lambda_bind,
@@ -2726,7 +2713,7 @@ mod tests {
         .is_none());
         for bad_idx in ["", "$"] {
             let mut step = Ast::new(AstKind::Name("items".into()), 0);
-            step.index = Some(bad_idx.into());
+            step.modifiers_mut().index = Some(bad_idx.into());
             let path = Ast::new(AstKind::Path(vec![step]), 0);
             assert!(FieldMask::from_ast(&path).is_none());
         }
@@ -2755,7 +2742,7 @@ mod tests {
 
         // `analyze_for_path` handles focus/tuple bailout, bare Name, Parent, Block, and $filter.
         let mut focus_rhs = Ast::new(AstKind::Name("a".into()), 0);
-        focus_rhs.focus = Some("f".into());
+        focus_rhs.modifiers_mut().focus = Some("f".into());
         let bind_focus_rhs = Ast::new(
             AstKind::Block(vec![
                 Ast::new(
@@ -2912,7 +2899,7 @@ mod tests {
 
         // Non-plain `$filter` proc or apply RHS must not match `extract_builtin_filter_args`.
         let mut non_plain_filter_proc = Ast::new(AstKind::Var("filter".into()), 0);
-        non_plain_filter_proc.focus = Some("f".into());
+        non_plain_filter_proc.modifiers_mut().focus = Some("f".into());
         let filter_fn = Expression::parse("function($x) { $x.val > 10 }")
             .unwrap()
             .ast()
@@ -2925,12 +2912,12 @@ mod tests {
                         BinaryOp::Bind,
                         Box::new(Ast::new(AstKind::Var("v".into()), 0)),
                         Box::new(Ast::new(
-                            AstKind::Function {
+                            AstKind::Function(Box::new(crate::parser::ast::FunctionAst {
                                 name: "filter".into(),
                                 proc: Box::new(non_plain_filter_proc.clone()),
                                 args: vec![items_ast.clone(), filter_fn.clone()],
                                 is_partial: false,
-                            },
+                            })),
                             0,
                         )),
                     ),
@@ -2943,15 +2930,15 @@ mod tests {
         assert!(FieldMask::from_ast(&non_plain_direct_filter).is_none());
 
         let mut non_plain_apply_rhs = Ast::new(
-            AstKind::Function {
+            AstKind::Function(Box::new(crate::parser::ast::FunctionAst {
                 name: "filter".into(),
                 proc: Box::new(Ast::new(AstKind::Var("filter".into()), 0)),
                 args: vec![filter_fn.clone()],
                 is_partial: false,
-            },
+            })),
             0,
         );
-        non_plain_apply_rhs.focus = Some("f".into());
+        non_plain_apply_rhs.modifiers_mut().focus = Some("f".into());
         let non_plain_apply_filter = Ast::new(
             AstKind::Block(vec![
                 Ast::new(
@@ -2986,12 +2973,12 @@ mod tests {
                                 BinaryOp::Apply,
                                 Box::new(items_ast),
                                 Box::new(Ast::new(
-                                    AstKind::Function {
+                                    AstKind::Function(Box::new(crate::parser::ast::FunctionAst {
                                         name: "filter".into(),
                                         proc: Box::new(non_plain_filter_proc),
                                         args: vec![filter_fn],
                                         is_partial: false,
-                                    },
+                                    })),
                                     0,
                                 )),
                             ),
@@ -3086,7 +3073,7 @@ mod tests {
 
         // Invalid `BinaryOp::Bind` LHS forms bail to None.
         let mut non_plain_bind_lhs = Ast::new(AstKind::Var("x".into()), 0);
-        non_plain_bind_lhs.focus = Some("f".into());
+        non_plain_bind_lhs.modifiers_mut().focus = Some("f".into());
         assert!(FieldMask::from_ast(&Ast::new(
             AstKind::Binary(
                 BinaryOp::Bind,

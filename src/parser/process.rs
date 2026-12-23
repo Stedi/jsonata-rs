@@ -70,13 +70,13 @@ fn seek_parent(node: &mut Ast, slot_id: usize, ctx: &mut AncestryContext) -> Res
                 slot.level
             };
             if level == 0 {
-                if let Some(ref existing_label) = node.ancestor {
-                    let existing = existing_label.clone();
+                if let Some(existing_label) = node.ancestor() {
+                    let existing = existing_label.to_owned();
                     if let Some(slot) = ctx.slot_mut(slot_id) {
                         slot.label = existing;
                     }
                 } else if let Some(slot) = ctx.slot(slot_id) {
-                    node.ancestor = Some(slot.label.clone());
+                    node.modifiers_mut().ancestor = Some(slot.label.clone());
                 }
                 node.tuple = true;
             }
@@ -127,7 +127,7 @@ fn resolve_ancestry(
                 path_seeking.push(slot_id);
                 break;
             };
-            while step.focus.is_some() && iter.peek().is_some_and(|prev| prev.focus.is_some()) {
+            while step.focus().is_some() && iter.peek().is_some_and(|prev| prev.focus().is_some()) {
                 if let Some(prev) = iter.next() {
                     step = prev;
                 }
@@ -152,20 +152,22 @@ fn resolve_parent_labels(node: &mut Ast, ctx: &AncestryContext) {
         }
     }
 
-    if let Some((_, ref mut pairs)) = node.group_by {
-        for (k, v) in pairs {
-            resolve_parent_labels(k, ctx);
-            resolve_parent_labels(v, ctx);
+    if let Some(mods) = node.modifiers.as_deref_mut() {
+        if let Some((_, ref mut pairs)) = mods.group_by {
+            for (k, v) in pairs {
+                resolve_parent_labels(k, ctx);
+                resolve_parent_labels(v, ctx);
+            }
         }
-    }
-    if let Some(ref mut preds) = node.predicates {
-        for p in preds {
-            resolve_parent_labels(p, ctx);
+        if let Some(ref mut preds) = mods.predicates {
+            for p in preds {
+                resolve_parent_labels(p, ctx);
+            }
         }
-    }
-    if let Some(ref mut stages) = node.stages {
-        for s in stages {
-            resolve_parent_labels(s, ctx);
+        if let Some(ref mut stages) = mods.stages {
+            for s in stages {
+                resolve_parent_labels(s, ctx);
+            }
         }
     }
 
@@ -211,18 +213,14 @@ fn resolve_parent_labels(node: &mut Ast, ctx: &AncestryContext) {
                 resolve_parent_labels(expr, ctx);
             }
         }
-        AstKind::Function {
-            ref mut proc,
-            ref mut args,
-            ..
-        } => {
-            resolve_parent_labels(proc, ctx);
-            for arg in args {
+        AstKind::Function(ref mut func) => {
+            resolve_parent_labels(&mut func.proc, ctx);
+            for arg in &mut func.args {
                 resolve_parent_labels(arg, ctx);
             }
         }
-        AstKind::Lambda { ref mut body, .. } => {
-            resolve_parent_labels(body, ctx);
+        AstKind::Lambda(ref mut lambda) => {
+            resolve_parent_labels(&mut lambda.body, ctx);
         }
         AstKind::Ternary {
             ref mut cond,
@@ -283,9 +281,9 @@ fn process_ast(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
         AstKind::OrderBy(ref mut lhs, ref mut rhs) => {
             process_order_by(node.char_index, lhs, rhs, ctx)?
         }
-        AstKind::Function { .. } => process_function(node, ctx)?,
-        AstKind::Lambda { ref mut body, .. } => {
-            process_lambda(body, ctx)?;
+        AstKind::Function(..) => process_function(node, ctx)?,
+        AstKind::Lambda(ref mut lambda) => {
+            process_lambda(&mut lambda.body, ctx)?;
             Processed::plain(node)
         }
         AstKind::Ternary { .. } => process_ternary(node, ctx)?,
@@ -500,7 +498,7 @@ fn process_path(
     let mut seeking = Vec::new();
 
     let mut result =
-        if matches!(left_step.ast.kind, AstKind::Path(_)) && left_step.ast.group_by.is_some() {
+        if matches!(left_step.ast.kind, AstKind::Path(_)) && left_step.ast.group_by().is_some() {
             let mut block = Ast::new(AstKind::Block(Vec::new()), left_step.ast.char_index);
             let wrapped = block_expression(&mut block, &mut seeking, left_step);
             block.kind = AstKind::Block(vec![wrapped]);
@@ -517,7 +515,7 @@ fn process_path(
         if let AstKind::Path(ref mut rest_steps) = rest.ast.kind {
             steps.append(rest_steps);
         } else {
-            rest.ast.stages = rest.ast.predicates.take();
+            rest.ast.move_predicates_to_stages();
             steps.push(rest.ast);
         }
 
@@ -577,7 +575,7 @@ fn process_predicate(
         &mut lhs_proc.ast
     };
 
-    if node.group_by.is_some() {
+    if node.group_by().is_some() {
         return Err(Error::S0209InvalidPredicate(char_index));
     }
 
@@ -593,19 +591,15 @@ fn process_predicate(
     let filter = Ast::new(AstKind::Filter(Box::new(predicate.ast)), char_index);
 
     if in_path {
-        match node.stages {
-            None => node.stages = Some(vec![filter]),
-            Some(ref mut stages) => {
-                stages.push(filter);
-            }
-        }
+        node.modifiers_mut()
+            .stages
+            .get_or_insert_with(Vec::new)
+            .push(filter);
     } else {
-        match node.predicates {
-            None => node.predicates = Some(vec![filter]),
-            Some(ref mut predicates) => {
-                predicates.push(filter);
-            }
-        }
+        node.modifiers_mut()
+            .predicates
+            .get_or_insert_with(Vec::new)
+            .push(filter);
     }
 
     if !unresolved.is_empty() {
@@ -613,7 +607,7 @@ fn process_predicate(
     }
 
     if !in_path && lhs_proc.ast.tuple {
-        lhs_proc.ast.stages = lhs_proc.ast.predicates.take();
+        lhs_proc.ast.move_predicates_to_stages();
         lhs_proc.ast = Ast::new(AstKind::Path(vec![lhs_proc.ast]), char_index);
     }
 
@@ -638,7 +632,7 @@ fn process_focus_bind(
         &mut result.ast
     };
 
-    if step.stages.is_some() || step.predicates.is_some() {
+    if step.stages().is_some() || step.predicates().is_some() {
         return Err(Error::S0215BindingAfterPredicates(char_index));
     }
 
@@ -656,7 +650,7 @@ fn process_focus_bind(
         unreachable!()
     };
 
-    step.focus = Some(focus);
+    step.modifiers_mut().focus = Some(focus);
     step.tuple = true;
 
     Ok(result)
@@ -679,8 +673,8 @@ fn process_index_bind(
             &mut result.ast
         }
     } else {
-        if result.ast.predicates.is_some() {
-            result.ast.stages = result.ast.predicates.take();
+        if result.ast.predicates().is_some() {
+            result.ast.move_predicates_to_stages();
         }
         &mut result.ast
     };
@@ -693,8 +687,9 @@ fn process_index_bind(
         unreachable!()
     };
 
-    match step.stages {
-        None => step.index = Some(index),
+    let mods = step.modifiers_mut();
+    match mods.stages {
+        None => mods.index = Some(index),
         Some(ref mut stages) => {
             let index = Ast::new(AstKind::Index(index), char_index);
             stages.push(index);
@@ -719,7 +714,7 @@ fn process_group_by(
 ) -> Result<Processed> {
     let mut result = process_ast(take(lhs), ctx)?;
 
-    if result.ast.group_by.is_some() {
+    if result.ast.group_by().is_some() {
         return Err(Error::S0210MultipleGroupBy(char_index));
     }
 
@@ -755,13 +750,13 @@ fn process_group_by(
             resolve_ancestry(&mut result.ast, &mut result.seeking, unresolved, ctx)?;
         }
         if matches!(result.ast.kind, AstKind::Wildcard | AstKind::Descendent) {
-            result.ast.stages = result.ast.predicates.take();
+            result.ast.move_predicates_to_stages();
             result.ast = Ast::new(AstKind::Path(vec![result.ast]), char_index);
         }
         result.ast.tuple = false;
     }
 
-    result.ast.group_by = Some((char_index, take(rhs)));
+    result.ast.modifiers_mut().group_by = Some((char_index, take(rhs)));
 
     Ok(result)
 }
@@ -803,14 +798,13 @@ fn process_order_by(
 }
 
 fn process_function(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processed> {
-    let (name, proc, args, is_partial) = if let AstKind::Function {
-        ref mut name,
-        ref mut proc,
-        ref mut args,
-        is_partial,
-    } = node.kind
-    {
-        (take(name), take(proc), take(args), is_partial)
+    let (name, proc, args, is_partial) = if let AstKind::Function(ref mut func) = node.kind {
+        (
+            take(&mut func.name),
+            take(&mut func.proc),
+            take(&mut func.args),
+            func.is_partial,
+        )
     } else {
         unreachable!()
     };
@@ -827,12 +821,12 @@ fn process_function(mut node: Ast, ctx: &mut AncestryContext) -> Result<Processe
         seeking.extend(processed_proc.seeking);
     }
 
-    node.kind = AstKind::Function {
+    node.kind = AstKind::Function(Box::new(FunctionAst {
         name,
         proc: Box::new(processed_proc.ast),
         args: processed_args,
         is_partial,
-    };
+    }));
     Ok(Processed { ast: node, seeking })
 }
 
@@ -844,22 +838,20 @@ fn process_lambda(body: &mut Box<Ast>, ctx: &mut AncestryContext) -> Result<()> 
 }
 
 fn tail_call_optimize(mut expr: Ast) -> Result<Ast> {
-    if expr.predicates.is_some() || expr.group_by.is_some() || expr.keep_array {
+    if expr.predicates().is_some() || expr.group_by().is_some() || expr.keep_array {
         return Ok(expr);
     }
     match &mut expr.kind {
-        AstKind::Function {
-            is_partial: false, ..
-        } => {
+        AstKind::Function(func) if !func.is_partial => {
             let char_index = expr.char_index;
             let thunk = Ast::new(
-                AstKind::Lambda {
+                AstKind::Lambda(Box::new(LambdaAst {
                     name: String::from("thunk"),
                     args: vec![],
                     signature: None,
                     thunk: true,
                     body: Box::new(expr),
-                },
+                })),
                 char_index,
             );
 

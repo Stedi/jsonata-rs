@@ -82,6 +82,44 @@ pub enum TemplatePart {
 }
 
 #[derive(Debug, Clone)]
+pub struct FunctionAst {
+    pub name: String,
+    pub proc: Box<Ast>,
+    pub args: Vec<Ast>,
+    pub is_partial: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LambdaAst {
+    pub name: String,
+    pub args: Vec<Ast>,
+    pub body: Box<Ast>,
+    pub signature: Option<Box<Signature>>,
+    pub thunk: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AstModifiers {
+    /// An optional group by expression, represented as an object.
+    pub group_by: Option<(usize, Object)>,
+
+    /// An optional list of predicates.
+    pub predicates: Option<Vec<Ast>>,
+
+    /// An optional list of evaluation stages, for example this specifies the filtering and
+    /// indexing for various expressions.
+    pub stages: Option<Vec<Ast>>,
+
+    /// A variable to bind the index of a step to
+    pub index: Option<String>,
+
+    /// A variable to bind the context of a step to
+    pub focus: Option<String>,
+
+    pub ancestor: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum AstKind {
     Empty,
     Null,
@@ -100,20 +138,9 @@ pub enum AstKind {
     Wildcard,
     Descendent,
     Parent(Option<String>),
-    Function {
-        name: String,
-        proc: Box<Ast>,
-        args: Vec<Ast>,
-        is_partial: bool,
-    },
+    Function(Box<FunctionAst>),
     PartialArg,
-    Lambda {
-        name: String,
-        args: Vec<Ast>,
-        body: Box<Ast>,
-        signature: Option<Box<Signature>>,
-        thunk: bool,
-    },
+    Lambda(Box<LambdaAst>),
     Ternary {
         cond: Box<Ast>,
         truthy: Box<Ast>,
@@ -139,31 +166,17 @@ pub struct Ast {
     /// The index in the original source that introduced this node
     pub char_index: usize,
 
+    /// Optional boxed modifiers (group-by, predicates, stages, index/focus/ancestor bindings).
+    /// Kept out-of-line so common AST nodes stay compact (64 bytes, one cache line).
+    pub modifiers: Option<Box<AstModifiers>>,
+
     pub keep_array: bool,
     pub cons_array: bool,
     pub keep_singleton_array: bool,
 
-    /// An optional group by expression, represented as an object.
-    pub group_by: Option<(usize, Object)>,
-
-    /// An optional list of predicates.
-    pub predicates: Option<Vec<Ast>>,
-
-    /// An optional list of evaluation stages, for example this specifies the filtering and
-    /// indexing for various expressions.
-    pub stages: Option<Vec<Ast>>,
-
     /// Set on a step to indicate that it produces tuple bindings for things like index and focus
     /// binds, and parent resolution.
     pub tuple: bool,
-
-    /// A variable to bind the index of a step to
-    pub index: Option<String>,
-
-    // A variable to bind the context of a step to
-    pub focus: Option<String>,
-
-    pub ancestor: Option<String>,
 }
 
 impl Default for Ast {
@@ -177,16 +190,58 @@ impl Ast {
         Self {
             kind,
             char_index,
+            modifiers: None,
             keep_array: false,
             cons_array: false,
             keep_singleton_array: false,
-            group_by: None,
-            predicates: None,
-            stages: None,
             tuple: false,
-            index: None,
-            focus: None,
-            ancestor: None,
+        }
+    }
+
+    #[inline]
+    pub fn group_by(&self) -> Option<&(usize, Object)> {
+        self.modifiers.as_deref().and_then(|m| m.group_by.as_ref())
+    }
+
+    #[inline]
+    pub fn predicates(&self) -> Option<&[Ast]> {
+        self.modifiers
+            .as_deref()
+            .and_then(|m| m.predicates.as_deref())
+    }
+
+    #[inline]
+    pub fn stages(&self) -> Option<&[Ast]> {
+        self.modifiers.as_deref().and_then(|m| m.stages.as_deref())
+    }
+
+    #[inline]
+    pub fn index(&self) -> Option<&str> {
+        self.modifiers.as_deref().and_then(|m| m.index.as_deref())
+    }
+
+    #[inline]
+    pub fn focus(&self) -> Option<&str> {
+        self.modifiers.as_deref().and_then(|m| m.focus.as_deref())
+    }
+
+    #[inline]
+    pub fn ancestor(&self) -> Option<&str> {
+        self.modifiers
+            .as_deref()
+            .and_then(|m| m.ancestor.as_deref())
+    }
+
+    #[inline]
+    pub fn modifiers_mut(&mut self) -> &mut AstModifiers {
+        self.modifiers
+            .get_or_insert_with(|| Box::new(AstModifiers::default()))
+    }
+
+    #[inline]
+    pub fn move_predicates_to_stages(&mut self) {
+        if let Some(mods) = self.modifiers.as_deref_mut() {
+            mods.stages = mods.predicates.take();
         }
     }
 }
