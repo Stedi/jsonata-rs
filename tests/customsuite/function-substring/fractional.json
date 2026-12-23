@@ -18,5 +18,37 @@
   {
     "expr": "$substring('abcd', 1, 1e20)",
     "result": "bcd"
+  },
+  {
+    "expr": "$substring('abcd', -0.5, 0.5)",
+    "result": ""
+  },
+  {
+    "expr": "$substring('abcd', -0.5, 1)",
+    "result": ""
+  },
+  {
+    "expr": "$substring('abcd', -0.5, 2)",
+    "result": "a"
+  },
+  {
+    "expr": "$substring('abcd', -0.5, 0.2)",
+    "result": ""
+  },
+  {
+    "expr": "$substring('abcd', -0.999, 2)",
+    "result": "a"
+  },
+  {
+    "expr": "$substring('abcd', -0, 2)",
+    "result": "ab"
+  },
+  {
+    "expr": "$substring('abcd', -1, 1)",
+    "result": "d"
+  },
+  {
+    "expr": "$substring('abcd', -1.5, 2)",
+    "result": "d"
   }
 ]
