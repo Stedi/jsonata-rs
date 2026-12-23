@@ -75,8 +75,40 @@ impl BitAnd for ArrayFlags {
 }
 
 pub const UNDEFINED: Value = Value::Undefined;
+pub const NULL: Value = Value::Null;
 pub const TRUE: Value = Value::Bool(true);
 pub const FALSE: Value = Value::Bool(false);
+
+const SMALL_INT_MIN: i32 = -16;
+const SMALL_INT_MAX: i32 = 512;
+const SMALL_INT_COUNT: usize = (SMALL_INT_MAX - SMALL_INT_MIN + 1) as usize;
+
+struct SyncSmallInts([Value<'static>; SMALL_INT_COUNT]);
+// SAFETY: Every element is strictly immutable `Value::Number(f64)` with no interior mutability.
+unsafe impl Sync for SyncSmallInts {}
+
+static SMALL_INTS: SyncSmallInts = {
+    let mut arr: [std::mem::MaybeUninit<Value<'static>>; SMALL_INT_COUNT] =
+        [const { std::mem::MaybeUninit::uninit() }; SMALL_INT_COUNT];
+    let mut i = 0;
+    while i < SMALL_INT_COUNT {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "i is strictly bounded by SMALL_INT_COUNT in const init loop"
+        )]
+        {
+            arr[i] = std::mem::MaybeUninit::new(Value::Number((SMALL_INT_MIN + i as i32) as f64));
+        }
+        i += 1;
+    }
+    // SAFETY: Every element of `arr` has been initialized to `Value::Number`.
+    SyncSmallInts(unsafe {
+        std::mem::transmute::<
+            [std::mem::MaybeUninit<Value<'static>>; SMALL_INT_COUNT],
+            [Value<'static>; SMALL_INT_COUNT],
+        >(arr)
+    })
+};
 
 /// The core value type for input, output and evaluation.
 ///
@@ -130,6 +162,12 @@ impl<'a> Value<'a> {
         arena.alloc(Value::Null)
     }
 
+    #[inline]
+    pub(crate) fn null_ref() -> &'a Value<'a> {
+        // SAFETY: `NULL` is `Value::Null` with no lifetime-bound data and no `Drop`.
+        unsafe { std::mem::transmute::<&Value<'static>, &'a Value<'a>>(&NULL) }
+    }
+
     pub fn bool(value: bool) -> &'a Value<'a> {
         if value {
             unsafe { std::mem::transmute::<&Value<'static>, &'a Value<'a>>(&TRUE) }
@@ -140,6 +178,23 @@ impl<'a> Value<'a> {
 
     pub fn number(arena: &'a Bump, value: impl Into<f64>) -> &'a mut Value<'a> {
         arena.alloc(Value::Number(value.into()))
+    }
+
+    #[inline]
+    pub(crate) fn number_ref(arena: &'a Bump, value: impl Into<f64>) -> &'a Value<'a> {
+        let n = value.into();
+        if n >= (SMALL_INT_MIN as f64)
+            && n <= (SMALL_INT_MAX as f64)
+            && n.fract() == 0.0
+            && (n != 0.0 || n.is_sign_positive())
+        {
+            let idx = (n as i32 - SMALL_INT_MIN) as usize;
+            if let Some(slot) = SMALL_INTS.0.get(idx) {
+                // SAFETY: `slot` is a static immutable `Value::Number`.
+                return unsafe { std::mem::transmute::<&Value<'static>, &'a Value<'a>>(slot) };
+            }
+        }
+        arena.alloc(Value::Number(n))
     }
 
     pub fn number_from_u128(arena: &'a Bump, value: u128) -> Result<&'a mut Value<'a>> {
@@ -200,6 +255,11 @@ impl<'a> Value<'a> {
 
     pub fn object_with_capacity(arena: &'a Bump, capacity: usize) -> &'a mut Value<'a> {
         arena.alloc(Value::Object(ObjectMap::with_capacity_in(capacity, arena)))
+    }
+
+    #[inline]
+    pub(crate) fn object_from_map(arena: &'a Bump, map: ObjectMap<'a>) -> &'a mut Value<'a> {
+        arena.alloc(Value::Object(map))
     }
 
     pub fn lambda(
@@ -861,5 +921,33 @@ mod tests {
         assert!(!combined.contains(ArrayFlags::CONS));
         assert_eq!(combined & ArrayFlags::SINGLETON, ArrayFlags::SINGLETON);
         assert_eq!(combined & ArrayFlags::WRAPPED, ArrayFlags::empty());
+    }
+
+    #[test]
+    fn small_int_pool_boundaries_and_negative_zero() {
+        let arena = Bump::new();
+        for n in [super::SMALL_INT_MIN, -1, 0, 1, super::SMALL_INT_MAX] {
+            let a = Value::number_ref(&arena, f64::from(n));
+            let b = Value::number_ref(&arena, f64::from(n));
+            assert_eq!(a.as_f64(), f64::from(n));
+            assert!(a.as_f64().is_sign_positive() || n < 0);
+            assert!(std::ptr::eq(a, b), "expected pooled ref for {n}");
+        }
+        for n in [
+            f64::from(super::SMALL_INT_MIN - 1),
+            f64::from(super::SMALL_INT_MAX + 1),
+            0.5,
+            -0.5,
+        ] {
+            let a = Value::number_ref(&arena, n);
+            let b = Value::number_ref(&arena, n);
+            assert_eq!(a.as_f64(), n);
+            assert!(!std::ptr::eq(a, b), "expected unpooled ref for {n}");
+        }
+        let neg_zero = Value::number_ref(&arena, -0.0_f64);
+        let pos_zero = Value::number_ref(&arena, 0.0_f64);
+        assert!(neg_zero.as_f64().is_sign_negative());
+        assert!(pos_zero.as_f64().is_sign_positive());
+        assert!(!std::ptr::eq(neg_zero, pos_zero));
     }
 }

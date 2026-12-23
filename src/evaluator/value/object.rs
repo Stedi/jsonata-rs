@@ -70,6 +70,20 @@ impl<'a> ObjectMap<'a> {
         }
     }
 
+    /// Constructs an [`ObjectMap`] from pre-validated unique entries without
+    /// eagerly building a hash index; the index is built lazily on first lookup
+    /// if `entries.len() > INDEX_THRESHOLD`.
+    pub(crate) fn from_unique_entries_in(
+        entries: BumpVec<'a, (BumpString<'a>, &'a Value<'a>)>,
+        arena: &'a Bump,
+    ) -> Self {
+        Self {
+            entries,
+            index: OnceCell::new(),
+            arena,
+        }
+    }
+
     pub fn allocator(&self) -> &'a Bump {
         self.arena
     }
