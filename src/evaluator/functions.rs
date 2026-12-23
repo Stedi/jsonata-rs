@@ -663,7 +663,7 @@ pub fn fn_substring<'a>(
         if length <= 0.0 {
             return Ok(Value::string(context.arena, ""));
         }
-        let base = if start < 0.0 {
+        let base = if start <= -1.0 {
             count as f64 + start
         } else {
             start
