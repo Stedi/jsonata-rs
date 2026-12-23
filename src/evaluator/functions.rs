@@ -1,7 +1,6 @@
 use base64::Engine;
 use rand::RngExt;
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 use crate::datetime;
@@ -1086,7 +1085,7 @@ pub fn fn_now<'a>(
         None => 0,
     };
     let formatted = datetime::format_date(
-        datetime::now_millis() as f64,
+        context.evaluator.timestamp_millis() as f64,
         picture.as_deref(),
         Some(offset),
     )?;
@@ -1133,14 +1132,10 @@ pub fn fn_millis<'a>(
 ) -> Result<&'a Value<'a>> {
     max_args!(context, args, 0);
 
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards");
-
-    Ok(Value::number_from_u128(
+    Ok(Value::number(
         context.arena,
-        timestamp.as_millis(),
-    )?)
+        context.evaluator.timestamp_millis() as f64,
+    ))
 }
 
 pub fn fn_uuid<'a>(

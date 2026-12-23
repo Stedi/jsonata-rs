@@ -1,0 +1,22 @@
+[
+  {
+    "comment": "$millis() returns the same timestamp across calls within one evaluation",
+    "expr": "($a := $millis(); $sum([1..10000]); $a = $millis())",
+    "result": true
+  },
+  {
+    "comment": "$now() returns the same timestamp across calls within one evaluation",
+    "expr": "($a := $now(); $sum([1..10000]); $a = $now())",
+    "result": true
+  },
+  {
+    "comment": "$now() and $fromMillis($millis()) format the same timestamp",
+    "expr": "$now('[Y0001]-[M01]-[D01] [H01]:[m01]:[s01].[f001]') = $fromMillis($millis(), '[Y0001]-[M01]-[D01] [H01]:[m01]:[s01].[f001]')",
+    "result": true
+  },
+  {
+    "comment": "$now() matches $fromMillis() of an earlier $millis() call in the same evaluation",
+    "expr": "($a := $millis(); $sum([1..10000]); $now() = $fromMillis($a))",
+    "result": true
+  }
+]

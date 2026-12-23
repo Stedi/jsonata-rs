@@ -134,6 +134,7 @@ pub struct Evaluator<'a> {
     arena: &'a Bump,
     root_input: &'a Value<'a>,
     has_limits: bool,
+    timestamp_millis: i64,
     internal: RefCell<EvaluatorInternal>,
 }
 
@@ -151,6 +152,7 @@ impl<'a> Evaluator<'a> {
             // Path evaluation wraps array inputs as a single item. `$$` refers to the original document.
             root_input: root_input.unwrap_wrapped(),
             has_limits,
+            timestamp_millis: crate::datetime::now_millis(),
             internal: RefCell::new(EvaluatorInternal {
                 depth: 0,
                 started_at,
@@ -158,6 +160,10 @@ impl<'a> Evaluator<'a> {
                 time_limit,
             }),
         }
+    }
+
+    pub(crate) fn timestamp_millis(&self) -> i64 {
+        self.timestamp_millis
     }
 
     fn fn_context<'e>(
