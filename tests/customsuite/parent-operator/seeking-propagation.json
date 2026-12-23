@@ -1,0 +1,201 @@
+[
+    {
+        "expr": "a.($f := function($x) { {\"v\": $x} }; {\"test1\": $f(%.createdDate), \"test2\": $f(%.createdDate).v})",
+        "data": {
+            "createdDate": "2021-01-02T11:00:12Z",
+            "a": {}
+        },
+        "result": {
+            "test1": {
+                "v": "2021-01-02T11:00:12Z"
+            },
+            "test2": "2021-01-02T11:00:12Z"
+        }
+    },
+    {
+        "expr": "a.({\"v\": %.createdDate}.v)",
+        "data": {
+            "createdDate": "2021-01-02T11:00:12Z",
+            "a": {}
+        },
+        "result": "2021-01-02T11:00:12Z"
+    },
+    {
+        "expr": "a.($uppercase(%.createdDate).$lowercase())",
+        "data": {
+            "createdDate": "2021-01-02T11:00:12Z",
+            "a": {}
+        },
+        "result": "2021-01-02t11:00:12z"
+    },
+    {
+        "expr": "a.b.({\"v\": %.%.x}.v)",
+        "data": {
+            "x": 42,
+            "a": {
+                "b": {}
+            }
+        },
+        "result": 42
+    },
+    {
+        "expr": "a.([{\"v\": %.createdDate}].v)",
+        "data": {
+            "createdDate": "2021-01-02T11:00:12Z",
+            "a": {}
+        },
+        "result": "2021-01-02T11:00:12Z"
+    },
+    {
+        "expr": "a.((%.nested).v)",
+        "data": {
+            "nested": {
+                "v": 99
+            },
+            "a": {}
+        },
+        "result": 99
+    },
+    {
+        "expr": "{\"v\": %}.v",
+        "data": {},
+        "code": "S0217"
+    },
+    {
+        "expr": "$uppercase(%).$lowercase()",
+        "data": {},
+        "code": "S0217"
+    },
+    {
+        "expr": "a.(%.createdDate ~> $uppercase())",
+        "data": {
+            "createdDate": "abc",
+            "a": {}
+        },
+        "result": "ABC"
+    },
+    {
+        "expr": "a.(\"hello\" ~> $replace(\"h\", %.prefix))",
+        "data": {
+            "prefix": "H",
+            "a": {}
+        },
+        "result": "Hello"
+    },
+    {
+        "expr": "% ~> $uppercase()",
+        "data": {},
+        "code": "S0217"
+    },
+    {
+        "expr": "($obj := {\"fn\": function() { 42 }, \"a\": {}}; $obj.a.((%.fn)()))",
+        "data": {},
+        "result": 42
+    },
+    {
+        "expr": "a.($f := function($x) { {\"g\": function() { $x }} }; ($f(%.createdDate).g)())",
+        "data": {
+            "createdDate": "2021-01-02T11:00:12Z",
+            "a": {}
+        },
+        "result": "2021-01-02T11:00:12Z"
+    },
+    {
+        "expr": "(%.fn)()",
+        "data": {},
+        "code": "S0217"
+    },
+    {
+        "expr": "Account.Order.Product{ %.OrderID: $sum(Price) }",
+        "data": {
+            "Account": {
+                "Order": [
+                    {
+                        "OrderID": "order103",
+                        "Product": [
+                            {"Price": 10},
+                            {"Price": 20}
+                        ]
+                    },
+                    {
+                        "OrderID": "order104",
+                        "Product": [
+                            {"Price": 30}
+                        ]
+                    }
+                ]
+            }
+        },
+        "result": {
+            "order103": 30,
+            "order104": 30
+        }
+    },
+    {
+        "expr": "a.b{ k: %.%.root }",
+        "data": {
+            "root": 99,
+            "a": {
+                "b": [
+                    {"k": "foo"}
+                ]
+            }
+        },
+        "result": {
+            "foo": 99
+        }
+    },
+    {
+        "expr": "a.b{ k: %.%.%.root }",
+        "data": {
+            "root": 99,
+            "a": {
+                "b": [
+                    {"k": "foo"}
+                ]
+            }
+        },
+        "code": "S0217"
+    },
+    {
+        "expr": "(a.b){ \"k\": [[%.x]] }.k",
+        "data": {
+            "a": {
+                "x": [1, 2],
+                "b": [1]
+            }
+        },
+        "result": [[1, 2]]
+    },
+    {
+        "expr": "{\"a\": 1}{ k: %.x }",
+        "data": {},
+        "code": "S0217"
+    },
+    {
+        "expr": "*{ k: %.root }",
+        "data": {
+            "root": 99,
+            "a": {
+                "k": "foo"
+            }
+        },
+        "result": {
+            "foo": 99
+        }
+    },
+    {
+        "expr": "a.(*{ k: %.x })",
+        "data": {
+            "a": {
+                "x": 7,
+                "b": {
+                    "k": "bar"
+                }
+            }
+        },
+        "result": {
+            "bar": 7
+        }
+    }
+]
