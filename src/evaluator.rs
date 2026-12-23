@@ -2648,17 +2648,16 @@ impl<'a> Evaluator<'a> {
             return None;
         }
 
-        let mut total = 0usize;
         let mut chunks = Vec::with_capacity(num_chunks);
         for slot in chunk_slots {
             let vals = slot
                 .into_inner()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .map(|v| v.0)?;
-            total += vals.len();
             chunks.push(vals);
         }
 
+        let total: usize = chunks.iter().map(Vec::len).sum();
         let mut out = BumpVec::with_capacity_in(total, self.arena);
         for chunk in chunks {
             out.extend_from_slice(&chunk);
