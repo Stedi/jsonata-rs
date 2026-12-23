@@ -21,6 +21,325 @@ use crate::{Error, Result, Wtf8String};
 
 type EvalResult<T> = std::result::Result<T, Box<Error>>;
 
+#[cfg(not(target_arch = "wasm32"))]
+const DESCENDANTS_PARALLEL_THRESHOLD: usize = 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const DESCENDANTS_MAX_WORKERS: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const FILTER_PARALLEL_THRESHOLD: usize = 16_384;
+#[cfg(not(target_arch = "wasm32"))]
+const FILTER_MAX_WORKERS: usize = 16;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_workers_for_threshold(
+    has_limits: bool,
+    len: usize,
+    threshold: usize,
+    max_workers: usize,
+) -> Option<usize> {
+    if has_limits || len < threshold {
+        return None;
+    }
+    let workers = crate::pool::worker_count(max_workers).min(len);
+    (workers >= 2).then_some(workers)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_plain_name_path_readonly(ast: &Ast) -> bool {
+    if !is_plain_step(ast) {
+        return false;
+    }
+    match ast.kind {
+        AstKind::Path(ref steps) => {
+            !steps.is_empty()
+                && steps
+                    .iter()
+                    .all(|s| is_plain_step(s) && matches!(s.kind, AstKind::Name(_)))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_parallel_readonly_bool_ast(ast: &Ast, frame: Frame<'_>) -> bool {
+    if !is_plain_ast(ast) {
+        return false;
+    }
+    match ast.kind {
+        AstKind::Bool(_) => true,
+        AstKind::Block(ref exprs) => {
+            let [expr] = exprs.as_slice() else {
+                return false;
+            };
+            is_parallel_readonly_bool_ast(expr, frame)
+        }
+        AstKind::Binary(BinaryOp::And | BinaryOp::Or, ref lhs, ref rhs) => {
+            is_parallel_readonly_bool_ast(lhs, frame) && is_parallel_readonly_bool_ast(rhs, frame)
+        }
+        AstKind::Binary(BinaryOp::Equal | BinaryOp::NotEqual, ref lhs, ref rhs) => {
+            let is_lit = |a: &Ast| {
+                is_plain_ast(a)
+                    && matches!(
+                        a.kind,
+                        AstKind::String(_) | AstKind::Number(_) | AstKind::Bool(_) | AstKind::Null
+                    )
+            };
+            (is_plain_name_path_readonly(lhs) && (is_lit(rhs) || is_plain_name_path_readonly(rhs)))
+                || (is_lit(lhs) && is_plain_name_path_readonly(rhs))
+        }
+        AstKind::Binary(
+            BinaryOp::LessThan
+            | BinaryOp::LessThanEqual
+            | BinaryOp::GreaterThan
+            | BinaryOp::GreaterThanEqual,
+            ref lhs,
+            ref rhs,
+        ) => {
+            let is_ord_lit = |a: &Ast| {
+                is_plain_ast(a) && matches!(a.kind, AstKind::Number(_) | AstKind::String(_))
+            };
+            is_plain_name_path_readonly(lhs)
+                && (is_ord_lit(rhs) || is_plain_name_path_readonly(rhs))
+        }
+        AstKind::Function {
+            ref proc,
+            ref args,
+            is_partial: false,
+            ..
+        } => {
+            let [arg0, arg1] = args.as_slice() else {
+                return false;
+            };
+            if !is_plain_ast(proc) || !is_plain_ast(arg1) || !is_plain_name_path_readonly(arg0) {
+                return false;
+            }
+            let AstKind::Var(ref name) = proc.kind else {
+                return false;
+            };
+            match name.as_str() {
+                "contains" => {
+                    frame.lookup("contains").is_none()
+                        && matches!(arg1.kind, AstKind::String(_) | AstKind::Regex(_))
+                }
+                "match" => {
+                    frame.lookup("match").is_none() && matches!(arg1.kind, AstKind::Regex(_))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_resolve_plain_field_readonly<'a>(ast: &Ast, input: &'a Value<'a>) -> Option<&'a Value<'a>> {
+    let AstKind::Path(ref steps) = ast.kind else {
+        return None;
+    };
+    let mut current = input;
+    for (i, step) in steps.iter().enumerate() {
+        let AstKind::Name(ref field) = step.kind else {
+            return None;
+        };
+        match current {
+            Value::Object(obj) => match obj.get_readonly(field.as_str()) {
+                Some(&val) => current = normalize_plain_sequence(val),
+                None => return Some(Value::undefined()),
+            },
+            Value::Undefined if i > 0 => return Some(Value::undefined()),
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn scalar_eq(lhs: &Value<'_>, rhs: &Value<'_>) -> Option<bool> {
+    match (lhs, rhs) {
+        (Value::Null, Value::Null) => Some(true),
+        (Value::Bool(a), Value::Bool(b)) => Some(a == b),
+        (Value::Number(a), Value::Number(b)) => Some(a == b),
+        (Value::String(a), Value::String(b)) => Some(a == b),
+        (
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_),
+        ) => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_eval_bool_readonly<'a>(ast: &Ast, input: &'a Value<'a>) -> Option<bool> {
+    match ast.kind {
+        AstKind::Bool(b) => Some(b),
+        AstKind::Block(ref exprs) => {
+            let [expr] = exprs.as_slice() else {
+                return None;
+            };
+            try_eval_bool_readonly(expr, input)
+        }
+        AstKind::Binary(BinaryOp::And, ref lhs, ref rhs) => {
+            if !try_eval_bool_readonly(lhs, input)? {
+                return Some(false);
+            }
+            try_eval_bool_readonly(rhs, input)
+        }
+        AstKind::Binary(BinaryOp::Or, ref lhs, ref rhs) => {
+            if try_eval_bool_readonly(lhs, input)? {
+                return Some(true);
+            }
+            try_eval_bool_readonly(rhs, input)
+        }
+        AstKind::Binary(ref op @ (BinaryOp::Equal | BinaryOp::NotEqual), ref lhs, ref rhs) => {
+            if let Some(lhs_val) = try_resolve_plain_field_readonly(lhs, input) {
+                if lhs_val.is_undefined() {
+                    if matches!(
+                        rhs.kind,
+                        AstKind::String(_) | AstKind::Number(_) | AstKind::Bool(_) | AstKind::Null
+                    ) || try_resolve_plain_field_readonly(rhs, input).is_some()
+                    {
+                        return Some(false);
+                    }
+                    return None;
+                }
+                if let Some(is_eq) = eval_literal_eq(lhs_val, rhs) {
+                    return Some(if *op == BinaryOp::Equal {
+                        is_eq
+                    } else {
+                        !is_eq
+                    });
+                }
+                let rhs_val = try_resolve_plain_field_readonly(rhs, input)?;
+                if rhs_val.is_undefined() {
+                    return Some(false);
+                }
+                let is_eq = scalar_eq(lhs_val, rhs_val)?;
+                return Some(if *op == BinaryOp::Equal {
+                    is_eq
+                } else {
+                    !is_eq
+                });
+            }
+            let rhs_val = try_resolve_plain_field_readonly(rhs, input)?;
+            if rhs_val.is_undefined() {
+                return Some(false);
+            }
+            let is_eq = eval_literal_eq(rhs_val, lhs)?;
+            Some(if *op == BinaryOp::Equal {
+                is_eq
+            } else {
+                !is_eq
+            })
+        }
+        AstKind::Binary(
+            ref op @ (BinaryOp::LessThan
+            | BinaryOp::LessThanEqual
+            | BinaryOp::GreaterThan
+            | BinaryOp::GreaterThanEqual),
+            ref lhs,
+            ref rhs,
+        ) => {
+            let lhs_val = try_resolve_plain_field_readonly(lhs, input)?;
+            if lhs_val.is_undefined() {
+                if matches!(rhs.kind, AstKind::Number(_) | AstKind::String(_)) {
+                    return Some(false);
+                }
+                if let Some(rhs_val) = try_resolve_plain_field_readonly(rhs, input) {
+                    if matches!(
+                        rhs_val,
+                        Value::Number(_) | Value::String(_) | Value::Undefined
+                    ) {
+                        return Some(false);
+                    }
+                }
+                return None;
+            }
+            if let Some(res) = eval_literal_cmp(op, lhs_val, rhs, ast.char_index) {
+                return res.ok();
+            }
+            let rhs_val = try_resolve_plain_field_readonly(rhs, input)?;
+            if rhs_val.is_undefined() {
+                return match lhs_val {
+                    Value::Number(_) | Value::String(_) => Some(false),
+                    _ => None,
+                };
+            }
+            match (lhs_val, rhs_val) {
+                (Value::Number(l), Value::Number(r)) => Some(match op {
+                    BinaryOp::LessThan => l < r,
+                    BinaryOp::LessThanEqual => l <= r,
+                    BinaryOp::GreaterThan => l > r,
+                    BinaryOp::GreaterThanEqual => l >= r,
+                    _ => unreachable!(),
+                }),
+                (Value::String(l), Value::String(r)) => Some(match op {
+                    BinaryOp::LessThan => l < r,
+                    BinaryOp::LessThanEqual => l <= r,
+                    BinaryOp::GreaterThan => l > r,
+                    BinaryOp::GreaterThanEqual => l >= r,
+                    _ => unreachable!(),
+                }),
+                _ => None,
+            }
+        }
+        AstKind::Function {
+            ref proc,
+            ref args,
+            is_partial: false,
+            ..
+        } => {
+            let [arg0, arg1] = args.as_slice() else {
+                return None;
+            };
+            let AstKind::Var(ref name) = proc.kind else {
+                return None;
+            };
+            match name.as_str() {
+                "contains" => match arg1.kind {
+                    AstKind::String(ref lit) => {
+                        match try_resolve_plain_field_readonly(arg0, input)? {
+                            Value::Undefined => Some(false),
+                            Value::String(s) => Some(s.as_wtf8().contains_wtf8(lit.as_wtf8())),
+                            _ => None,
+                        }
+                    }
+                    AstKind::Regex(ref regex) => {
+                        match try_resolve_plain_field_readonly(arg0, input)? {
+                            Value::Undefined => Some(false),
+                            Value::String(s) => Some(regex.find(&s.to_string_lossy()).is_some()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                "match" => {
+                    let AstKind::Regex(ref regex) = arg1.kind else {
+                        return None;
+                    };
+                    match try_resolve_plain_field_readonly(arg0, input)? {
+                        Value::Undefined => Some(false),
+                        Value::String(s) => {
+                            let text = s.to_string_lossy();
+                            let mut matched = false;
+                            for m in regex.get_regex().find_iter(&text) {
+                                if m.range().is_empty() {
+                                    // Fall back sequentially so exact D1004 error order is preserved
+                                    return None;
+                                }
+                                matched = true;
+                            }
+                            Some(matched)
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 static CHAIN_AST: OnceLock<Ast> = OnceLock::new();
 
 fn chain_ast() -> Result<&'static Ast> {
@@ -2246,6 +2565,106 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn evaluate_filter_parallel_with_threshold(
+        &self,
+        predicate: &Ast,
+        items: &[&'a Value<'a>],
+        frame: Frame<'a>,
+        flags: ArrayFlags,
+        parallel_threshold: usize,
+    ) -> Option<&'a Value<'a>> {
+        let workers = parallel_workers_for_threshold(
+            self.has_limits,
+            items.len(),
+            parallel_threshold,
+            FILTER_MAX_WORKERS,
+        )?;
+        if !is_parallel_readonly_bool_ast(predicate, frame) {
+            return None;
+        }
+
+        #[derive(Clone, Copy)]
+        struct ReadOnlySlice<'s, 'a>(&'s [&'a Value<'a>]);
+        // SAFETY: Workers only call `try_eval_bool_readonly`, which performs strictly
+        // read-only reads over `Value::Object` (`ObjectMap::get_readonly`, never calling
+        // `OnceCell::get_or_init`), `Value::Array` slices, and immutable scalar/regex
+        // values without touching any `Bump`, `Frame`, `RefCell`, or `Cell`.
+        unsafe impl Send for ReadOnlySlice<'_, '_> {}
+        // SAFETY: Same read-only immutability invariant as `Send` above.
+        unsafe impl Sync for ReadOnlySlice<'_, '_> {}
+        impl<'s, 'a> ReadOnlySlice<'s, 'a> {
+            #[inline]
+            fn as_slice(self) -> &'s [&'a Value<'a>] {
+                self.0
+            }
+        }
+
+        struct SendValueVec<'a>(Vec<&'a Value<'a>>);
+        // SAFETY: References come from `ReadOnlySlice` (alive for `'a` in the parent
+        // arena) and are only read by the parent after `run_exact_workers` joins.
+        unsafe impl Send for SendValueVec<'_> {}
+
+        let chunk_size = crate::pool::parallel_chunk_size(items.len(), workers, 16, 1024);
+        let num_chunks = items.len().div_ceil(chunk_size);
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let fallback = std::sync::atomic::AtomicBool::new(false);
+        let read_items = ReadOnlySlice(items);
+        let chunk_slots: Vec<std::sync::Mutex<Option<SendValueVec<'a>>>> = (0..num_chunks)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        crate::pool::run_exact_workers(workers, |_| {
+            let slice = read_items.as_slice();
+            loop {
+                if fallback.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let c = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = chunk_slots.get(c) else {
+                    break;
+                };
+                let start = c * chunk_size;
+                let end = (start + chunk_size).min(slice.len());
+                let mut matched = Vec::new();
+                for &item in slice.get(start..end).unwrap_or_default() {
+                    match try_eval_bool_readonly(predicate, item) {
+                        Some(true) => matched.push(item),
+                        Some(false) => {}
+                        None => {
+                            fallback.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                }
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(SendValueVec(matched));
+            }
+        });
+
+        if fallback.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+
+        let mut chunks = Vec::with_capacity(num_chunks);
+        for slot in chunk_slots {
+            let vals = slot
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|v| v.0)?;
+            chunks.push(vals);
+        }
+
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut out = BumpVec::with_capacity_in(total, self.arena);
+        for chunk in chunks {
+            out.extend_from_slice(&chunk);
+        }
+        Some(Value::array_from(self.arena, out, flags))
+    }
+
     fn evaluate_filter(
         &self,
         predicate: &Ast,
@@ -2268,6 +2687,16 @@ impl<'a> Evaluator<'a> {
             && is_guaranteed_non_numeric_predicate(predicate, *frame)
         {
             if let Value::Array(items, _) = input {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(par_result) = self.evaluate_filter_parallel_with_threshold(
+                    predicate,
+                    items,
+                    *frame,
+                    flags,
+                    FILTER_PARALLEL_THRESHOLD,
+                ) {
+                    return Ok(par_result);
+                }
                 let result = Value::array(self.arena, flags);
                 for &item in items.iter() {
                     let matched = match self.try_eval_bool(predicate, item, *frame) {
@@ -3093,6 +3522,166 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 
+    fn finalize_descendants_single_match(
+        &self,
+        only: &'a Value<'a>,
+        last_step: bool,
+        next_is_sort: bool,
+    ) -> &'a Value<'a> {
+        if !only.is_array() {
+            return only;
+        }
+
+        if last_step && !only.has_flags(ArrayFlags::SEQUENCE) {
+            return only;
+        }
+
+        if only.has_flags(ArrayFlags::CONS) {
+            return Value::wrap_in_array(self.arena, only, ArrayFlags::SEQUENCE);
+        }
+
+        if only.is_empty() {
+            return Value::undefined();
+        }
+
+        if matches!(
+            only,
+            Value::Array(_, flags)
+                if *flags == ArrayFlags::SEQUENCE
+                    || (*flags == ArrayFlags::empty() && !last_step && !next_is_sort)
+        ) {
+            return only;
+        }
+
+        let mut out = BumpVec::with_capacity_in(only.len(), self.arena);
+        push_flattened(&mut out, only);
+        Value::array_from(self.arena, out, ArrayFlags::SEQUENCE)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn evaluate_descendants_lookup_parallel(
+        &self,
+        items: &[&'a Value<'a>],
+        field: &str,
+        last_step: bool,
+        next_is_sort: bool,
+        workers: usize,
+    ) -> &'a Value<'a> {
+        #[derive(Clone, Copy)]
+        struct ReadOnlyValueSlice<'s, 'a>(&'s [&'a Value<'a>]);
+
+        impl<'s, 'a> ReadOnlyValueSlice<'s, 'a> {
+            #[inline]
+            fn as_slice(self) -> &'s [&'a Value<'a>] {
+                self.0
+            }
+        }
+
+        // SAFETY: During `run_exact_workers`, workers only perform read-only pattern
+        // matches (`Value::Object`, `Value::Array`), `ObjectMap::get_readonly` (which
+        // reads `OnceCell::get()` without ever calling `get_or_init` or accessing
+        // `Bump`), `ObjectMap::iter()`, and slice iteration over `Value::Array`.
+        // Neither the parent nor any worker mutates any `OnceCell`, `Cell`, `RefCell`,
+        // or `Bump` while workers run, and all workers join before the parent resumes.
+        unsafe impl Send for ReadOnlyValueSlice<'_, '_> {}
+        // SAFETY: Same read-only immutability invariant as `Send` above.
+        unsafe impl Sync for ReadOnlyValueSlice<'_, '_> {}
+
+        struct SendValueVec<'a>(Vec<&'a Value<'a>>);
+
+        // SAFETY: `SendValueVec` transfers `&'a Value<'a>` references obtained from
+        // `ReadOnlyValueSlice` back to the parent thread at join. The referenced values
+        // live in the parent arena for `'a` and are immutable while workers run.
+        unsafe impl Send for SendValueVec<'_> {}
+
+        fn visit_readonly<'a>(value: &'a Value<'a>, field: &str, out: &mut Vec<&'a Value<'a>>) {
+            match value {
+                Value::Object(obj) => {
+                    if let Some(&found) = obj.get_readonly(field) {
+                        if !found.is_undefined() {
+                            out.push(found);
+                        }
+                    }
+                    for (_, &child) in obj.iter() {
+                        if matches!(child, Value::Object(_) | Value::Array(..)) {
+                            visit_readonly(child, field, out);
+                        }
+                    }
+                }
+                Value::Array(items, _) => {
+                    for &item in items.iter() {
+                        if matches!(item, Value::Object(_) | Value::Array(..)) {
+                            visit_readonly(item, field, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn visit_chunk<'a>(chunk: &[&'a Value<'a>], field: &str) -> Vec<&'a Value<'a>> {
+            let mut out = Vec::new();
+            for &item in chunk {
+                if matches!(item, Value::Object(_) | Value::Array(..)) {
+                    visit_readonly(item, field, &mut out);
+                }
+            }
+            out
+        }
+
+        let chunk_size = crate::pool::parallel_chunk_size(items.len(), workers, 16, 256);
+        let num_chunks = items.len().div_ceil(chunk_size);
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let read_slice = ReadOnlyValueSlice(items);
+        let chunk_slots: Vec<std::sync::Mutex<Option<SendValueVec<'a>>>> = (0..num_chunks)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        crate::pool::run_exact_workers(workers, |_| {
+            let slice = read_slice.as_slice();
+            loop {
+                let c = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = chunk_slots.get(c) else {
+                    break;
+                };
+                let start = c * chunk_size;
+                let end = (start + chunk_size).min(slice.len());
+                let vals = visit_chunk(slice.get(start..end).unwrap_or_default(), field);
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(SendValueVec(vals));
+            }
+        });
+
+        let chunks: Vec<Vec<&'a Value<'a>>> = chunk_slots
+            .into_iter()
+            .filter_map(|slot| {
+                slot.into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .map(|v| v.0)
+            })
+            .collect();
+
+        let total_raw: usize = chunks.iter().map(Vec::len).sum();
+        if total_raw == 0 {
+            return Value::undefined();
+        }
+        if total_raw == 1 {
+            let Some(&only) = chunks.iter().find_map(|c| c.first()) else {
+                unreachable!();
+            };
+            return self.finalize_descendants_single_match(only, last_step, next_is_sort);
+        }
+
+        let mut out = BumpVec::with_capacity_in(total_raw, self.arena);
+        for chunk in chunks {
+            for item in chunk {
+                push_flattened(&mut out, item);
+            }
+        }
+        Value::array_from(self.arena, out, ArrayFlags::SEQUENCE)
+    }
+
     fn evaluate_descendants_lookup(
         &self,
         input: &'a Value<'a>,
@@ -3100,6 +3689,45 @@ impl<'a> Evaluator<'a> {
         last_step: bool,
         next_is_sort: bool,
     ) -> &'a Value<'a> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let threshold = DESCENDANTS_PARALLEL_THRESHOLD;
+        #[cfg(target_arch = "wasm32")]
+        let threshold = usize::MAX;
+        self.evaluate_descendants_lookup_with_threshold(
+            input,
+            field,
+            last_step,
+            next_is_sort,
+            threshold,
+        )
+    }
+
+    fn evaluate_descendants_lookup_with_threshold(
+        &self,
+        input: &'a Value<'a>,
+        field: &str,
+        last_step: bool,
+        next_is_sort: bool,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] parallel_threshold: usize,
+    ) -> &'a Value<'a> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Value::Array(items, _) = input {
+            if let Some(workers) = parallel_workers_for_threshold(
+                self.has_limits,
+                items.len(),
+                parallel_threshold,
+                DESCENDANTS_MAX_WORKERS,
+            ) {
+                return self.evaluate_descendants_lookup_parallel(
+                    items,
+                    field,
+                    last_step,
+                    next_is_sort,
+                    workers,
+                );
+            }
+        }
+
         struct Acc<'a, 'f> {
             arena: &'a Bump,
             field: &'f str,
@@ -3166,34 +3794,7 @@ impl<'a> Evaluator<'a> {
             return Value::undefined();
         };
 
-        if !only.is_array() {
-            return only;
-        }
-
-        if last_step && !only.has_flags(ArrayFlags::SEQUENCE) {
-            return only;
-        }
-
-        if only.has_flags(ArrayFlags::CONS) {
-            return Value::wrap_in_array(self.arena, only, ArrayFlags::SEQUENCE);
-        }
-
-        if only.is_empty() {
-            return Value::undefined();
-        }
-
-        if matches!(
-            only,
-            Value::Array(_, flags)
-                if *flags == ArrayFlags::SEQUENCE
-                    || (*flags == ArrayFlags::empty() && !last_step && !next_is_sort)
-        ) {
-            return only;
-        }
-
-        let mut out = BumpVec::with_capacity_in(only.len(), self.arena);
-        push_flattened(&mut out, only);
-        Value::array_from(self.arena, out, ArrayFlags::SEQUENCE)
+        self.finalize_descendants_single_match(only, last_step, next_is_sort)
     }
 }
 
@@ -4855,5 +5456,515 @@ mod tests {
             .evaluate(&step_ast, step_arr, &frame)
             .unwrap_err();
         assert_eq!(step_err.code(), "U1001");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_descendants_lookup_matches_sequential_and_unfused() {
+        fn assert_par_eq_seq<'a>(evaluator: &Evaluator<'a>, input: &'a Value<'a>, field: &str) {
+            for last_step in [false, true] {
+                for next_is_sort in [false, true] {
+                    let par = evaluator.evaluate_descendants_lookup_with_threshold(
+                        input,
+                        field,
+                        last_step,
+                        next_is_sort,
+                        2,
+                    );
+                    let seq = evaluator.evaluate_descendants_lookup_with_threshold(
+                        input,
+                        field,
+                        last_step,
+                        next_is_sort,
+                        usize::MAX,
+                    );
+                    assert_eq!(
+                        par.is_undefined(),
+                        seq.is_undefined(),
+                        "undefined mismatch for field={field} last_step={last_step} next_is_sort={next_is_sort}"
+                    );
+                    if !seq.is_undefined() {
+                        assert_eq!(
+                            par.serialize(false),
+                            seq.serialize(false),
+                            "serialized mismatch for field={field} last_step={last_step} next_is_sort={next_is_sort}"
+                        );
+                    }
+                    let par_flags = match par {
+                        Value::Array(_, f) => Some(*f),
+                        _ => None,
+                    };
+                    let seq_flags = match seq {
+                        Value::Array(_, f) => Some(*f),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        par_flags, seq_flags,
+                        "array flags mismatch for field={field} last_step={last_step} next_is_sort={next_is_sort}"
+                    );
+                }
+            }
+        }
+
+        fn make_array<'a>(arena: &'a Bump, items: &[&'a Value<'a>]) -> &'a Value<'a> {
+            let arr = Value::array_with_capacity(arena, items.len(), ArrayFlags::empty());
+            for &item in items {
+                arr.push(item);
+            }
+            arr
+        }
+
+        let arena = Bump::new();
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+
+        let empty_obj = Value::object(&arena);
+        let no_match_obj = Value::object(&arena);
+        no_match_obj.insert("other", Value::number(&arena, 1));
+        assert_par_eq_seq(
+            &evaluator,
+            make_array(
+                &arena,
+                &[
+                    Value::number(&arena, 42),
+                    Value::null_ref(),
+                    Value::undefined(),
+                    Value::range(&arena, 1, 4),
+                    empty_obj,
+                    no_match_obj,
+                ],
+            ),
+            "a",
+        );
+
+        let single_scalar = Value::object(&arena);
+        single_scalar.insert("a", Value::number(&arena, 7));
+        assert_par_eq_seq(
+            &evaluator,
+            make_array(&arena, &[empty_obj, single_scalar, no_match_obj]),
+            "a",
+        );
+
+        let single_arr_val = Value::array(&arena, ArrayFlags::empty());
+        single_arr_val.push(Value::number(&arena, 10));
+        single_arr_val.push(Value::number(&arena, 20));
+        let single_arr_obj = Value::object(&arena);
+        single_arr_obj.insert("a", single_arr_val);
+        assert_par_eq_seq(
+            &evaluator,
+            make_array(&arena, &[empty_obj, single_arr_obj, no_match_obj]),
+            "a",
+        );
+
+        let single_empty_arr_obj = Value::object(&arena);
+        single_empty_arr_obj.insert("a", Value::array(&arena, ArrayFlags::empty()));
+        assert_par_eq_seq(
+            &evaluator,
+            make_array(&arena, &[empty_obj, single_empty_arr_obj, no_match_obj]),
+            "a",
+        );
+
+        let cons_empty_obj = Value::object(&arena);
+        cons_empty_obj.insert("a", Value::array(&arena, ArrayFlags::CONS));
+        assert_par_eq_seq(
+            &evaluator,
+            make_array(&arena, &[empty_obj, cons_empty_obj, no_match_obj]),
+            "a",
+        );
+
+        let cons_non_empty = Value::array(&arena, ArrayFlags::CONS);
+        cons_non_empty.push(Value::number(&arena, 99));
+        let cons_non_empty_obj = Value::object(&arena);
+        cons_non_empty_obj.insert("a", cons_non_empty);
+        assert_par_eq_seq(
+            &evaluator,
+            make_array(&arena, &[empty_obj, cons_non_empty_obj, no_match_obj]),
+            "a",
+        );
+
+        let range_obj = Value::object(&arena);
+        range_obj.insert("a", Value::range(&arena, 3, 6));
+        assert_par_eq_seq(
+            &evaluator,
+            make_array(&arena, &[empty_obj, range_obj, no_match_obj]),
+            "a",
+        );
+
+        // >32-key objects: both unindexed and pre-indexed
+        let mut big_json_fields = Vec::with_capacity(40);
+        for i in 0..40 {
+            big_json_fields.push(format!(r#""k{i:02}":{i}"#));
+        }
+        let unindexed_json = format!(r#"{{{},"fee":123}}"#, big_json_fields.join(","));
+        let indexed_json = format!(r#"{{{},"fee":456}}"#, big_json_fields.join(","));
+        let unindexed_obj = Value::from_json_str(&arena, &unindexed_json).unwrap();
+        let indexed_obj = Value::from_json_str(&arena, &indexed_json).unwrap();
+        assert_eq!(indexed_obj.get_entry("k00").as_f64(), 0.0);
+        let mixed_big = make_array(
+            &arena,
+            &[
+                unindexed_obj,
+                indexed_obj,
+                unindexed_obj,
+                indexed_obj,
+                empty_obj,
+            ],
+        );
+        assert_par_eq_seq(&evaluator, mixed_big, "fee");
+
+        // Large array exercising the real DESCENDANTS_PARALLEL_THRESHOLD (1024)
+        let count = 2_600usize;
+        let large_arr = Value::array_with_capacity(&arena, count, ArrayFlags::empty());
+        for i in 0..count {
+            match i % 5 {
+                0 => {
+                    let inner = Value::object(&arena);
+                    inner.insert("fee", Value::number(&arena, (i * 10 + 1) as f64));
+                    let outer = Value::object(&arena);
+                    outer.insert("x", inner);
+                    outer.insert("fee", Value::number(&arena, (i * 10) as f64));
+                    large_arr.push(outer);
+                }
+                1 => {
+                    let mut fields = String::from("{");
+                    for k in 0..36 {
+                        fields.push_str(&format!(r#""f{k:02}":{k},"#));
+                    }
+                    fields.push_str(&format!(r#""fee":{i}}}"#));
+                    large_arr.push(Value::from_json_str(&arena, &fields).unwrap());
+                }
+                2 => {
+                    let arr_fee = Value::array(&arena, ArrayFlags::empty());
+                    arr_fee.push(Value::number(&arena, i as f64));
+                    arr_fee.push(Value::number(&arena, (i + 1) as f64));
+                    let obj = Value::object(&arena);
+                    obj.insert("fee", arr_fee);
+                    large_arr.push(obj);
+                }
+                3 => large_arr.push(Value::number(&arena, i as f64)),
+                _ => {
+                    let inner = Value::object(&arena);
+                    inner.insert("fee", Value::number(&arena, i as f64));
+                    let wrapper = Value::array(&arena, ArrayFlags::empty());
+                    wrapper.push(inner);
+                    large_arr.push(wrapper);
+                }
+            }
+        }
+        assert!(large_arr.len() >= DESCENDANTS_PARALLEL_THRESHOLD);
+
+        let par_real = evaluator.evaluate_descendants_lookup(large_arr, "fee", true, false);
+        let seq_real = evaluator.evaluate_descendants_lookup_with_threshold(
+            large_arr,
+            "fee",
+            true,
+            false,
+            usize::MAX,
+        );
+        assert_eq!(par_real.serialize(false), seq_real.serialize(false));
+
+        let root_obj = Value::object(&arena);
+        root_obj.insert("orders", large_arr);
+        let frame = Frame::new_in(&arena);
+        for expr_src in ["orders.**.fee", "**.fee"] {
+            let ast = crate::parser::parse(expr_src).unwrap();
+            let fused_val = Evaluator::new(&arena, root_obj, None, None)
+                .evaluate(&ast, root_obj, &frame)
+                .unwrap();
+            let unfused_val = Evaluator::new(&arena, root_obj, Some(1000), None)
+                .evaluate(&ast, root_obj, &frame)
+                .unwrap();
+            assert_eq!(
+                fused_val.serialize(false),
+                unfused_val.serialize(false),
+                "large parallel fused != unfused for {expr_src}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_filter_matches_sequential_for_hits_misses_and_fallbacks() {
+        let arena = Bump::new();
+        let count = 600usize;
+        let arr = Value::array_with_capacity(&arena, count, ArrayFlags::empty());
+        for i in 0..count {
+            if i % 10 == 0 {
+                // Unindexed >32-key object to verify get_readonly safety
+                let mut fields = String::from("{");
+                for k in 0..36 {
+                    fields.push_str(&format!(r#""f{k:02}":{k},"#));
+                }
+                fields.push_str(&format!(
+                    r#""id":{i},"status":"DELAYED","message":"held at customs","code":"ERR-{:03}"}}"#,
+                    i % 1000
+                ));
+                arr.push(Value::from_json_str(&arena, &fields).unwrap());
+            } else {
+                let obj = Value::object(&arena);
+                obj.insert("id", Value::number(&arena, i as f64));
+                obj.insert(
+                    "status",
+                    Value::string(&arena, if i % 3 == 0 { "DELAYED" } else { "OK" }),
+                );
+                obj.insert(
+                    "message",
+                    Value::string(&arena, if i % 2 == 0 { "customs hold" } else { "clear" }),
+                );
+                obj.insert(
+                    "code",
+                    Value::string(&arena, if i % 7 == 0 { "ERR-404" } else { "OK-200" }),
+                );
+                arr.push(obj);
+            }
+        }
+
+        let arr: &Value<'_> = arr;
+        let evaluator = Evaluator::new(&arena, arr, None, None);
+        let frame = Frame::new_in(&arena);
+        let Value::Array(items, _) = arr else {
+            unreachable!();
+        };
+
+        for pred_src in [
+            r#"(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)"#,
+            r#"id >= 500"#,
+            r#"status = "NEVER_MATCHES""#,
+        ] {
+            let pred = crate::parser::parse(pred_src).unwrap();
+            assert!(is_parallel_readonly_bool_ast(&pred, frame));
+            let par = evaluator
+                .evaluate_filter_parallel_with_threshold(
+                    &pred,
+                    items,
+                    frame,
+                    ArrayFlags::SEQUENCE,
+                    16,
+                )
+                .expect("expected parallel filter to succeed");
+            let seq = evaluator
+                .evaluate_filter(&pred, arr, &frame, false)
+                .unwrap();
+            assert_eq!(to_json(par), to_json(seq), "for {pred_src}");
+            assert_eq!(par.get_flags(), seq.get_flags(), "for {pred_src}");
+        }
+
+        // Zero-length regex must bail out to None so sequential raises exact D1004
+        let zero_len_pred = crate::parser::parse(r#"$match(code, /a*/)"#).unwrap();
+        assert!(is_parallel_readonly_bool_ast(&zero_len_pred, frame));
+        assert!(evaluator
+            .evaluate_filter_parallel_with_threshold(
+                &zero_len_pred,
+                items,
+                frame,
+                ArrayFlags::SEQUENCE,
+                16,
+            )
+            .is_none());
+
+        // Non-string field in $contains must bail out to None so sequential raises exact T0410
+        let bad_type_pred = crate::parser::parse(r#"$contains(id, "1")"#).unwrap();
+        assert!(evaluator
+            .evaluate_filter_parallel_with_threshold(
+                &bad_type_pred,
+                items,
+                frame,
+                ArrayFlags::SEQUENCE,
+                16,
+            )
+            .is_none());
+
+        // Direct boundary tests for `parallel_workers_for_threshold`
+        assert_eq!(parallel_workers_for_threshold(true, 10_000, 16, 16), None);
+        assert_eq!(parallel_workers_for_threshold(false, 15, 16, 16), None);
+        assert_eq!(parallel_workers_for_threshold(false, 1, 1, 16), None);
+        assert_eq!(parallel_workers_for_threshold(false, 100, 16, 1), None);
+        let expected_w2 = (crate::pool::worker_count(2) >= 2).then_some(2);
+        assert_eq!(
+            parallel_workers_for_threshold(false, 16, 16, 2),
+            expected_w2
+        );
+        assert_eq!(parallel_workers_for_threshold(false, 2, 2, 4), expected_w2);
+
+        // Direct tests for `is_plain_name_path_readonly` and `is_parallel_readonly_bool_ast`
+        let shadowed = Frame::new_in(&arena);
+        shadowed.bind("contains", Value::number(&arena, 1));
+        shadowed.bind("match", Value::number(&arena, 1));
+        for valid_path in ["a", "a.b.c"] {
+            assert!(is_plain_name_path_readonly(
+                &crate::parser::parse(valid_path).unwrap()
+            ));
+        }
+        for invalid_path in ["$x", "a[0]", "a.b[0]", "a.$x", "1 + 2"] {
+            assert!(
+                !is_plain_name_path_readonly(&crate::parser::parse(invalid_path).unwrap()),
+                "expected non-readonly path: {invalid_path}"
+            );
+        }
+        for valid_pred in [
+            "true",
+            "(false)",
+            "a = 1",
+            "1 = a",
+            "a != b",
+            "a < 5",
+            "a <= b",
+            r#"a > "m""#,
+            r#"a >= "m""#,
+            "a = 1 and b = 2",
+            "a = 1 or b = 2",
+            r#"$contains(a, "x")"#,
+            r#"$contains(a, /x/)"#,
+            r#"$match(a, /x/)"#,
+        ] {
+            assert!(
+                is_parallel_readonly_bool_ast(&crate::parser::parse(valid_pred).unwrap(), frame),
+                "expected readonly bool ast: {valid_pred}"
+            );
+        }
+        for invalid_pred in [
+            "a = $x",
+            "$x = a",
+            "a < true",
+            "1 < a",
+            "a = 1 and $x = 2",
+            "a = 1 or $x = 2",
+            r#"$contains(a, 1)"#,
+            r#"$contains($x, "a")"#,
+            r#"$contains(a, "b", "c")"#,
+            r#"$match(a, "x")"#,
+            r#"$other(a, "x")"#,
+            r#"$contains(a, "x")[0]"#,
+            r#"$contains(a, "x"[0])"#,
+            r#"$contains[0](a, "x")"#,
+            "(a = 1; b = 2)",
+        ] {
+            assert!(
+                !is_parallel_readonly_bool_ast(&crate::parser::parse(invalid_pred).unwrap(), frame),
+                "expected non-readonly bool ast: {invalid_pred}"
+            );
+        }
+        assert!(!is_parallel_readonly_bool_ast(
+            &crate::parser::parse(r#"$contains(a, "x")"#).unwrap(),
+            shadowed
+        ));
+        assert!(!is_parallel_readonly_bool_ast(
+            &crate::parser::parse(r#"$match(a, /x/)"#).unwrap(),
+            shadowed
+        ));
+
+        // Direct tests for `scalar_eq`, `try_resolve_plain_field_readonly`, and `try_eval_bool_readonly`
+        let s_a = Value::string(&arena, "alpha");
+        let s_b = Value::string(&arena, "beta");
+        let n_1 = Value::number(&arena, 1);
+        let n_2 = Value::number(&arena, 2);
+        let empty_obj = Value::object(&arena);
+        assert_eq!(scalar_eq(Value::null_ref(), Value::null_ref()), Some(true));
+        assert_eq!(scalar_eq(Value::bool(true), Value::bool(true)), Some(true));
+        assert_eq!(
+            scalar_eq(Value::bool(true), Value::bool(false)),
+            Some(false)
+        );
+        assert_eq!(scalar_eq(n_1, n_1), Some(true));
+        assert_eq!(scalar_eq(n_1, n_2), Some(false));
+        assert_eq!(scalar_eq(s_a, s_a), Some(true));
+        assert_eq!(scalar_eq(s_a, s_b), Some(false));
+        assert_eq!(scalar_eq(n_1, s_a), Some(false));
+        assert_eq!(scalar_eq(Value::null_ref(), n_1), Some(false));
+        assert_eq!(scalar_eq(empty_obj, empty_obj), None);
+
+        let rec = Value::from_json_str(
+            &arena,
+            r#"{"a":1,"b":2,"s":"alpha","t":"beta","flag":true,"nil":null,"nested":{"x":5},"obj":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            try_resolve_plain_field_readonly(&crate::parser::parse("a").unwrap(), rec),
+            Some(n_1 as &Value<'_>)
+        );
+        assert_eq!(
+            try_resolve_plain_field_readonly(&crate::parser::parse("nested.x").unwrap(), rec)
+                .map(Value::as_f64),
+            Some(5.0)
+        );
+        assert!(
+            try_resolve_plain_field_readonly(&crate::parser::parse("missing.x").unwrap(), rec)
+                .unwrap()
+                .is_undefined()
+        );
+        assert_eq!(
+            try_resolve_plain_field_readonly(
+                &crate::parser::parse("a.x").unwrap(),
+                Value::undefined()
+            ),
+            None
+        );
+        // Explicit `Value::Undefined` stored as a field value exercises `Value::Undefined if i > 0`
+        let obj_with_undef = Value::object(&arena);
+        obj_with_undef.insert("u", Value::undefined());
+        assert!(try_resolve_plain_field_readonly(
+            &crate::parser::parse("u.x").unwrap(),
+            obj_with_undef
+        )
+        .unwrap()
+        .is_undefined());
+
+        for (expr_src, expected) in [
+            ("true", Some(true)),
+            ("false", Some(false)),
+            ("(true)", Some(true)),
+            ("a = 1", Some(true)),
+            ("a != 1", Some(false)),
+            ("1 = a", Some(true)),
+            ("1 != a", Some(false)),
+            ("a = b", Some(false)),
+            ("a != b", Some(true)),
+            ("missing = 1", Some(false)),
+            ("missing = a", Some(false)),
+            ("a = missing", Some(false)),
+            ("1 = missing", Some(false)),
+            ("a < b", Some(true)),
+            ("b < a", Some(false)),
+            ("a < a", Some(false)),
+            ("a <= a", Some(true)),
+            ("b <= a", Some(false)),
+            ("b > a", Some(true)),
+            ("a > b", Some(false)),
+            ("a > a", Some(false)),
+            ("a >= a", Some(true)),
+            ("a >= b", Some(false)),
+            ("s < t", Some(true)),
+            ("t < s", Some(false)),
+            ("s < s", Some(false)),
+            ("s <= s", Some(true)),
+            ("t <= s", Some(false)),
+            ("t > s", Some(true)),
+            ("s > t", Some(false)),
+            ("s > s", Some(false)),
+            ("s >= s", Some(true)),
+            ("s >= t", Some(false)),
+            ("missing < 5", Some(false)),
+            ("missing < a", Some(false)),
+            ("a < missing", Some(false)),
+            ("s < missing", Some(false)),
+            ("flag < missing", None),
+            ("missing < flag", None),
+            (r#"$contains(s, "lp")"#, Some(true)),
+            (r#"$contains(s, "zz")"#, Some(false)),
+            (r#"$contains(missing, "lp")"#, Some(false)),
+            (r#"$contains(s, /^al/)"#, Some(true)),
+            (r#"$contains(s, /^zz/)"#, Some(false)),
+            (r#"$contains(missing, /^al/)"#, Some(false)),
+            (r#"$match(s, /^al/)"#, Some(true)),
+            (r#"$match(s, /^zz/)"#, Some(false)),
+            (r#"$match(missing, /^al/)"#, Some(false)),
+            ("obj = obj", None),
+        ] {
+            let ast = crate::parser::parse(expr_src).unwrap();
+            assert_eq!(
+                try_eval_bool_readonly(&ast, rec),
+                expected,
+                "try_eval_bool_readonly mismatch for {expr_src}"
+            );
+        }
     }
 }

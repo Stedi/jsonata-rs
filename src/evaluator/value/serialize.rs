@@ -50,6 +50,8 @@ pub(crate) fn serialize_wtf8_json(bytes: &[u8]) -> String {
 }
 
 pub trait Formatter {
+    #[cfg(not(target_arch = "wasm32"))]
+    const IS_COMPACT: bool = false;
     fn write_min(&self, output: &mut Vec<u8>, slice: &[u8], min: u8);
     fn new_line(&self, output: &mut Vec<u8>);
     fn indent(&mut self);
@@ -59,6 +61,9 @@ pub trait Formatter {
 pub struct DumpFormatter;
 
 impl Formatter for DumpFormatter {
+    #[cfg(not(target_arch = "wasm32"))]
+    const IS_COMPACT: bool = true;
+
     #[inline(always)]
     fn write_min(&self, output: &mut Vec<u8>, _: &[u8], min: u8) {
         output.push(min);
@@ -105,6 +110,14 @@ impl Formatter for PrettyFormatter {
     fn dedent(&mut self) {
         self.dent -= 1;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_serialize_workers(len: usize, fail_on_invalid_numbers: bool) -> usize {
+    if fail_on_invalid_numbers || len < 256 {
+        return 0;
+    }
+    crate::pool::worker_count(len / 64)
 }
 
 pub struct Serializer<T: Formatter> {
@@ -337,6 +350,37 @@ impl<T: Formatter> Serializer<T> {
 
     #[inline(always)]
     fn write_array<'a>(&mut self, array: &'a Value<'a>) -> Result<()> {
+        if let Value::Range(range) = array {
+            self.write_char(b'[');
+            let start = range.start();
+            let end = range.end();
+            if start <= end {
+                self.formatter.indent();
+                self.formatter.new_line(&mut self.output);
+                self.write_number(start as f64);
+                for n in (start..=end).skip(1) {
+                    self.write_char(b',');
+                    self.formatter.new_line(&mut self.output);
+                    self.write_number(n as f64);
+                }
+                self.formatter.dedent();
+                self.formatter.new_line(&mut self.output);
+            }
+            self.write_char(b']');
+            return Ok(());
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if T::IS_COMPACT {
+            if let Value::Array(items, _) = array {
+                let workers = parallel_serialize_workers(items.len(), self.fail_on_invalid_numbers);
+                if workers >= 2 {
+                    self.write_array_compact_parallel(items.as_slice(), workers);
+                    return Ok(());
+                }
+            }
+        }
+
         self.write_char(b'[');
         let mut iter = array.members();
 
@@ -360,6 +404,72 @@ impl<T: Formatter> Serializer<T> {
         self.write_char(b']');
 
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_array_compact_parallel<'a>(&mut self, items: &[&'a Value<'a>], workers: usize) {
+        struct ReadOnlySlice<'s, 'a>(&'s [&'a Value<'a>]);
+        // SAFETY: `Serializer::write_json` performs strictly read-only traversal over
+        // `Value` (including `Value::Range` formatted directly via `start..=end`,
+        // `ObjectMap::iter()`, and `Array` slices) without mutating any `OnceCell`,
+        // `RefCell`, `Cell`, or `Bump`.
+        unsafe impl Sync for ReadOnlySlice<'_, '_> {}
+        impl<'s, 'a> ReadOnlySlice<'s, 'a> {
+            fn as_slice(&self) -> &'s [&'a Value<'a>] {
+                self.0
+            }
+        }
+
+        let chunk_size = crate::pool::parallel_chunk_size(items.len(), workers, 16, 256);
+        let num_chunks = items.len().div_ceil(chunk_size);
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let read_items = ReadOnlySlice(items);
+        let chunk_slots: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..num_chunks)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        crate::pool::run_exact_workers(workers, |_| {
+            let slice = read_items.as_slice();
+            loop {
+                let c = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = chunk_slots.get(c) else {
+                    break;
+                };
+                let start = c * chunk_size;
+                let end = (start + chunk_size).min(slice.len());
+                let mut local = Serializer::new(DumpFormatter, false);
+                for (i, &item) in slice.get(start..end).unwrap_or_default().iter().enumerate() {
+                    if i > 0 {
+                        local.output.push(b',');
+                    }
+                    let _ = local.write_json(item);
+                }
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(local.output);
+            }
+        });
+
+        let mut parts = Vec::with_capacity(num_chunks);
+        for slot in chunk_slots {
+            if let Some(buf) = slot
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                parts.push(buf);
+            }
+        }
+
+        let total_bytes: usize = parts.iter().map(Vec::len).sum();
+        self.output.reserve(total_bytes);
+        self.output.push(b'[');
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                self.output.push(b',');
+            }
+            self.output.extend_from_slice(part);
+        }
+        self.output.push(b']');
     }
 
     fn write_json<'a>(&mut self, value: &'a Value<'a>) -> Result<()> {
@@ -800,6 +910,89 @@ mod tests {
         assert_eq!(
             serialize_wtf8_json(&[b'a', 0xED, 0xA0, 0x80, b'\\', b'z']),
             "\"a\\ud800\\\\z\""
+        );
+    }
+
+    #[test]
+    fn range_serialization_handles_isize_max_singleton_without_overflow() {
+        let arena = Bump::new();
+
+        let max_str = Value::number(&arena, isize::MAX as f64).serialize(false);
+        let singleton = Value::range(&arena, isize::MAX, isize::MAX);
+        assert_eq!(singleton.serialize(false), format!("[{max_str}]"));
+        assert_eq!(singleton.serialize(true), format!("[\n  {max_str}\n]"));
+
+        let tail_range = Value::range(&arena, isize::MAX - 2, isize::MAX);
+        let n0 = Value::number(&arena, (isize::MAX - 2) as f64).serialize(false);
+        let n1 = Value::number(&arena, (isize::MAX - 1) as f64).serialize(false);
+        assert_eq!(
+            tail_range.serialize(false),
+            format!("[{n0},{n1},{max_str}]")
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_compact_array_serialization_matches_sequential() {
+        let arena = Bump::new();
+        let arr = Value::array_with_capacity(&arena, 600, ArrayFlags::empty());
+        for i in 0..600 {
+            match i % 5 {
+                0 => {
+                    let obj = Value::object(&arena);
+                    obj.insert("id", Value::number(&arena, i as f64));
+                    obj.insert("price", Value::number(&arena, (i as f64) * 1.25));
+                    obj.insert("note", Value::string(&arena, "line1\n\"quoted\"\\end"));
+                    arr.push(obj);
+                }
+                1 => arr.push(Value::range(&arena, (i % 7) as isize, (i % 7 + 3) as isize)),
+                2 => {
+                    let nested = Value::array(&arena, ArrayFlags::empty());
+                    nested.push(Value::bool(i % 2 == 0));
+                    nested.push(Value::null_ref());
+                    nested.push(Value::number(&arena, f64::NAN));
+                    arr.push(nested);
+                }
+                3 => arr.push(Value::number(&arena, -(i as f64) / 3.0)),
+                _ => arr.push(Value::string(&arena, "plain-ascii-string")),
+            }
+        }
+
+        let parallel = arr.serialize(false);
+
+        // Build sequential compact output directly via item-by-item write_json
+        let mut seq = Serializer::new(DumpFormatter, false);
+        seq.output.push(b'[');
+        for (i, item) in arr.members().enumerate() {
+            if i > 0 {
+                seq.output.push(b',');
+            }
+            seq.write_json(item).unwrap();
+        }
+        seq.output.push(b']');
+        let sequential = String::from_utf8(seq.output).unwrap();
+
+        assert_eq!(parallel, sequential);
+
+        // Strict mode (`fail_on_invalid_numbers = true`) must reject Infinity on >= 256-item arrays
+        let strict_arr = Value::array_with_capacity(&arena, 260, ArrayFlags::empty());
+        for i in 0..260 {
+            strict_arr.push(if i == 130 {
+                Value::number(&arena, f64::INFINITY)
+            } else {
+                Value::number(&arena, i as f64)
+            });
+        }
+        let strict = Serializer::new(DumpFormatter, true);
+        assert!(strict.serialize(strict_arr).is_err());
+
+        // Direct boundary checks for `parallel_serialize_workers`
+        assert_eq!(parallel_serialize_workers(0, false), 0);
+        assert_eq!(parallel_serialize_workers(255, false), 0);
+        assert_eq!(parallel_serialize_workers(256, true), 0);
+        assert_eq!(
+            parallel_serialize_workers(256, false),
+            crate::pool::worker_count(4)
         );
     }
 }

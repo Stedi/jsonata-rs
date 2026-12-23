@@ -84,6 +84,29 @@ impl<'a> ObjectMap<'a> {
         }
     }
 
+    /// Read-only lookup safe to invoke concurrently across threads without mutating
+    /// `OnceCell` or allocating into `self.arena`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn get_readonly(&self, key: &str) -> Option<&&'a Value<'a>> {
+        let idx = if let Some(index) = self.index.get() {
+            let hash = index.hasher.hash_one(key);
+            index
+                .table
+                .find(hash, |&i| {
+                    self.entries
+                        .get(i)
+                        .is_some_and(|(existing, _)| existing.as_str() == key)
+                })
+                .copied()?
+        } else {
+            self.entries
+                .iter()
+                .position(|(existing, _)| existing.as_str() == key)?
+        };
+        self.entries.get(idx).map(|(_, v)| v)
+    }
+
     pub fn allocator(&self) -> &'a Bump {
         self.arena
     }

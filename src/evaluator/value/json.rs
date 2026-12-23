@@ -21,6 +21,12 @@ const VAL_STR_CACHE_MIN_INPUT_LEN: usize = 1024;
 
 const _: () = assert!(KEY_SLOT_COUNT.is_power_of_two() && KEY_SEEN_WORDS * 64 == KEY_SLOT_COUNT);
 const _: () = assert!(VAL_STR_CACHE_SIZE.is_power_of_two());
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_ARRAY_MIN_BYTES: usize = 2_097_152;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_PARALLEL_WORKERS: usize = 16;
+#[cfg(not(target_arch = "wasm32"))]
+const PARALLEL_MAX_DEPTH: usize = 2;
 
 #[inline]
 fn fast_key_slot(bytes: &[u8]) -> usize {
@@ -392,9 +398,573 @@ fn parse_number_slow(num_str: &str) -> Result<f64> {
     Ok(v)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockMasks {
+    quote: u64,
+    backslash: u64,
+    open: u64,
+    close: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct BlockMasksWithComma {
+    pub(super) quote: u64,
+    pub(super) backslash: u64,
+    pub(super) open: u64,
+    pub(super) close: u64,
+    pub(super) comma: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn prefix_xor(x: u64) -> u64 {
+    let mut x = x;
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    x
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn extract_block_masks(block: &[u8; 64]) -> BlockMasks {
+    let mut quote = 0u64;
+    let mut backslash = 0u64;
+    let mut open = 0u64;
+    let mut close = 0u64;
+    for (i, &b) in block.iter().enumerate() {
+        let masked = b & 0xDF;
+        quote += u64::from(b == b'"') << i;
+        backslash += u64::from(b == b'\\') << i;
+        open += u64::from(masked == 0x5B) << i;
+        close += u64::from(masked == 0x5D) << i;
+    }
+    BlockMasks {
+        quote,
+        backslash,
+        open,
+        close,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn extract_block_masks_with_comma(block: &[u8; 64]) -> BlockMasksWithComma {
+    let mut quote = 0u64;
+    let mut backslash = 0u64;
+    let mut open = 0u64;
+    let mut close = 0u64;
+    let mut comma = 0u64;
+    for (i, &b) in block.iter().enumerate() {
+        let masked = b & 0xDF;
+        quote += u64::from(b == b'"') << i;
+        backslash += u64::from(b == b'\\') << i;
+        open += u64::from(masked == 0x5B) << i;
+        close += u64::from(masked == 0x5D) << i;
+        comma += u64::from(b == b',') << i;
+    }
+    BlockMasksWithComma {
+        quote,
+        backslash,
+        open,
+        close,
+        comma,
+    }
+}
+
+/// Exact 3-state transition summary over a byte slice for parallel JSON array scanning:
+/// - state 0: outside string
+/// - state 1: inside string, unescaped
+/// - state 2: inside string, immediately after `\`
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChunkSummary {
+    pub(super) exit_state: [u8; 3],
+    pub(super) depth_delta: [i64; 3],
+    pub(super) min_depth: [i64; 3],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn step_lanes(b: u8, state: &mut [u8; 3], depth: &mut [i64; 3], min_depth: &mut [i64; 3]) {
+    for ((s, d), md) in state
+        .iter_mut()
+        .zip(depth.iter_mut())
+        .zip(min_depth.iter_mut())
+    {
+        match *s {
+            0 => match b {
+                b'"' => *s = 1,
+                b'[' | b'{' => *d += 1,
+                b']' | b'}' => {
+                    *d -= 1;
+                    *md = (*md).min(*d);
+                }
+                _ => {}
+            },
+            1 => match b {
+                b'"' => *s = 0,
+                b'\\' => *s = 2,
+                _ => {}
+            },
+            _ => {
+                *s = 1;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn all_lanes_unescaped(state: [u8; 3]) -> bool {
+    !state.contains(&2)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn scan_chunk_summary(chunk: &[u8]) -> ChunkSummary {
+    let mut state = [0u8, 1, 2];
+    let mut depth = [0i64; 3];
+    let mut min_depth = [0i64; 3];
+
+    let (blocks, remainder) = chunk.as_chunks::<64>();
+    for block in blocks {
+        let masks = extract_block_masks(block);
+
+        if masks.backslash == 0 && all_lanes_unescaped(state) {
+            let in_str_from_0 = prefix_xor(masks.quote);
+            let toggled = ((in_str_from_0 >> 63) & 1) as u8;
+
+            let o0 = masks.open & !in_str_from_0;
+            let c0 = masks.close & !in_str_from_0;
+            let o1 = masks.open & in_str_from_0;
+            let c1 = masks.close & in_str_from_0;
+
+            let o0_cnt = i64::from(o0.count_ones());
+            let c0_cnt = i64::from(c0.count_ones());
+            let o1_cnt = i64::from(o1.count_ones());
+            let c1_cnt = i64::from(c1.count_ones());
+
+            for ((lane_state, lane_depth), lane_min) in state
+                .iter_mut()
+                .zip(depth.iter_mut())
+                .zip(min_depth.iter_mut())
+            {
+                let s = *lane_state;
+                let (o, c, o_cnt, c_cnt) = if s == 0 {
+                    (o0, c0, o0_cnt, c0_cnt)
+                } else {
+                    (o1, c1, o1_cnt, c1_cnt)
+                };
+                if *lane_depth - c_cnt >= *lane_min {
+                    *lane_depth += o_cnt - c_cnt;
+                } else {
+                    let mut d = *lane_depth;
+                    let mut min_d = *lane_min;
+                    let mut m = o + c;
+                    for _ in 0..64 {
+                        if m == 0 {
+                            break;
+                        }
+                        let bit = m.isolate_lowest_one();
+                        if (o & bit) != 0 {
+                            d += 1;
+                        } else {
+                            d -= 1;
+                            min_d = min_d.min(d);
+                        }
+                        m &= m - 1;
+                    }
+                    *lane_depth = d;
+                    *lane_min = min_d;
+                }
+                *lane_state = s ^ toggled;
+            }
+        } else {
+            let all_mask = masks.quote + masks.backslash + masks.open + masks.close;
+            let mut next_i = 0usize;
+            for (i, &b) in block.iter().enumerate() {
+                if i < next_i {
+                    continue;
+                }
+                if all_lanes_unescaped(state) {
+                    let rem = all_mask >> i;
+                    if rem == 0 {
+                        break;
+                    }
+                    let skip = rem.trailing_zeros() as usize;
+                    if skip != 0 {
+                        next_i = i + skip;
+                        continue;
+                    }
+                }
+                step_lanes(b, &mut state, &mut depth, &mut min_depth);
+            }
+        }
+    }
+
+    for &b in remainder {
+        step_lanes(b, &mut state, &mut depth, &mut min_depth);
+    }
+
+    ChunkSummary {
+        exit_state: state,
+        depth_delta: depth,
+        min_depth,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChunkSplit {
+    pub(super) first_comma: Option<usize>,
+    pub(super) array_close: Option<(usize, u8)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn step_split_byte(
+    b: u8,
+    byte_pos: usize,
+    find_close: bool,
+    state: &mut u8,
+    depth: &mut i64,
+    first_comma: &mut Option<usize>,
+    array_close: &mut Option<(usize, u8)>,
+) -> bool {
+    match *state {
+        0 => match b {
+            b'"' => *state = 1,
+            b'[' | b'{' => *depth += 1,
+            b']' | b'}' => {
+                if *depth == 0 {
+                    *array_close = Some((byte_pos, b));
+                    return true;
+                }
+                *depth -= 1;
+            }
+            b',' if *depth == 0 && first_comma.is_none() => {
+                *first_comma = Some(byte_pos);
+                if !find_close {
+                    return true;
+                }
+            }
+            _ => {}
+        },
+        1 => match b {
+            b'"' => *state = 0,
+            b'\\' => *state = 2,
+            _ => {}
+        },
+        _ => {
+            *state = 1;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn find_chunk_split(
+    bytes: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    init_state: u8,
+    init_depth: i64,
+    find_close: bool,
+) -> ChunkSplit {
+    let mut state = init_state;
+    let mut depth = init_depth;
+    let mut first_comma = None;
+    let mut array_close = None;
+    let (blocks, remainder) = bytes
+        .get(chunk_start..chunk_end)
+        .unwrap_or_default()
+        .as_chunks::<64>();
+    let mut pos = chunk_start;
+
+    for block in blocks {
+        let masks = extract_block_masks_with_comma(block);
+
+        if state != 2 && masks.backslash == 0 {
+            let p = prefix_xor(masks.quote);
+            let out_str = if state == 0 { !p } else { p };
+            let o = masks.open & out_str;
+            let c = masks.close & out_str;
+            let commas = if first_comma.is_none() {
+                masks.comma & out_str
+            } else {
+                0
+            };
+            let c_cnt = i64::from(c.count_ones());
+
+            if depth > c_cnt {
+                depth += i64::from(o.count_ones()) - c_cnt;
+                state ^= ((p >> 63) & 1) as u8;
+                pos += 64;
+                continue;
+            }
+
+            let mut m = o + c + commas;
+            for _ in 0..64 {
+                if m == 0 {
+                    break;
+                }
+                let idx = m.trailing_zeros() as usize;
+                let bit = 1u64 << idx;
+                if (o & bit) != 0 {
+                    depth += 1;
+                } else if (c & bit) != 0 {
+                    if depth == 0 {
+                        array_close = block.get(idx).map(|&b| (pos + idx, b));
+                        return ChunkSplit {
+                            first_comma,
+                            array_close,
+                        };
+                    }
+                    depth -= 1;
+                } else if depth == 0 && first_comma.is_none() {
+                    first_comma = Some(pos + idx);
+                    if !find_close {
+                        return ChunkSplit {
+                            first_comma,
+                            array_close,
+                        };
+                    }
+                }
+                m &= m - 1;
+            }
+            state ^= ((p >> 63) & 1) as u8;
+        } else {
+            let all_mask = masks.quote
+                + masks.backslash
+                + masks.open
+                + masks.close
+                + if first_comma.is_none() {
+                    masks.comma
+                } else {
+                    0
+                };
+            let mut next_i = 0usize;
+            for (i, &b) in block.iter().enumerate() {
+                if i < next_i {
+                    continue;
+                }
+                if state != 2 {
+                    let rem = all_mask >> i;
+                    if rem == 0 {
+                        break;
+                    }
+                    let skip = rem.trailing_zeros() as usize;
+                    if skip != 0 {
+                        next_i = i + skip;
+                        continue;
+                    }
+                }
+                if step_split_byte(
+                    b,
+                    pos + i,
+                    find_close,
+                    &mut state,
+                    &mut depth,
+                    &mut first_comma,
+                    &mut array_close,
+                ) {
+                    return ChunkSplit {
+                        first_comma,
+                        array_close,
+                    };
+                }
+            }
+        }
+
+        pos += 64;
+    }
+
+    for &b in remainder {
+        if step_split_byte(
+            b,
+            pos,
+            find_close,
+            &mut state,
+            &mut depth,
+            &mut first_comma,
+            &mut array_close,
+        ) {
+            break;
+        }
+        pos += 1;
+    }
+
+    ChunkSplit {
+        first_comma,
+        array_close,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_skip_workers(depth: usize, rem_len: usize, min_bytes: usize) -> Option<usize> {
+    if depth > PARALLEL_MAX_DEPTH || rem_len < min_bytes {
+        return None;
+    }
+    let workers = crate::pool::worker_count(MAX_PARALLEL_WORKERS);
+    (workers >= 2).then_some(workers)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct ParallelArrayPlan {
+    ranges: Vec<(usize, usize)>,
+    array_end: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn plan_parallel_array(
+    bytes: &[u8],
+    array_content_start: usize,
+    workers: usize,
+    parallel_min_bytes: usize,
+) -> Option<ParallelArrayPlan> {
+    let rem_len = bytes.len().checked_sub(array_content_start)?;
+    if rem_len < parallel_min_bytes || workers < 2 {
+        return None;
+    }
+
+    let chunk_size = rem_len.div_ceil(workers);
+    let mut chunks = Vec::with_capacity(workers);
+    for idx in 0..workers {
+        let start = array_content_start + idx * chunk_size;
+        if start >= bytes.len() {
+            break;
+        }
+        let end = (start + chunk_size).min(bytes.len());
+        chunks.push((start, end));
+    }
+    if chunks.len() < 2 {
+        return None;
+    }
+
+    // Stage 1a: exact 3-state structural scan of each byte chunk in parallel.
+    let summary_slots: Vec<std::sync::Mutex<Option<ChunkSummary>>> = (0..chunks.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+    crate::pool::run_exact_workers(chunks.len(), |id| {
+        if let (Some(&(start, end)), Some(slot)) = (chunks.get(id), summary_slots.get(id)) {
+            let summary = scan_chunk_summary(bytes.get(start..end).unwrap_or_default());
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary);
+        }
+    });
+    let mut summaries = Vec::with_capacity(chunks.len());
+    for slot in summary_slots {
+        let summary = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)?;
+        summaries.push(summary);
+    }
+
+    // Stage 1b: sequential prefix combine to obtain exact entry (state, depth) per chunk
+    // and identify the chunk containing the matching closing delimiter.
+    let mut entry_states = Vec::with_capacity(chunks.len());
+    let mut entry_depths = Vec::with_capacity(chunks.len());
+    let mut cur_state: u8 = 0;
+    let mut cur_depth: i64 = 0;
+    let mut end_chunk = None;
+
+    for (c, summary) in summaries.iter().enumerate() {
+        entry_states.push(cur_state);
+        entry_depths.push(cur_depth);
+        let s = usize::from(cur_state);
+        let &min_d = summary.min_depth.get(s)?;
+        if cur_depth + min_d < 0 {
+            end_chunk = Some(c);
+            break;
+        }
+        cur_depth += *summary.depth_delta.get(s)?;
+        cur_state = *summary.exit_state.get(s)?;
+    }
+
+    let end_chunk = end_chunk?;
+    if end_chunk == 0 {
+        return None;
+    }
+
+    // Stage 1c: locate the first depth-0 comma in each chunk 1..=end_chunk and the
+    // exact closing `]` in end_chunk.
+    let splits: Vec<ChunkSplit> = if end_chunk == 1 {
+        let &(start, end) = chunks.get(1)?;
+        vec![find_chunk_split(
+            bytes,
+            start,
+            end,
+            *entry_states.get(1)?,
+            *entry_depths.get(1)?,
+            true,
+        )]
+    } else {
+        let split_slots: Vec<std::sync::Mutex<Option<ChunkSplit>>> = (0..end_chunk)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        crate::pool::run_exact_workers(end_chunk, |id| {
+            let c = id + 1;
+            if let (Some(&(start, end)), Some(&es), Some(&ed), Some(slot)) = (
+                chunks.get(c),
+                entry_states.get(c),
+                entry_depths.get(c),
+                split_slots.get(id),
+            ) {
+                let find_close = c == end_chunk;
+                let split = find_chunk_split(bytes, start, end, es, ed, find_close);
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(split);
+            }
+        });
+        let mut out = Vec::with_capacity(end_chunk);
+        for slot in split_slots {
+            out.push(
+                slot.into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)?,
+            );
+        }
+        out
+    };
+
+    // Only accept a matching `]`; if the first depth-0 closer is `}`, fall back to
+    // the sequential parser so it emits the exact syntax error.
+    let (array_end, b']') = splits.last()?.array_close? else {
+        return None;
+    };
+
+    let mut split_commas = Vec::with_capacity(splits.len());
+    for split in &splits {
+        if let Some(comma_pos) = split.first_comma {
+            split_commas.push(comma_pos);
+        }
+    }
+    if split_commas.is_empty() {
+        return None;
+    }
+
+    let mut ranges = Vec::with_capacity(split_commas.len() + 1);
+    let mut start = array_content_start;
+    for comma_pos in split_commas {
+        ranges.push((start, comma_pos));
+        start = comma_pos + 1;
+    }
+    ranges.push((start, array_end));
+
+    Some(ParallelArrayPlan { ranges, array_end })
+}
+
 struct JsonParser<'a, 'src> {
     rest: &'src str,
     arena: &'a Bump,
+    #[cfg(not(target_arch = "wasm32"))]
+    parallel_min_bytes: usize,
     scratch_vals: Vec<&'a Value<'a>>,
     scratch_entries: Vec<(BumpString<'a>, &'a Value<'a>)>,
     dedup_table: HashTable<usize>,
@@ -413,12 +983,29 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         Self {
             rest: input,
             arena,
+            #[cfg(not(target_arch = "wasm32"))]
+            parallel_min_bytes: PARALLEL_ARRAY_MIN_BYTES,
             scratch_vals: Vec::new(),
             scratch_entries: Vec::new(),
             dedup_table: HashTable::new(),
             dedup_hasher: None,
             unescape_buf: String::new(),
             val_str_cache,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new_slice(arena: &'a Bump, slice: &'src str) -> Self {
+        Self {
+            rest: slice,
+            arena,
+            parallel_min_bytes: usize::MAX,
+            scratch_vals: Vec::new(),
+            scratch_entries: Vec::new(),
+            dedup_table: HashTable::new(),
+            dedup_hasher: None,
+            unescape_buf: String::new(),
+            val_str_cache: None,
         }
     }
 
@@ -860,6 +1447,12 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             self.rest = after;
             return Ok(());
         }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(res) = self.try_skip_array_parallel(depth) {
+            return res;
+        }
+
         loop {
             self.skip_value(depth + 1)?;
             self.skip_ws();
@@ -875,6 +1468,62 @@ impl<'a, 'src> JsonParser<'a, 'src> {
                 ));
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn skip_array_range(&mut self, depth: usize) -> Result<()> {
+        self.skip_ws();
+        loop {
+            self.skip_value(depth + 1)?;
+            self.skip_ws();
+            if let Some(after) = self.rest.strip_prefix(',') {
+                self.rest = after;
+                self.skip_ws();
+            } else if self.rest.is_empty() {
+                return Ok(());
+            } else {
+                return Err(Error::InvalidJson(
+                    "expected ',' or ']' in array".to_string(),
+                ));
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_skip_array_parallel(&mut self, depth: usize) -> Option<Result<()>> {
+        let rest = self.rest;
+        let workers = parallel_skip_workers(depth, rest.len(), self.parallel_min_bytes)?;
+
+        let plan = plan_parallel_array(rest.as_bytes(), 0, workers, self.parallel_min_bytes)?;
+        let num_ranges = plan.ranges.len();
+        let ranges = &plan.ranges;
+        let result_slots: Vec<std::sync::Mutex<Option<Result<()>>>> = (0..num_ranges)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+        crate::pool::run_exact_workers(num_ranges, |id| {
+            if let (Some(&(start, end)), Some(slot)) = (ranges.get(id), result_slots.get(id)) {
+                if let Some(chunk) = rest.get(start..end) {
+                    let dummy = Bump::new();
+                    let mut worker = JsonParser::new_slice(&dummy, chunk);
+                    let r = worker.skip_array_range(depth);
+                    *slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+                }
+            }
+        });
+
+        for slot in result_slots {
+            let r = slot
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)?;
+            if let Err(err) = r {
+                return Some(Err(err));
+            }
+        }
+        self.rest = rest.get(plan.array_end + 1..).unwrap_or_default();
+        Some(Ok(()))
     }
 
     fn skip_object(&mut self, depth: usize) -> Result<()> {
@@ -1686,6 +2335,501 @@ mod tests {
         assert_eq!(arr.get_member(8).as_str(), c0);
         assert!(std::ptr::eq(arr.get_member(9), arr.get_member(10)));
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod parallel_tests {
+        use super::*;
+
+        fn naive_scan_chunk_summary(chunk: &[u8]) -> ChunkSummary {
+            let mut exit_state = [0u8; 3];
+            let mut depth_delta = [0i64; 3];
+            let mut min_depth = [0i64; 3];
+
+            for entry in 0..3u8 {
+                let mut state = entry;
+                let mut depth = 0i64;
+                let mut min_d = 0i64;
+                for &b in chunk {
+                    match state {
+                        0 => match b {
+                            b'"' => state = 1,
+                            b'[' | b'{' => depth += 1,
+                            b']' | b'}' => {
+                                depth -= 1;
+                                min_d = min_d.min(depth);
+                            }
+                            _ => {}
+                        },
+                        1 => match b {
+                            b'"' => state = 0,
+                            b'\\' => state = 2,
+                            _ => {}
+                        },
+                        _ => state = 1,
+                    }
+                }
+                let i = usize::from(entry);
+                exit_state[i] = state;
+                depth_delta[i] = depth;
+                min_depth[i] = min_d;
+            }
+
+            ChunkSummary {
+                exit_state,
+                depth_delta,
+                min_depth,
+            }
+        }
+
+        fn naive_find_chunk_split(
+            bytes: &[u8],
+            chunk_start: usize,
+            chunk_end: usize,
+            init_state: u8,
+            init_depth: i64,
+            find_close: bool,
+        ) -> ChunkSplit {
+            let mut state = init_state;
+            let mut depth = init_depth;
+            let mut first_comma = None;
+            let mut array_close = None;
+
+            for (pos, &b) in bytes.iter().enumerate().take(chunk_end).skip(chunk_start) {
+                match state {
+                    0 => match b {
+                        b'"' => state = 1,
+                        b'[' | b'{' => depth += 1,
+                        b']' | b'}' => {
+                            if depth == 0 {
+                                array_close = Some((pos, b));
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        b',' if depth == 0 && first_comma.is_none() => {
+                            first_comma = Some(pos);
+                            if !find_close {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    },
+                    1 => match b {
+                        b'"' => state = 0,
+                        b'\\' => state = 2,
+                        _ => {}
+                    },
+                    _ => state = 1,
+                }
+            }
+
+            ChunkSplit {
+                first_comma,
+                array_close,
+            }
+        }
+
+        fn build_complex_items_json(count: usize) -> String {
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                let text = match i % 5 {
+                    0 => format!(r#"plain_{i}_with,[brackets]{{and}}commas"#),
+                    1 => format!(r#"escaped_quote_{i}_\"still_in_string\",not_split"#),
+                    2 => format!(r#"escaped_slash_{i}_\\"#),
+                    3 => format!(r#"triple_slash_quote_{i}_\\\"still_in,[]{{}}"#),
+                    _ => format!(r#"quad_slash_{i}_\\\\"#),
+                };
+                items.push(format!(
+                    r#"{{"id":{i},"text":"{text}","utf8":"é€😀_{i}","nested":[{i},{{"k":"v\\\"", "x":{i}.25}}],"dup":1,"dup":{i},"drop":{{"big":[1,2,3,"a\"b\\"],"flag":true}}}}"#
+                ));
+            }
+            format!("[{}]", items.join(","))
+        }
+
+        #[test]
+        fn extract_block_masks_matches_every_offset_0_to_64() {
+            let specials = *b"\"\\{[}],";
+
+            for offset in 0..64 {
+                let expected_bit = 1u64 << offset;
+                for &ch in &specials {
+                    let mut block = [b'a'; 64];
+                    block[offset] = ch;
+
+                    let m = extract_block_masks(&block);
+                    let mc = extract_block_masks_with_comma(&block);
+
+                    let expected = BlockMasks {
+                        quote: if ch == b'"' { expected_bit } else { 0 },
+                        backslash: if ch == b'\\' { expected_bit } else { 0 },
+                        open: if matches!(ch, b'{' | b'[') {
+                            expected_bit
+                        } else {
+                            0
+                        },
+                        close: if matches!(ch, b'}' | b']') {
+                            expected_bit
+                        } else {
+                            0
+                        },
+                    };
+                    let expected_with_comma = BlockMasksWithComma {
+                        quote: expected.quote,
+                        backslash: expected.backslash,
+                        open: expected.open,
+                        close: expected.close,
+                        comma: if ch == b',' { expected_bit } else { 0 },
+                    };
+
+                    assert_eq!(m, expected, "offset {offset}, byte {ch:#x}");
+                    assert_eq!(mc, expected_with_comma, "offset {offset}, byte {ch:#x}");
+                }
+            }
+
+            // Every other byte value (all 249 non-special bytes) must yield all-zero masks.
+            let zero = BlockMasks {
+                quote: 0,
+                backslash: 0,
+                open: 0,
+                close: 0,
+            };
+            let zero_comma = BlockMasksWithComma {
+                quote: 0,
+                backslash: 0,
+                open: 0,
+                close: 0,
+                comma: 0,
+            };
+            for byte in 0u8..=255 {
+                if specials.contains(&byte) {
+                    continue;
+                }
+                let block = [byte; 64];
+                assert_eq!(
+                    extract_block_masks(&block),
+                    zero,
+                    "unexpected bit set for non-special byte {byte:#x}"
+                );
+                assert_eq!(
+                    extract_block_masks_with_comma(&block),
+                    zero_comma,
+                    "unexpected comma/struct bit set for non-special byte {byte:#x}"
+                );
+            }
+
+            // Mixed pattern across all 64 lanes simultaneously to verify zero lane bleed.
+            let mut mixed = [b'x'; 64];
+            for (i, slot) in mixed.iter_mut().enumerate() {
+                *slot = match i % 8 {
+                    0 => b'"',
+                    1 => b'\\',
+                    2 => b'{',
+                    3 => b'[',
+                    4 => b'}',
+                    5 => b']',
+                    6 => b',',
+                    _ => b'Z',
+                };
+            }
+            let m = extract_block_masks(&mixed);
+            let mc = extract_block_masks_with_comma(&mixed);
+            assert_eq!(mc.quote, m.quote);
+            assert_eq!(mc.backslash, m.backslash);
+            assert_eq!(mc.open, m.open);
+            assert_eq!(mc.close, m.close);
+            assert_eq!(m.quote.count_ones(), 8);
+            assert_eq!(m.backslash.count_ones(), 8);
+            assert_eq!(m.open.count_ones(), 16);
+            assert_eq!(m.close.count_ones(), 16);
+            assert_eq!(mc.comma.count_ones(), 8);
+        }
+
+        #[test]
+        fn scan_chunk_summary_and_find_split_match_naive_on_multiblock_boundary_escapes() {
+            // Construct >200-byte chunks placing backslashes and quotes directly at and
+            // across 64-byte SIMD block boundaries (0, 62, 63, 64, 65, 127, 128).
+            let mut cases: Vec<Vec<u8>> = Vec::new();
+
+            // Base JSON-like >250-byte buffer with nested objects, strings, commas, and closes.
+            let base = concat!(
+                r#"{"id":1001,"tags":["alpha","beta"],"nested":{"k1":[1,2,3],"k2":"v1"}}"#,
+                r#",{"id":1002,"text":"plain_segment_0123456789_abcdef","arr":[4,5,6]}"#,
+                r#",{"id":1003,"label":"extra_segment_to_cross_four_blocks_0123456789"}"#,
+                r#",{"id":1004,"deep":{"x":{"y":[7,8,9]}},"end":true}],"tail":0"#,
+            )
+            .as_bytes()
+            .to_vec();
+            assert!(base.len() > 250);
+            cases.push(base.clone());
+
+            // Inject backslashes, escaped quotes, and double backslashes at exact block edges.
+            for &offset in &[0usize, 62, 63, 64, 65, 127, 128] {
+                let mut single_slash = base.clone();
+                single_slash[offset] = b'\\';
+                cases.push(single_slash);
+
+                let mut slash_quote = base.clone();
+                slash_quote[offset] = b'\\';
+                slash_quote[offset + 1] = b'"';
+                cases.push(slash_quote);
+
+                let mut double_slash_quote = base.clone();
+                double_slash_quote[offset] = b'\\';
+                double_slash_quote[offset + 1] = b'\\';
+                double_slash_quote[offset + 2] = b'"';
+                cases.push(double_slash_quote);
+
+                let mut quote_then_slash = base.clone();
+                quote_then_slash[offset] = b'"';
+                quote_then_slash[offset + 1] = b'\\';
+                quote_then_slash[offset + 2] = b'"';
+                cases.push(quote_then_slash);
+            }
+
+            // Long run of quotes, brackets, and escapes crossing multiple 64-byte blocks
+            // where depth repeatedly dips below previous min_depth.
+            let mut dipping = Vec::with_capacity(260);
+            dipping.extend_from_slice(&[b']'; 5]);
+            dipping.extend_from_slice(&[b'x'; 57]);
+            dipping.extend_from_slice(br#"\""#); // offsets 62..64
+            dipping.extend_from_slice(br#"\\\"{a,b,c},}],[[["#); // starts at 64
+            dipping.extend_from_slice(&[b'y'; 44]);
+            dipping.extend_from_slice(br#"\\"#); // straddles 127..128
+            dipping.extend_from_slice(br#""},],{}}]],,"#);
+            dipping.resize(257, b'z');
+            cases.push(dipping);
+
+            // All-backslashes >200 bytes (stresses state 1 <-> 2 oscillation across blocks).
+            cases.push(vec![b'\\'; 210]);
+
+            // Block with depth-0 comma AND depth-0 close in the same 64-byte block,
+            // both comma-before-close and close-before-comma, padded past 200 bytes.
+            let mut same_block_comma_close = vec![b' '; 64];
+            same_block_comma_close.extend_from_slice(
+                br#"{"a":1,"b":[2,3]},{"c":4}]trailing,comma_after_close_0123456789"#,
+            );
+            same_block_comma_close.resize(220, b'a');
+            cases.push(same_block_comma_close);
+
+            let mut same_block_close_comma = vec![b' '; 64];
+            same_block_close_comma
+                .extend_from_slice(br#"{"a":1}] , {"b":2},0123456789abcdef0123456789abcdef"#);
+            same_block_close_comma.resize(220, b'b');
+            cases.push(same_block_close_comma);
+
+            assert!(all_lanes_unescaped([0, 1, 0]));
+            assert!(all_lanes_unescaped([1, 1, 1]));
+            assert!(!all_lanes_unescaped([0, 1, 2]));
+            assert!(!all_lanes_unescaped([2, 2, 2]));
+            for chunk in &cases {
+                assert_eq!(scan_chunk_summary(chunk), naive_scan_chunk_summary(chunk));
+
+                for &start in &[0usize, 1, 63, 64, 65, 127, 128] {
+                    if start > chunk.len() {
+                        continue;
+                    }
+                    let sub = &chunk[start..];
+                    assert_eq!(scan_chunk_summary(sub), naive_scan_chunk_summary(sub));
+                    for init_state in 0..3u8 {
+                        for init_depth in 0..=2i64 {
+                            for find_close in [false, true] {
+                                assert_eq!(
+                                    find_chunk_split(
+                                        chunk,
+                                        start,
+                                        chunk.len(),
+                                        init_state,
+                                        init_depth,
+                                        find_close
+                                    ),
+                                    naive_find_chunk_split(
+                                        chunk,
+                                        start,
+                                        chunk.len(),
+                                        init_state,
+                                        init_depth,
+                                        find_close
+                                    ),
+                                    "split mismatch start={start} state={init_state} depth={init_depth} find_close={find_close}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn scan_chunk_summary_and_find_split_match_naive_byte_scanner() {
+            let tricky_chunks: &[&[u8]] = &[
+                b"",
+                b"\"",
+                b"\\",
+                b"[",
+                b"]",
+                b"{",
+                b"}",
+                b",",
+                b"a",
+                br#"\"\\"\\\"\\\\""#,
+                br#"abcdefgh\"ijklmnop\\qrstuvwx\\\"yz\\\\"0123456789"#,
+                br#"{"a":"[1,2,3],\"x\\\",y\\\\","b":[1,{},[]]},{"c":3}]trailing"#,
+                "prefix_é€😀_12345678_\"é€😀\\\"\\\\\"_suffix,[1,2]]".as_bytes(),
+                br#"\\\\\\\\\\\\\\\""#,
+            ];
+
+            for &chunk in tricky_chunks {
+                assert_eq!(
+                    scan_chunk_summary(chunk),
+                    naive_scan_chunk_summary(chunk),
+                    "summary mismatch for {:?}",
+                    String::from_utf8_lossy(chunk)
+                );
+                // Test every prefix/suffix split offset to exercise all SWAR alignments
+                // and escape chains crossing chunk boundaries.
+                for split in 0..=chunk.len() {
+                    let left = &chunk[..split];
+                    let right = &chunk[split..];
+                    assert_eq!(scan_chunk_summary(left), naive_scan_chunk_summary(left));
+                    assert_eq!(scan_chunk_summary(right), naive_scan_chunk_summary(right));
+                    for init_state in 0..3u8 {
+                        for init_depth in 0..=2i64 {
+                            for find_close in [false, true] {
+                                assert_eq!(
+                                    find_chunk_split(
+                                        chunk,
+                                        split,
+                                        chunk.len(),
+                                        init_state,
+                                        init_depth,
+                                        find_close
+                                    ),
+                                    naive_find_chunk_split(
+                                        chunk,
+                                        split,
+                                        chunk.len(),
+                                        init_state,
+                                        init_depth,
+                                        find_close
+                                    )
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Verify end-to-end plan invariants across varying worker counts.
+            let arr = build_complex_items_json(64);
+            let bytes = arr.as_bytes();
+            for workers in [2, 3, 4, 7, 8, 16] {
+                let plan = plan_parallel_array(bytes, 1, workers, 64).expect("should plan");
+                assert!(plan.ranges.len() >= 2);
+                assert_eq!(plan.array_end, bytes.len() - 1);
+                let mut reconstructed = String::from("[");
+                for (idx, &(start, end)) in plan.ranges.iter().enumerate() {
+                    if idx > 0 {
+                        reconstructed.push(',');
+                    }
+                    reconstructed.push_str(&arr[start..end]);
+                }
+                reconstructed.push(']');
+                assert_eq!(reconstructed, arr);
+            }
+        }
+
+        #[test]
+        fn parallel_skip_array_matches_sequential_and_rejects_malformed() -> Result<()> {
+            let arr = build_complex_items_json(400);
+            let doc = format!(r#"{{"drop":{arr},"keep":42}}"#);
+            let mask = FieldMask::from_ast(&crate::parser::parse("keep").unwrap()).unwrap();
+
+            let arena_seq = Bump::new();
+            let mut seq_parser = JsonParser::new(&arena_seq, &doc);
+            seq_parser.parallel_min_bytes = usize::MAX;
+            seq_parser.skip_ws();
+            let seq = seq_parser.parse_projected(&mask, 0)?;
+            seq_parser.finish()?;
+
+            let arena_par = Bump::new();
+            let mut par_parser = JsonParser::new(&arena_par, &doc);
+            par_parser.parallel_min_bytes = 256;
+            par_parser.skip_ws();
+            let par = par_parser.parse_projected(&mask, 0)?;
+            par_parser.finish()?;
+
+            assert_eq!(par.serialize(false), seq.serialize(false));
+            assert_eq!(par.serialize(false), r#"{"keep":42}"#);
+
+            // Malformed token inside skipped array must be rejected identically
+            let bad_doc = doc.replacen("true", "truX", 1);
+            let arena_bad = Bump::new();
+            let mut bad_parser = JsonParser::new(&arena_bad, &bad_doc);
+            bad_parser.parallel_min_bytes = 256;
+            bad_parser.skip_ws();
+            let err = bad_parser.parse_projected(&mask, 0).unwrap_err();
+            assert!(matches!(err, Error::InvalidJson(_)));
+
+            // Excessive nesting at exact MAX_JSON_DEPTH boundary inside skipped array:
+            // Root object is depth 0, `"drop"` array is depth 1, element is depth 2,
+            // so `MAX_JSON_DEPTH - 1` nested `[` reaches depth `MAX_JSON_DEPTH` and must fail.
+            let deep = format!(
+                "{}1{}",
+                "[".repeat(MAX_JSON_DEPTH - 1),
+                "]".repeat(MAX_JSON_DEPTH - 1)
+            );
+            let items: Vec<String> = (0..120)
+                .map(|i| {
+                    if i == 60 {
+                        deep.clone()
+                    } else {
+                        format!(r#"{{"id":{i}}}"#)
+                    }
+                })
+                .collect();
+            let deep_doc = format!(r#"{{"drop":[{}],"keep":1}}"#, items.join(","));
+            let arena_deep = Bump::new();
+            let mut deep_parser = JsonParser::new(&arena_deep, &deep_doc);
+            deep_parser.parallel_min_bytes = 256;
+            deep_parser.skip_ws();
+            let err = deep_parser.parse_projected(&mask, 0).unwrap_err();
+            assert!(matches!(err, Error::InvalidJson(_)));
+
+            // Direct boundary tests for `parallel_skip_workers`, `plan_parallel_array`,
+            // and `try_skip_array_parallel`
+            assert_eq!(
+                parallel_skip_workers(PARALLEL_MAX_DEPTH + 1, 10_000, 256),
+                None
+            );
+            assert_eq!(parallel_skip_workers(PARALLEL_MAX_DEPTH, 255, 256), None);
+            assert_eq!(
+                parallel_skip_workers(PARALLEL_MAX_DEPTH, 256, 256),
+                (crate::pool::worker_count(MAX_PARALLEL_WORKERS) >= 2)
+                    .then_some(crate::pool::worker_count(MAX_PARALLEL_WORKERS))
+            );
+
+            let short_arr = format!("[1,2]{}", " ".repeat(600));
+            assert!(plan_parallel_array(short_arr.as_bytes(), 1, 4, 256).is_none());
+            assert!(plan_parallel_array(arr.as_bytes(), 1, 1, 256).is_none());
+            assert!(plan_parallel_array(arr.as_bytes(), 1, 4, arr.len() + 1).is_none());
+            // Exact boundary: rem_len == parallel_min_bytes must still produce a plan
+            let exact_plan = plan_parallel_array(arr.as_bytes(), 1, 4, arr.len() - 1).unwrap();
+            assert!(exact_plan.ranges.len() >= 2);
+            assert_eq!(exact_plan.array_end, arr.len() - 1);
+
+            // Direct `try_skip_array_parallel` call confirms it actually engages (returns Some)
+            let arena_direct = Bump::new();
+            let mut direct_parser = JsonParser::new(&arena_direct, &arr[1..]);
+            direct_parser.parallel_min_bytes = 256;
+            assert!(matches!(
+                direct_parser.try_skip_array_parallel(0),
+                Some(Ok(()))
+            ));
+            assert!(direct_parser.rest.is_empty());
+
+            Ok(())
+        }
     }
 }
 
