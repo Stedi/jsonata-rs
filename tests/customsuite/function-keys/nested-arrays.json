@@ -1,0 +1,34 @@
+[
+  {
+    "expr": "$keys([[{\"a\": 1}]])",
+    "result": "a"
+  },
+  {
+    "expr": "$keys([[{\"a\": 1}], [{\"b\": 2}]])",
+    "result": ["a", "b"]
+  },
+  {
+    "expr": "$keys([{\"a\": 1}, 42, [{\"b\": 2}, {\"a\": 3}]])",
+    "result": ["a", "b"]
+  },
+  {
+    "expr": "$keys([[[], {\"x\": 1}]])",
+    "result": "x"
+  },
+  {
+    "expr": "$keys([1, 2, 3])",
+    "undefinedResult": true
+  },
+  {
+    "expr": "$keys([])",
+    "undefinedResult": true
+  },
+  {
+    "expr": "$keys({\"a\": 1, \"b\": 2})",
+    "result": ["a", "b"]
+  },
+  {
+    "expr": "$keys(123)",
+    "undefinedResult": true
+  }
+]
