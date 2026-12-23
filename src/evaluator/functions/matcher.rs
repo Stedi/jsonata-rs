@@ -38,7 +38,7 @@ impl<'a> Matcher<'a> {
     ) -> Result<&'a Value<'a>> {
         let limit = limit.unwrap_or(usize::MAX);
         let arena = context.arena;
-        let matches = Value::array(arena, ArrayFlags::SEQUENCE);
+        let mut matches: Option<&'a mut Value<'a>> = None;
 
         match self {
             Self::Regex(regex) => {
@@ -61,7 +61,9 @@ impl<'a> Matcher<'a> {
                     );
                     entry.insert("index", Value::number(arena, index as f64));
                     entry.insert("groups", match_groups(arena, text, &m));
-                    matches.push(entry);
+                    matches
+                        .get_or_insert_with(|| Value::array(arena, ArrayFlags::SEQUENCE))
+                        .push(entry);
                 }
             }
             Self::Custom(matcher) => {
@@ -71,12 +73,14 @@ impl<'a> Matcher<'a> {
                     entry.insert("match", m.get_entry("match"));
                     entry.insert("index", m.get_entry("start"));
                     entry.insert("groups", m.get_entry("groups"));
-                    matches.push(entry);
+                    matches
+                        .get_or_insert_with(|| Value::array(arena, ArrayFlags::SEQUENCE))
+                        .push(entry);
                 }
             }
         }
 
-        Ok(matches)
+        Ok(matches.map_or_else(Value::undefined, |m| &*m))
     }
 
     pub(super) fn split(
