@@ -2482,9 +2482,9 @@ mod tests {
         assert_projected_matches_full(rec_expr, doc);
 
         let mutual_expr = r#"(
-            $even := function($k, $v) { $k = 0 ? $v.x : $odd($k - 1, $v) };
-            $odd := function($k, $v) { $k = 0 ? $v.y : $even($k - 1, $v) };
-            $even(2, a.b)
+            $even := function($k, $v) { $k = "" ? $v.x : $odd($substring($k, 1), $v) };
+            $odd := function($k, $v) { $k = "" ? $v.y : $even($substring($k, 1), $v) };
+            $even("ab", a.b)
         )"#;
         assert_projected_matches_full(mutual_expr, doc);
 

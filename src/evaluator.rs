@@ -40,6 +40,75 @@ fn is_plain_ast(ast: &Ast) -> bool {
         && !ast.cons_array
 }
 
+fn is_plain_step(step: &Ast) -> bool {
+    is_plain_ast(step) && step.index.is_none() && !step.tuple
+}
+
+fn push_flattened<'a>(out: &mut BumpVec<'a, &'a Value<'a>>, item: &'a Value<'a>) {
+    match item {
+        Value::Array(items, flags) if !flags.contains(ArrayFlags::CONS) => {
+            out.extend_from_slice(items);
+        }
+        Value::Range(_) => {
+            out.extend(item.members());
+        }
+        _ => out.push(item),
+    }
+}
+
+#[inline]
+fn normalize_plain_sequence<'a>(value: &'a Value<'a>) -> &'a Value<'a> {
+    if value.has_flags(ArrayFlags::SEQUENCE) && !value.has_flags(ArrayFlags::TUPLE_STREAM) {
+        if value.is_empty() {
+            Value::undefined()
+        } else if value.len() == 1 && !value.has_flags(ArrayFlags::SINGLETON) {
+            value.get_member(0)
+        } else {
+            value
+        }
+    } else {
+        value
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FastNumeric {
+    Number(f64),
+    Undefined,
+}
+
+#[inline]
+fn apply_arithmetic_op(op: &BinaryOp, lhs: f64, rhs: f64) -> f64 {
+    match op {
+        BinaryOp::Add => lhs + rhs,
+        BinaryOp::Subtract => lhs - rhs,
+        BinaryOp::Multiply => lhs * rhs,
+        BinaryOp::Divide => lhs / rhs,
+        BinaryOp::Modulus => lhs % rhs,
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+fn apply_eq_op(op: &BinaryOp, is_eq: bool) -> bool {
+    if *op == BinaryOp::Equal {
+        is_eq
+    } else {
+        !is_eq
+    }
+}
+
+#[inline]
+fn cmp_ord<T: PartialOrd>(op: &BinaryOp, l: &T, r: &T) -> bool {
+    match op {
+        BinaryOp::LessThan => l < r,
+        BinaryOp::LessThanEqual => l <= r,
+        BinaryOp::GreaterThan => l > r,
+        BinaryOp::GreaterThanEqual => l >= r,
+        _ => unreachable!(),
+    }
+}
+
 fn eval_literal_cmp(
     op: &BinaryOp,
     lhs: &Value<'_>,
@@ -119,6 +188,43 @@ fn plain_filter_var(predicate: &Ast, is_tuple_stream: bool) -> Option<&str> {
         }
     }
     None
+}
+
+fn is_guaranteed_non_numeric_predicate(ast: &Ast, frame: Frame<'_>) -> bool {
+    if !is_plain_ast(ast) {
+        return false;
+    }
+    match ast.kind {
+        AstKind::Bool(_) => true,
+        AstKind::Block(ref exprs) => {
+            matches!(exprs.as_slice(), [expr] if is_guaranteed_non_numeric_predicate(expr, frame))
+        }
+        AstKind::Binary(
+            BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Equal
+            | BinaryOp::NotEqual
+            | BinaryOp::LessThan
+            | BinaryOp::LessThanEqual
+            | BinaryOp::GreaterThan
+            | BinaryOp::GreaterThanEqual,
+            _,
+            _,
+        ) => true,
+        AstKind::Function {
+            ref proc,
+            is_partial: false,
+            ..
+        } => {
+            if is_plain_ast(proc) {
+                if let AstKind::Var(ref name) = proc.kind {
+                    return (name == "contains" || name == "match") && frame.lookup(name).is_none();
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug)]
@@ -725,6 +831,93 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 
+    fn try_eval_numeric_expr(
+        &self,
+        ast: &Ast,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> Option<FastNumeric> {
+        if !is_plain_step(ast) {
+            return None;
+        }
+        match ast.kind {
+            AstKind::Number(n) => n.is_finite().then_some(FastNumeric::Number(n)),
+            AstKind::Path(ref steps) => {
+                if steps.is_empty() {
+                    return None;
+                }
+                let mut current = input;
+                for step in steps {
+                    if !is_plain_step(step) {
+                        return None;
+                    }
+                    let (AstKind::Name(ref field), Value::Object(obj)) = (&step.kind, current)
+                    else {
+                        return None;
+                    };
+                    match obj.get(field.as_str()).copied() {
+                        None | Some(Value::Undefined) => return Some(FastNumeric::Undefined),
+                        Some(val) => current = val,
+                    }
+                }
+                match current {
+                    Value::Number(n) if n.is_finite() => Some(FastNumeric::Number(*n)),
+                    _ => None,
+                }
+            }
+            AstKind::Var(ref name) => {
+                let val = if name.is_empty() {
+                    input.unwrap_wrapped()
+                } else if name == "$" {
+                    self.root_input
+                } else if let Some(v) = frame.lookup(name) {
+                    v
+                } else if lookup_builtin(name).is_some() {
+                    return None;
+                } else {
+                    return Some(FastNumeric::Undefined);
+                };
+                match val {
+                    Value::Number(n) if n.is_finite() => Some(FastNumeric::Number(*n)),
+                    Value::Undefined => Some(FastNumeric::Undefined),
+                    _ => None,
+                }
+            }
+            AstKind::Block(ref exprs) => {
+                let [expr] = exprs.as_slice() else {
+                    return None;
+                };
+                self.try_eval_numeric_expr(expr, input, frame)
+            }
+            AstKind::Unary(UnaryOp::Minus(ref inner)) => {
+                match self.try_eval_numeric_expr(inner, input, frame)? {
+                    FastNumeric::Number(n) => Some(FastNumeric::Number(-n)),
+                    FastNumeric::Undefined => Some(FastNumeric::Undefined),
+                }
+            }
+            AstKind::Binary(
+                ref op @ (BinaryOp::Add
+                | BinaryOp::Subtract
+                | BinaryOp::Multiply
+                | BinaryOp::Divide
+                | BinaryOp::Modulus),
+                ref lhs,
+                ref rhs,
+            ) => {
+                let l = self.try_eval_numeric_expr(lhs, input, frame)?;
+                let r = self.try_eval_numeric_expr(rhs, input, frame)?;
+                match (l, r) {
+                    (FastNumeric::Number(l), FastNumeric::Number(r)) => {
+                        let res = apply_arithmetic_op(op, l, r);
+                        res.is_finite().then_some(FastNumeric::Number(res))
+                    }
+                    _ => Some(FastNumeric::Undefined),
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn evaluate_binary_op(
         &self,
         node: &Ast,
@@ -741,6 +934,28 @@ impl<'a> Evaluator<'a> {
                 return Ok(rhs);
             }
             unreachable!()
+        }
+
+        if !self.has_limits
+            && matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::Divide
+                    | BinaryOp::Modulus
+            )
+        {
+            if let Some(l) = self.try_eval_numeric_expr(lhs_ast, input, frame) {
+                if let Some(r) = self.try_eval_numeric_expr(rhs_ast, input, frame) {
+                    return Ok(match (l, r) {
+                        (FastNumeric::Number(l), FastNumeric::Number(r)) => {
+                            Value::number(self.arena, apply_arithmetic_op(op, l, r))
+                        }
+                        _ => Value::undefined(),
+                    });
+                }
+            }
         }
 
         // NOTE: rhs is not evaluated until absolutely necessary to support short circuiting
@@ -897,16 +1112,7 @@ impl<'a> Evaluator<'a> {
         let lhs = lhs.as_f64();
         let rhs = rhs.as_f64();
 
-        let result = match op {
-            BinaryOp::Add => lhs + rhs,
-            BinaryOp::Subtract => lhs - rhs,
-            BinaryOp::Multiply => lhs * rhs,
-            BinaryOp::Divide => lhs / rhs,
-            BinaryOp::Modulus => lhs % rhs,
-            _ => unreachable!(),
-        };
-
-        Ok(Value::number(self.arena, result))
+        Ok(Value::number(self.arena, apply_arithmetic_op(op, lhs, rhs)))
     }
 
     #[inline(never)]
@@ -1239,6 +1445,23 @@ impl<'a> Evaluator<'a> {
                     };
                 tuple_bindings =
                     self.evaluate_tuple_step(step, step_input, tuple_bindings, frame)?;
+            } else if !self.has_limits
+                && matches!(step.kind, AstKind::Descendent)
+                && is_plain_step(step)
+                && steps_iter.peek().is_some_and(|&(_, next)| {
+                    matches!(next.kind, AstKind::Name(..)) && is_plain_step(next)
+                })
+            {
+                let Some((_, next)) = steps_iter.next() else {
+                    unreachable!();
+                };
+                let AstKind::Name(ref field) = next.kind else {
+                    unreachable!();
+                };
+                let after_next = steps_iter.peek().map(|&(_, s)| s);
+                let last_step = after_next.is_none();
+                let next_is_sort = after_next.is_some_and(|s| matches!(s.kind, AstKind::Sort(..)));
+                result = self.evaluate_descendants_lookup(input, field, last_step, next_is_sort);
             } else {
                 let next_step = steps_iter.peek().map(|&(_, next)| next);
                 let last_step = next_step.is_none();
@@ -1361,11 +1584,38 @@ impl<'a> Evaluator<'a> {
             );
         }
 
-        fn push_flattened<'a>(out: &mut BumpVec<'a, &'a Value<'a>>, item: &'a Value<'a>) {
-            if !item.is_array() || item.has_flags(ArrayFlags::CONS) {
-                out.push(item);
-            } else {
-                out.extend(item.members());
+        if !self.has_limits && is_plain_step(step) {
+            if let (AstKind::Name(ref field), Value::Array(items, _)) = (&step.kind, input) {
+                let mut first_item: Option<&'a Value<'a>> = None;
+                let mut result: Option<BumpVec<'a, &'a Value<'a>>> = None;
+
+                for &item in items.iter() {
+                    let found = match item {
+                        Value::Object(obj) => match obj.get(field.as_str()) {
+                            Some(&val) => normalize_plain_sequence(val),
+                            None => continue,
+                        },
+                        Value::Array(..) => {
+                            normalize_plain_sequence(fn_lookup_internal(self.arena, item, field))
+                        }
+                        _ => continue,
+                    };
+
+                    if !found.is_undefined() {
+                        if let Some(ref mut out) = result {
+                            push_flattened(out, found);
+                        } else if let Some(first) = first_item.take() {
+                            let mut out = BumpVec::with_capacity_in(input_len, self.arena);
+                            push_flattened(&mut out, first);
+                            push_flattened(&mut out, found);
+                            result = Some(out);
+                        } else {
+                            first_item = Some(found);
+                        }
+                    }
+                }
+
+                return Ok(self.finish_step_results(first_item, result, last_step));
             }
         }
 
@@ -1406,21 +1656,30 @@ impl<'a> Evaluator<'a> {
             }
         }
 
+        Ok(self.finish_step_results(first_item, result, last_step))
+    }
+
+    fn finish_step_results(
+        &self,
+        first_item: Option<&'a Value<'a>>,
+        result: Option<BumpVec<'a, &'a Value<'a>>>,
+        last_step: bool,
+    ) -> &'a Value<'a> {
         if let Some(out) = result {
-            return Ok(Value::array_from(self.arena, out, ArrayFlags::SEQUENCE));
+            return Value::array_from(self.arena, out, ArrayFlags::SEQUENCE);
         }
 
         let Some(only) = first_item else {
-            return Ok(Value::undefined());
+            return Value::undefined();
         };
 
         if last_step && only.is_array() && !only.has_flags(ArrayFlags::SEQUENCE) {
-            return Ok(only);
+            return only;
         }
 
         let mut out = BumpVec::with_capacity_in(1, self.arena);
         push_flattened(&mut out, only);
-        Ok(Value::array_from(self.arena, out, ArrayFlags::SEQUENCE))
+        Value::array_from(self.arena, out, ArrayFlags::SEQUENCE)
     }
 
     fn evaluate_step_single(
@@ -1727,6 +1986,266 @@ impl<'a> Evaluator<'a> {
         Ok(result)
     }
 
+    fn try_resolve_plain_field(
+        &self,
+        ast: &Ast,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> Option<&'a Value<'a>> {
+        if !is_plain_step(ast) {
+            return None;
+        }
+        match ast.kind {
+            AstKind::Name(ref field) => {
+                let Value::Object(obj) = input else {
+                    return None;
+                };
+                Some(match obj.get(field.as_str()) {
+                    Some(&val) => normalize_plain_sequence(val),
+                    None => Value::undefined(),
+                })
+            }
+            AstKind::Var(ref name) => {
+                let val = if name.is_empty() {
+                    input.unwrap_wrapped()
+                } else if name == "$" {
+                    self.root_input
+                } else if let Some(v) = frame.lookup(name) {
+                    v
+                } else if lookup_builtin(name).is_some() {
+                    return None;
+                } else {
+                    return Some(Value::undefined());
+                };
+                Some(normalize_plain_sequence(val))
+            }
+            AstKind::Path(ref steps) => {
+                let (first, rest) = steps.split_first()?;
+                let mut current = match first.kind {
+                    AstKind::Name(_) | AstKind::Var(_) => {
+                        self.try_resolve_plain_field(first, input, frame)?
+                    }
+                    _ => return None,
+                };
+                for step in rest {
+                    if !is_plain_step(step) {
+                        return None;
+                    }
+                    let AstKind::Name(ref field) = step.kind else {
+                        return None;
+                    };
+                    match current {
+                        Value::Object(obj) => match obj.get(field.as_str()) {
+                            Some(&val) => current = normalize_plain_sequence(val),
+                            None => return Some(Value::undefined()),
+                        },
+                        Value::Undefined => return Some(Value::undefined()),
+                        _ => return None,
+                    }
+                }
+                Some(current)
+            }
+            _ => None,
+        }
+    }
+
+    fn try_eval_bool(
+        &self,
+        ast: &Ast,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+    ) -> Option<Result<bool>> {
+        if !is_plain_ast(ast) {
+            return None;
+        }
+        match ast.kind {
+            AstKind::Bool(b) => Some(Ok(b)),
+            AstKind::Block(ref exprs) => {
+                let [expr] = exprs.as_slice() else {
+                    return None;
+                };
+                self.try_eval_bool(expr, input, frame)
+            }
+            AstKind::Binary(BinaryOp::And, ref lhs, ref rhs) => {
+                let lhs_bool = match self.try_eval_bool(lhs, input, frame)? {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if !lhs_bool {
+                    return Some(Ok(false));
+                }
+                self.try_eval_bool(rhs, input, frame)
+            }
+            AstKind::Binary(BinaryOp::Or, ref lhs, ref rhs) => {
+                let lhs_bool = match self.try_eval_bool(lhs, input, frame)? {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e)),
+                };
+                if lhs_bool {
+                    return Some(Ok(true));
+                }
+                self.try_eval_bool(rhs, input, frame)
+            }
+            AstKind::Binary(ref op @ (BinaryOp::Equal | BinaryOp::NotEqual), ref lhs, ref rhs) => {
+                if let Some(lhs_val) = self.try_resolve_plain_field(lhs, input, frame) {
+                    if lhs_val.is_undefined() {
+                        if is_plain_ast(rhs)
+                            && matches!(
+                                rhs.kind,
+                                AstKind::String(_)
+                                    | AstKind::Number(_)
+                                    | AstKind::Bool(_)
+                                    | AstKind::Null
+                            )
+                        {
+                            return Some(Ok(false));
+                        }
+                        if self.try_resolve_plain_field(rhs, input, frame).is_some() {
+                            return Some(Ok(false));
+                        }
+                        return None;
+                    }
+                    if let Some(is_eq) = eval_literal_eq(lhs_val, rhs) {
+                        return Some(Ok(apply_eq_op(op, is_eq)));
+                    }
+                    if let Some(rhs_val) = self.try_resolve_plain_field(rhs, input, frame) {
+                        if rhs_val.is_undefined() {
+                            return Some(Ok(false));
+                        }
+                        return Some(Ok(apply_eq_op(op, lhs_val == rhs_val)));
+                    }
+                } else if is_plain_ast(lhs)
+                    && matches!(
+                        lhs.kind,
+                        AstKind::String(_) | AstKind::Number(_) | AstKind::Bool(_) | AstKind::Null
+                    )
+                {
+                    if let Some(rhs_val) = self.try_resolve_plain_field(rhs, input, frame) {
+                        if rhs_val.is_undefined() {
+                            return Some(Ok(false));
+                        }
+                        if let Some(is_eq) = eval_literal_eq(rhs_val, lhs) {
+                            return Some(Ok(apply_eq_op(op, is_eq)));
+                        }
+                    }
+                }
+                None
+            }
+            AstKind::Binary(
+                ref op @ (BinaryOp::LessThan
+                | BinaryOp::LessThanEqual
+                | BinaryOp::GreaterThan
+                | BinaryOp::GreaterThanEqual),
+                ref lhs,
+                ref rhs,
+            ) => {
+                let lhs_val = self.try_resolve_plain_field(lhs, input, frame)?;
+                if lhs_val.is_undefined() {
+                    if is_plain_ast(rhs)
+                        && matches!(rhs.kind, AstKind::Number(_) | AstKind::String(_))
+                    {
+                        return Some(Ok(false));
+                    }
+                    if let Some(rhs_val) = self.try_resolve_plain_field(rhs, input, frame) {
+                        if matches!(
+                            rhs_val,
+                            Value::Number(_) | Value::String(_) | Value::Undefined
+                        ) {
+                            return Some(Ok(false));
+                        }
+                    }
+                    return None;
+                }
+                if let Some(res) = eval_literal_cmp(op, lhs_val, rhs, ast.char_index) {
+                    return Some(res);
+                }
+                let rhs_val = self.try_resolve_plain_field(rhs, input, frame)?;
+                if rhs_val.is_undefined() {
+                    return match lhs_val {
+                        Value::Number(_) | Value::String(_) => Some(Ok(false)),
+                        _ => None,
+                    };
+                }
+                match (lhs_val, rhs_val) {
+                    (Value::Number(l), Value::Number(r)) => Some(Ok(cmp_ord(op, l, r))),
+                    (Value::String(l), Value::String(r)) => Some(Ok(cmp_ord(op, l, r))),
+                    _ => None,
+                }
+            }
+            AstKind::Function {
+                ref proc,
+                ref args,
+                is_partial: false,
+                ..
+            } => {
+                let [arg0, arg1] = args.as_slice() else {
+                    return None;
+                };
+                if !is_plain_ast(proc) || !is_plain_ast(arg1) {
+                    return None;
+                }
+                let AstKind::Var(ref name) = proc.kind else {
+                    return None;
+                };
+                match name.as_str() {
+                    "contains" => {
+                        if frame.lookup("contains").is_some() {
+                            return None;
+                        }
+                        match arg1.kind {
+                            AstKind::String(ref lit) => {
+                                match self.try_resolve_plain_field(arg0, input, frame)? {
+                                    Value::Undefined => Some(Ok(false)),
+                                    Value::String(s) => {
+                                        Some(Ok(s.as_wtf8().contains_wtf8(lit.as_wtf8())))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            AstKind::Regex(ref regex) => {
+                                match self.try_resolve_plain_field(arg0, input, frame)? {
+                                    Value::Undefined => Some(Ok(false)),
+                                    Value::String(s) => {
+                                        Some(Ok(regex.find(&s.to_string_lossy()).is_some()))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    "match" => {
+                        if frame.lookup("match").is_some() {
+                            return None;
+                        }
+                        let AstKind::Regex(ref regex) = arg1.kind else {
+                            return None;
+                        };
+                        match self.try_resolve_plain_field(arg0, input, frame)? {
+                            Value::Undefined => Some(Ok(false)),
+                            Value::String(s) => {
+                                let text = s.to_string_lossy();
+                                let mut matched = false;
+                                for m in regex.get_regex().find_iter(&text) {
+                                    if m.range().is_empty() {
+                                        return Some(Err(Error::D1004ZeroLengthMatch(
+                                            ast.char_index,
+                                        )));
+                                    }
+                                    matched = true;
+                                }
+                                Some(Ok(matched))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn evaluate_filter(
         &self,
         predicate: &Ast,
@@ -1740,6 +2259,41 @@ impl<'a> Evaluator<'a> {
         } else {
             ArrayFlags::SEQUENCE
         };
+        if input.is_undefined() {
+            return Ok(Value::array(self.arena, flags));
+        }
+
+        if !is_tuple_stream
+            && !self.has_limits
+            && is_guaranteed_non_numeric_predicate(predicate, *frame)
+        {
+            if let Value::Array(items, _) = input {
+                let result = Value::array(self.arena, flags);
+                for &item in items.iter() {
+                    let matched = match self.try_eval_bool(predicate, item, *frame) {
+                        Some(res) => res?,
+                        None => self.evaluate(predicate, item, frame)?.is_truthy_checked()?,
+                    };
+                    if matched {
+                        result.push(item);
+                    }
+                }
+                return Ok(result);
+            } else if !input.is_array() {
+                let matched = match self.try_eval_bool(predicate, input, *frame) {
+                    Some(res) => res?,
+                    None => self
+                        .evaluate(predicate, input, frame)?
+                        .is_truthy_checked()?,
+                };
+                return Ok(if matched {
+                    Value::wrap_in_array(self.arena, input, flags)
+                } else {
+                    Value::array(self.arena, flags)
+                });
+            }
+        }
+
         let result = Value::array(self.arena, flags);
         let input = Value::wrap_in_array_if_needed(self.arena, input, ArrayFlags::empty());
 
@@ -2538,14 +3092,120 @@ impl<'a> Evaluator<'a> {
 
         Ok(result)
     }
+
+    fn evaluate_descendants_lookup(
+        &self,
+        input: &'a Value<'a>,
+        field: &str,
+        last_step: bool,
+        next_is_sort: bool,
+    ) -> &'a Value<'a> {
+        struct Acc<'a, 'f> {
+            arena: &'a Bump,
+            field: &'f str,
+            first_item: Option<&'a Value<'a>>,
+            result: Option<BumpVec<'a, &'a Value<'a>>>,
+        }
+
+        impl<'a> Acc<'a, '_> {
+            #[inline]
+            fn push(&mut self, item: &'a Value<'a>) {
+                if let Some(ref mut out) = self.result {
+                    push_flattened(out, item);
+                } else if let Some(first) = self.first_item.take() {
+                    let mut out = BumpVec::with_capacity_in(8, self.arena);
+                    push_flattened(&mut out, first);
+                    push_flattened(&mut out, item);
+                    self.result = Some(out);
+                } else {
+                    self.first_item = Some(item);
+                }
+            }
+
+            fn visit(&mut self, value: &'a Value<'a>) {
+                match value {
+                    Value::Object(obj) => {
+                        if let Some(&found) = obj.get(self.field) {
+                            if !found.is_undefined() {
+                                self.push(found);
+                            }
+                        }
+                        for (_, &child) in obj.iter() {
+                            if matches!(child, Value::Object(_) | Value::Array(..)) {
+                                self.visit(child);
+                            }
+                        }
+                    }
+                    Value::Array(items, _) => {
+                        for &item in items.iter() {
+                            if matches!(item, Value::Object(_) | Value::Array(..)) {
+                                self.visit(item);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut acc = Acc {
+            arena: self.arena,
+            field,
+            first_item: None,
+            result: None,
+        };
+        if matches!(input, Value::Object(_) | Value::Array(..)) {
+            acc.visit(input);
+        }
+
+        if let Some(out) = acc.result {
+            return Value::array_from(self.arena, out, ArrayFlags::SEQUENCE);
+        }
+
+        let Some(only) = acc.first_item else {
+            return Value::undefined();
+        };
+
+        if !only.is_array() {
+            return only;
+        }
+
+        if last_step && !only.has_flags(ArrayFlags::SEQUENCE) {
+            return only;
+        }
+
+        if only.has_flags(ArrayFlags::CONS) {
+            return Value::wrap_in_array(self.arena, only, ArrayFlags::SEQUENCE);
+        }
+
+        if only.is_empty() {
+            return Value::undefined();
+        }
+
+        if matches!(
+            only,
+            Value::Array(_, flags)
+                if *flags == ArrayFlags::SEQUENCE
+                    || (*flags == ArrayFlags::empty() && !last_step && !next_is_sort)
+        ) {
+            return only;
+        }
+
+        let mut out = BumpVec::with_capacity_in(only.len(), self.arena);
+        push_flattened(&mut out, only);
+        Value::array_from(self.arena, out, ArrayFlags::SEQUENCE)
+    }
 }
 
 fn deep_clone_value<'a>(
     value: &'a Value<'a>,
     arena: &'a Bump,
     owned: &mut HashSet<*const Value<'a>>,
-) -> &'a mut Value<'a> {
+) -> &'a Value<'a> {
     match value {
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            value
+        }
         Value::Array(items, flags) => {
             let cloned = Value::array_with_capacity(arena, items.len(), *flags);
             for item in items.iter() {
@@ -2585,6 +3245,10 @@ mod tests {
     ) -> crate::Result<&'a Value<'a>> {
         let jsonata = JsonAta::new(expr, arena)?;
         jsonata.evaluate_timeboxed(input, max_depth, time_limit)
+    }
+
+    fn to_json<'a>(val: &'a Value<'a>) -> Option<String> {
+        (!val.is_undefined()).then(|| val.serialize(false))
     }
 
     #[test]
@@ -3105,5 +3769,1091 @@ mod tests {
             let out = expr.evaluate(None, None).unwrap();
             assert_eq!(out.serialize(false), expected, "for {expr_src}");
         }
+    }
+
+    #[test]
+    fn fused_descendants_lookup_matches_unfused_semantics() {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            // Pre-order: outer match before nested sibling and nested same-key match
+            ("**.a", r#"{"x":{"a":1},"a":2}"#, Some("[2,1]")),
+            (
+                "**.a",
+                r#"{"a":{"a":1},"b":{"a":2}}"#,
+                Some(r#"[{"a":1},1,2]"#),
+            ),
+            (
+                "**.a",
+                r#"[{"a":{"a":[1,2]}},{"z":[{"a":3}]}]"#,
+                Some(r#"[{"a":[1,2]},1,2,3]"#),
+            ),
+            // Single non-SEQUENCE array value match: last_step true vs false
+            ("**.a", r#"{"a":[1]}"#, Some("[1]")),
+            ("**.a", r#"{"a":[1,2],"b":3}"#, Some("[1,2]")),
+            ("**.a.b", r#"{"a":[{"b":1}]}"#, Some("1")),
+            ("**.a.b", r#"{"a":[{"b":1},{"b":2}],"c":3}"#, Some("[1,2]")),
+            ("**.a^(v)", r#"{"a":[{"v":1}]}"#, Some(r#"{"v":1}"#)),
+            (
+                "**.a^(v)",
+                r#"{"a":[{"v":2},{"v":1}]}"#,
+                Some(r#"[{"v":1},{"v":2}]"#),
+            ),
+            // Empty array value match: last_step true vs false
+            ("**.a", r#"{"a":[]}"#, Some("[]")),
+            ("**.a", r#"{"a":[],"b":1}"#, Some("[]")),
+            ("**.a.b", r#"{"a":[]}"#, None),
+            ("**.a.b", r#"{"a":[],"b":1}"#, None),
+            ("**.a", r#"{"x":{"a":[]},"y":{"a":[]}}"#, None),
+            (r#"($o := {"a": []}; $o.**.a)"#, "{}", Some("[]")),
+            (r#"($o := {"a": []}; $o.**.a.$count($))"#, "{}", None),
+            // Plain array constructors, CONS arrays, SEQUENCE/SINGLETON, and Range inside objects
+            (r#"($o := {"a": [1]}; $o.**.a)"#, "{}", Some("[1]")),
+            (r#"($o := {"a": [{"b": 7}]}; $o.**.a.b)"#, "{}", Some("7")),
+            (
+                r#"($o := {"x": {"a": [1]}, "y": {"a": [2]}}; $o.**.a)"#,
+                "{}",
+                Some("[1,2]"),
+            ),
+            (
+                r#"($o := {"x": {"a": ($.[1])}, "y": {"a": ($.[2])}}; $o.**.a)"#,
+                "{}",
+                Some("[[1],[2]]"),
+            ),
+            (
+                r#"($o := {"a": ($.[])}; $o.**.a.$count($))"#,
+                "{}",
+                Some("0"),
+            ),
+            (r#"($o := {"a": (1).$[]}; $o.**.a)"#, "{}", Some("1")),
+            (r#"($o := {"a": [1..2].$}; $o.**.a)"#, "{}", Some("[1,2]")),
+            (r#"($o := {"a": [1..3]}; $o.**.a)"#, "{}", Some("[1,2,3]")),
+            (
+                r#"($o := {"a": [1..3]}; $o.**.a.($ * 2))"#,
+                "{}",
+                Some("[2,4,6]"),
+            ),
+            // Range and scalar inputs / nested values skipped cleanly
+            ("[1..5].**.a", "{}", None),
+            (
+                r#"({"r": [1..5], "n": 42, "s": "hi", "b": true, "z": null}).**.a"#,
+                "{}",
+                None,
+            ),
+            ("**.a", "42", None),
+            ("**.a", "null", None),
+            ("**.a", "[]", None),
+            ("**.a", "{}", None),
+            ("missing.**.a", "{}", None),
+            // Keep-array, chained **, and transformer compatibility
+            ("a[].**.b", r#"{"a":[{"b":1}]}"#, Some("[1]")),
+            ("a[].**.b", r#"{"a":[{"b":[]}]}"#, Some("[]")),
+            ("a[].**.b.c", r#"{"a":[{"b":[]}]}"#, None),
+            ("**.**.a", r#"{"x":{"a":1}}"#, Some("[1,1]")),
+            (
+                r#"$ ~> |**.a|{"v":9}|"#,
+                r#"{"x":{"a":{"v":1}},"y":{"a":{"v":2}}}"#,
+                Some(r#"{"x":{"a":{"v":9}},"y":{"a":{"v":9}}}"#),
+            ),
+        ];
+
+        for &(expr_src, input, expected) in cases {
+            let arena = Bump::new();
+            let fused = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
+            let unfused =
+                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            assert_eq!(
+                fused.as_deref(),
+                expected,
+                "fused result mismatch for {expr_src} on {input}"
+            );
+            assert_eq!(fused, unfused, "fused != unfused for {expr_src} on {input}");
+        }
+
+        // Direct Value::Range and ArrayFlags::CONS tests against the unfused path
+        let arena = Bump::new();
+        let frame = Frame::new_in(&arena);
+
+        let top_range = Value::range(&arena, 1, 5);
+        let nested_range_obj = Value::object(&arena);
+        nested_range_obj.insert("r", Value::range(&arena, 1, 5));
+        nested_range_obj.insert("a", Value::range(&arena, 2, 4));
+        let cons_empty_obj = Value::object(&arena);
+        cons_empty_obj.insert("a", Value::array(&arena, ArrayFlags::CONS));
+
+        for (expr_src, root, expected) in [
+            ("**.a", top_range as &Value<'_>, None),
+            ("**.a", nested_range_obj as &Value<'_>, Some("[2,3,4]")),
+            (
+                "**.a.($ * 2)",
+                nested_range_obj as &Value<'_>,
+                Some("[4,6,8]"),
+            ),
+            ("**.a", cons_empty_obj as &Value<'_>, Some("[]")),
+            ("**.a.$count($)", cons_empty_obj as &Value<'_>, Some("0")),
+        ] {
+            let ast = crate::parser::parse(expr_src).unwrap();
+            let fused_eval = Evaluator::new(&arena, root, None, None);
+            let unfused_eval = Evaluator::new(&arena, root, Some(1000), None);
+            let fused_val = fused_eval.evaluate(&ast, root, &frame).unwrap();
+            let unfused_val = unfused_eval.evaluate(&ast, root, &frame).unwrap();
+            let fused_json = (!fused_val.is_undefined()).then(|| fused_val.serialize(false));
+            let unfused_json = (!unfused_val.is_undefined()).then(|| unfused_val.serialize(false));
+            assert_eq!(
+                fused_json.as_deref(),
+                expected,
+                "direct fused result mismatch for {expr_src}"
+            );
+            assert_eq!(
+                fused_json, unfused_json,
+                "direct fused != unfused for {expr_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_name_step_fast_path_matches_slow_path() {
+        let cases: &[(&str, &str, Option<&str>)] = &[
+            // Arrays of objects and missing keys
+            (
+                "items.a",
+                r#"{"items":[{"a":1},{"b":2},{"a":3}]}"#,
+                Some("[1,3]"),
+            ),
+            ("items.a", r#"{"items":[{},{}]}"#, None),
+            (
+                "items.a.b",
+                r#"{"items":[{"a":{"b":1}},{"a":{}},{"a":{"b":2}}]}"#,
+                Some("[1,2]"),
+            ),
+            // Nested arrays inside arrays (including empty/missing nested arrays)
+            (
+                "items.a",
+                r#"{"items":[[{"a":1}],[{"a":2},{"b":3}]]}"#,
+                Some("[1,2]"),
+            ),
+            ("items.a", r#"{"items":[[{"a":[1,2]}],{}]}"#, Some("[1,2]")),
+            ("items.a", r#"{"items":[[{}],{"a":[1]}]}"#, Some("[1]")),
+            ("items.a", r#"{"items":[[{}],[{}]]}"#, None),
+            ("items[].a", r#"{"items":[[{}],[{}]]}"#, None),
+            // Single array match with last_step true vs false
+            ("items.a", r#"{"items":[{"a":[1]},{}]}"#, Some("[1]")),
+            ("items.a.b", r#"{"items":[{"a":[{"b":1}]},{}]}"#, Some("1")),
+            (
+                "items.a.b",
+                r#"{"items":[{"a":[{"b":1},{"b":2}]},{}]}"#,
+                Some("[1,2]"),
+            ),
+            ("items.a", r#"{"items":[{"a":[]},{}]}"#, Some("[]")),
+            ("items.a.b", r#"{"items":[{"a":[]},{}]}"#, None),
+            ("items.a", r#"{"items":[{"a":[]},{"a":[]}]}"#, None),
+            // Scalars mixed in with objects and nested arrays
+            (
+                "items.a",
+                r#"{"items":[1,"x",null,true,{"a":7},[{"a":8}]]}"#,
+                Some("[7,8]"),
+            ),
+            // SEQUENCE / SINGLETON / CONS arrays stored in object fields
+            (r#"([{"a": (1).$[]}, {}]).a"#, "{}", Some("1")),
+            (
+                r#"([{"a": ($.[1])}, {"a": ($.[2])}]).a"#,
+                "{}",
+                Some("[[1],[2]]"),
+            ),
+            (r#"([{"a": ($.[])}, {"a": [9]}]).a"#, "{}", Some("[[],9]")),
+        ];
+
+        for &(expr_src, input, expected) in cases {
+            let arena = Bump::new();
+            let fast = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
+            let slow =
+                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            assert_eq!(
+                fast.as_deref(),
+                expected,
+                "fast result mismatch for {expr_src} on {input}"
+            );
+            assert_eq!(fast, slow, "fast != slow for {expr_src} on {input}");
+        }
+
+        // Direct Value::Range mixed inside Value::Array and inside nested arrays
+        let arena = Bump::new();
+        let frame = Frame::new_in(&arena);
+
+        let mixed = Value::array(&arena, ArrayFlags::empty());
+        mixed.push(Value::range(&arena, 1, 3));
+        let obj = Value::object(&arena);
+        obj.insert("a", Value::range(&arena, 4, 4));
+        mixed.push(obj);
+        let root = Value::object(&arena);
+        root.insert("items", mixed);
+
+        let nested_range_arr = Value::array(&arena, ArrayFlags::empty());
+        let inner = Value::array(&arena, ArrayFlags::empty());
+        let inner_obj = Value::object(&arena);
+        inner_obj.insert("a", Value::range(&arena, 5, 5));
+        inner.push(inner_obj);
+        nested_range_arr.push(inner);
+        nested_range_arr.push(Value::object(&arena));
+        let root2 = Value::object(&arena);
+        root2.insert("items", nested_range_arr);
+
+        for (expr_src, doc, expected) in [
+            ("items.a", root as &Value<'_>, Some("[4]")),
+            ("items.a.($ * 2)", root as &Value<'_>, Some("8")),
+            ("items.a", root2 as &Value<'_>, Some("[5]")),
+        ] {
+            let ast = crate::parser::parse(expr_src).unwrap();
+            let fast_val = Evaluator::new(&arena, doc, None, None)
+                .evaluate(&ast, doc, &frame)
+                .unwrap();
+            let slow_val = Evaluator::new(&arena, doc, Some(1000), None)
+                .evaluate(&ast, doc, &frame)
+                .unwrap();
+            let fast_json = (!fast_val.is_undefined()).then(|| fast_val.serialize(false));
+            let slow_json = (!slow_val.is_undefined()).then(|| slow_val.serialize(false));
+            assert_eq!(fast_json.as_deref(), expected, "for {expr_src}");
+            assert_eq!(fast_json, slow_json, "fast != slow for {expr_src}");
+        }
+    }
+
+    #[test]
+    fn unboxed_numeric_expr_fast_path_matches_slow_path() {
+        let ok_cases: &[(&str, &str, Option<&str>)] = &[
+            (
+                "items.(quantity * unitPrice * (1 - discount))",
+                r#"{"items":[{"quantity":2,"unitPrice":10,"discount":0.25},{"quantity":3,"unitPrice":4,"discount":0}]}"#,
+                Some("[15,12]"),
+            ),
+            (
+                "a.b * c.d + (e - f) / g % h",
+                r#"{"a":{"b":3},"c":{"d":4},"e":17,"f":2,"g":3,"h":4}"#,
+                Some("13"),
+            ),
+            (
+                "($rate := 0.1; price * (1 + $rate))",
+                r#"{"price":200}"#,
+                Some("220"),
+            ),
+            ("[1, 2, 3].($ * 2 + 1)", "{}", Some("[3,5,7]")),
+            // Unary minus variants
+            ("-x + y", r#"{"x":3,"y":10}"#, Some("7")),
+            ("1 + -(x + y)", r#"{"x":3,"y":4}"#, Some("-6")),
+            ("1 + -missing", r#"{"x":1}"#, None),
+            // Missing fields propagate undefined
+            (
+                "quantity * unitPrice * (1 - missing)",
+                r#"{"quantity":2,"unitPrice":10}"#,
+                None,
+            ),
+            ("missing * unitPrice", r#"{"unitPrice":10}"#, None),
+            ("missing + missing", "{}", None),
+            ("a.missing + 1", r#"{"a":{"x":1}}"#, None),
+            ("missing.b + 1", r#"{"a":1}"#, None),
+            // Non-finite top-level results serialize identically and do not spuriously error
+            ("[10, 20, 30][0 / 0]", "{}", None),
+            ("[10, 20, 30][1 % 0]", "{}", None),
+            ("$round(1e308 * 2, 0) = 1e308 * 2", "{}", Some("true")),
+            ("1 / 0 = 1e308 * 2", "{}", Some("true")),
+        ];
+
+        for &(expr_src, input, expected) in ok_cases {
+            let arena = Bump::new();
+            let fast = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
+            let slow =
+                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            assert_eq!(
+                fast.as_deref(),
+                expected,
+                "fast mismatch for {expr_src} on {input}"
+            );
+            assert_eq!(fast, slow, "fast != slow for {expr_src} on {input}");
+        }
+
+        // Exact raw non-finite f64 parity for top-level 1/0, -1/0, 0/0, 1%0, 1e308*2
+        for (expr_src, check) in [
+            (
+                "1 / 0",
+                (|n: f64| n.is_infinite() && n.is_sign_positive()) as fn(f64) -> bool,
+            ),
+            ("-1 / 0", |n: f64| n.is_infinite() && n.is_sign_negative()),
+            ("0 / 0", f64::is_nan),
+            ("1 % 0", f64::is_nan),
+            ("1e308 * 2", |n: f64| {
+                n.is_infinite() && n.is_sign_positive()
+            }),
+        ] {
+            let arena = Bump::new();
+            let fast_n = eval_timeboxed(&arena, expr_src, Some("{}"), None, None)
+                .unwrap()
+                .as_f64();
+            let slow_n = eval_timeboxed(&arena, expr_src, Some("{}"), Some(1000), None)
+                .unwrap()
+                .as_f64();
+            assert!(
+                check(fast_n),
+                "unexpected fast value {fast_n} for {expr_src}"
+            );
+            assert!(
+                check(slow_n),
+                "unexpected slow value {slow_n} for {expr_src}"
+            );
+        }
+
+        // Exact error parity (variant, char_index, op) between fast path and slow path
+        let err_cases: &[(&str, &str, &str)] = &[
+            (r#""foo" + missing"#, "{}", "T2001"),
+            (r#"missing + "foo""#, "{}", "T2002"),
+            ("a + missing", r#"{"a":"foo"}"#, "T2001"),
+            ("missing + a", r#"{"a":"foo"}"#, "T2002"),
+            ("true + (1 / 0)", "{}", "T2001"),
+            ("(1 / 0) + true", "{}", "D1001"),
+            ("missing + (1 / 0)", "{}", "D1001"),
+            ("(1 / 0) + missing", "{}", "D1001"),
+            ("1 / (10e300 * 10e100)", "{}", "D1001"),
+            ("(1e308 * 2) + 1", "{}", "D1001"),
+            ("1 + -(1e308 * 2)", "{}", "D1001"),
+            ("(0 / 0) + 1", "{}", "T2001"),
+            ("1 + (0 / 0)", "{}", "T2002"),
+            ("(1 % 0) + 1", "{}", "T2001"),
+            ("1 + -(0 / 0)", "{}", "D1002"),
+            ("$string(1 / 0)", "{}", "D3001"),
+            ("$string([1 / 0])", "{}", "D1001"),
+            ("$string([1e308 * 2])", "{}", "D1001"),
+            ("$sum + 1", "{}", "T2001"),
+        ];
+
+        for &(expr_src, input, expected_code) in err_cases {
+            let arena = Bump::new();
+            let fast_err = eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap_err();
+            let slow_err =
+                eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap_err();
+            assert_eq!(
+                fast_err.code(),
+                expected_code,
+                "unexpected error code for {expr_src}: {fast_err:?}"
+            );
+            assert_eq!(
+                fast_err, slow_err,
+                "fast error != slow error for {expr_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn filter_bool_fast_path_and_lazy_alloc_match_slow_path() {
+        let w3_input = r#"{
+            "legs": [
+                {
+                    "id": "L1",
+                    "checkpoints": [
+                        {"id": 1, "status": "OK", "message": "cleared customs", "code": "OK-100"},
+                        {"id": 2, "status": "DELAYED", "message": "held at customs", "code": "OK-200"},
+                        {"id": 3, "status": "DELAYED", "message": "weather", "code": "ERR-404"},
+                        {"id": 4, "status": "DELAYED", "message": "weather", "code": "ERR-40"}
+                    ]
+                },
+                {
+                    "id": "L2",
+                    "checkpoints": [
+                        {"id": 5, "status": "OK", "message": "on time", "code": "OK-300"},
+                        {"id": 6, "status": "IN_TRANSIT", "code": "WARN-01"}
+                    ]
+                },
+                {
+                    "id": "L3",
+                    "checkpoints": []
+                }
+            ],
+            "single": {"id": 9, "status": "DELAYED", "message": "customs hold", "code": "OK-000"},
+            "singleMiss": {"id": 10, "status": "OK", "message": "fine", "code": "OK-000"},
+            "nums": [
+                {"a": 1, "b": 2, "s": "alpha", "flag": true, "nil": null},
+                {"a": 2, "b": 2, "s": "beta", "flag": false, "nil": 1},
+                {"a": 3, "b": 1, "s": "gamma"},
+                {"b": 5}
+            ]
+        }"#;
+
+        let ok_cases: &[(&str, &str, Option<&str>)] = &[
+            // Target W3 predicate across matching, empty, and non-matching legs
+            (
+                r#"legs.checkpoints[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)].id"#,
+                w3_input,
+                Some("[2,3]"),
+            ),
+            // Empty leg filter results with and without keep_array []
+            (
+                r#"legs[1].checkpoints[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)]"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs[1].checkpoints[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)][]"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs[2].checkpoints[status = "DELAYED"][]"#,
+                w3_input,
+                None,
+            ),
+            // Single-object filter hit and miss with and without []
+            (
+                r#"single[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)].id"#,
+                w3_input,
+                Some("9"),
+            ),
+            (
+                r#"single[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)][]"#,
+                w3_input,
+                Some(r#"[{"id":9,"status":"DELAYED","message":"customs hold","code":"OK-000"}]"#),
+            ),
+            (
+                r#"singleMiss[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)]"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"singleMiss[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /^ERR-[0-9]{3}$/)][]"#,
+                w3_input,
+                None,
+            ),
+            // Chained filters (empty and non-empty, plus invalid second predicate skipped on empty)
+            (r#"legs.checkpoints[status = "NOPE"][true]"#, w3_input, None),
+            (
+                r#"legs.checkpoints[status = "NOPE"][true][]"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs.checkpoints[status = "NOPE"][1 + "x"]"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs.checkpoints[status = "DELAYED"][$match(code, /^ERR-[0-9]{3}$/)].id"#,
+                w3_input,
+                Some("3"),
+            ),
+            (
+                r#"legs.checkpoints[status = "DELAYED"][0].id"#,
+                w3_input,
+                Some("2"),
+            ),
+            // Tuple streams (empty, index stage, group-by, non-empty)
+            (
+                r#"legs.checkpoints@$c[$c.status = "NOPE"].$c"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs.checkpoints@$c[$c.status = "NOPE"]{"k": "v"}"#,
+                w3_input,
+                Some("{}"),
+            ),
+            (
+                r#"legs.checkpoints@$c[$c.status = "NOPE"]#$i.$i"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs.checkpoints@$c[$c.status = "DELAYED" and $contains($c.message, "customs")]#$i.{"i": $i, "id": $c.id}"#,
+                w3_input,
+                Some(r#"{"i":0,"id":2}"#),
+            ),
+            // $match returning 0 matches with [] and predicates
+            (r#"$match("abc", /z/)[]"#, "{}", None),
+            (r#"$match("abc", /z/)[0]"#, "{}", None),
+            (r#"$match("abc", /z/)[1 + "x"]"#, "{}", None),
+            (r#"[$match("abc", /z/)]"#, "{}", Some("[]")),
+            // $contains with regex (including zero-length regex, which does not raise D1004)
+            (
+                r#"legs.checkpoints[$contains(code, /^ERR-[0-9]{3}$/)].id"#,
+                w3_input,
+                Some("3"),
+            ),
+            (
+                r#"legs.checkpoints[$contains(code, /a*/)].id"#,
+                w3_input,
+                Some("[1,2,3,4,5,6]"),
+            ),
+            // Equality, inequality, comparisons, missing fields, symmetric literals, field-to-field
+            (r#"nums[a = 2].s"#, w3_input, Some(r#""beta""#)),
+            (r#"nums[2 = a].s"#, w3_input, Some(r#""beta""#)),
+            (r#"nums[a != 2].s"#, w3_input, Some(r#"["alpha","gamma"]"#)),
+            (r#"nums[a = b].s"#, w3_input, Some(r#""beta""#)),
+            (r#"nums[a != b].s"#, w3_input, Some(r#"["alpha","gamma"]"#)),
+            (r#"nums[a < 2].s"#, w3_input, Some(r#""alpha""#)),
+            (r#"nums[a <= 2].s"#, w3_input, Some(r#"["alpha","beta"]"#)),
+            (r#"nums[a > 2].s"#, w3_input, Some(r#""gamma""#)),
+            (r#"nums[a >= 2].s"#, w3_input, Some(r#"["beta","gamma"]"#)),
+            (r#"nums[a < b].s"#, w3_input, Some(r#""alpha""#)),
+            (r#"nums[s > "alpha"].a"#, w3_input, Some("[2,3]")),
+            (r#"nums[flag = true].a"#, w3_input, Some("1")),
+            (r#"nums[nil = null].a"#, w3_input, Some("1")),
+            (r#"nums[nil != null].a"#, w3_input, Some("2")),
+            // Shadowed $match and $contains must not trigger builtin fast paths
+            (
+                r#"($match := function($a, $b) { true }; legs[1].checkpoints[$match(code, /^ERR-[0-9]{3}$/)].id)"#,
+                w3_input,
+                Some("[5,6]"),
+            ),
+            (
+                r#"($contains := function($a, $b) { true }; legs[1].checkpoints[$contains(message, "customs")].id)"#,
+                w3_input,
+                Some("[5,6]"),
+            ),
+            (
+                r#"($match := function($a, $b) { 0 }; legs[1].checkpoints[$match(code, /x/)].id)"#,
+                w3_input,
+                Some("5"),
+            ),
+            (
+                r#"($contains := function($a, $b) { 1 }; legs[1].checkpoints[$contains(message, "x")].id)"#,
+                w3_input,
+                Some("6"),
+            ),
+            // Short-circuiting And / Or skipping invalid RHS
+            (
+                r#"legs[1].checkpoints[status = "DELAYED" and (1 + "x")]"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs[1].checkpoints[status = "DELAYED" and $contains(id, "x")]"#,
+                w3_input,
+                None,
+            ),
+            (
+                r#"legs[0].checkpoints[(status = "DELAYED" and $contains(message, "customs")) or (1 + "x")][0].id"#,
+                r#"{"legs":[{"checkpoints":[{"id":2,"status":"DELAYED","message":"customs"}]}]}"#,
+                Some("2"),
+            ),
+            (
+                r#"single[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /a*/)].id"#,
+                w3_input,
+                Some("9"),
+            ),
+            // Block binding inside fallback must not leak to outer scope
+            (
+                r#"($x := "outer"; $r := single[(status = "DELAYED" and ($x := "inner"; $x = "inner"))].id; [$r, $x])"#,
+                w3_input,
+                Some(r#"[9,"outer"]"#),
+            ),
+        ];
+
+        for &(expr_src, input, expected) in ok_cases {
+            let arena = Bump::new();
+            let fast = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
+            let slow =
+                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            assert_eq!(fast.as_deref(), expected, "fast mismatch for {expr_src}");
+            assert_eq!(fast, slow, "fast != slow for {expr_src}");
+        }
+
+        // Exact error parity (variant, char_index, details) between fast path and slow path
+        let err_cases: &[(&str, &str, &str)] = &[
+            // Zero-length regex match in $match (immediate and second match)
+            (
+                r#"items[$match(code, /a*/)]"#,
+                r#"{"items":[{"code":"abc"}]}"#,
+                "D1004",
+            ),
+            (
+                r#"items[$match(code, /a|(?=b)/)]"#,
+                r#"{"items":[{"code":"ab"}]}"#,
+                "D1004",
+            ),
+            (
+                r#"items[(status = "DELAYED" and $contains(message, "customs")) or $match(code, /(?=b)/)]"#,
+                r#"{"items":[{"status":"OK","message":"none","code":"ab"}]}"#,
+                "D1004",
+            ),
+            // Non-string first arg to $match and $contains raises exact T0410
+            (
+                r#"items[$match(code, /^ERR-[0-9]{3}$/)]"#,
+                r#"{"items":[{"code":123}]}"#,
+                "T0410",
+            ),
+            (
+                r#"items[$match(code, /^ERR-[0-9]{3}$/)]"#,
+                r#"{"items":[{"code":["ERR-001"]}]}"#,
+                "T0410",
+            ),
+            (
+                r#"items[$contains(message, "customs")]"#,
+                r#"{"items":[{"message":42}]}"#,
+                "T0410",
+            ),
+            (
+                r#"items[$contains(message, "customs")]"#,
+                r#"{"items":[{"message":null}]}"#,
+                "T0410",
+            ),
+            (
+                r#"items[status = "DELAYED" and $contains(message, "customs")]"#,
+                r#"{"items":[{"status":"DELAYED","message":42}]}"#,
+                "T0410",
+            ),
+            // Non-short-circuited invalid RHS on And / Or
+            (
+                r#"items[status = "DELAYED" and (1 + "x")]"#,
+                r#"{"items":[{"status":"DELAYED"}]}"#,
+                "T2002",
+            ),
+            (
+                r#"items[status = "DELAYED" or (1 + "x")]"#,
+                r#"{"items":[{"status":"OK"}]}"#,
+                "T2002",
+            ),
+            // Comparison type errors in filter predicate
+            (r#"items[a < 5]"#, r#"{"items":[{"a":"str"}]}"#, "T2009"),
+            (r#"items[a < 5]"#, r#"{"items":[{"a":true}]}"#, "T2010"),
+            (r#"items[missing < true]"#, r#"{"items":[{}]}"#, "T2010"),
+            (
+                r#"items[missing < b]"#,
+                r#"{"items":[{"b":true}]}"#,
+                "T2010",
+            ),
+            (
+                r#"items[a < missing]"#,
+                r#"{"items":[{"a":true}]}"#,
+                "T2010",
+            ),
+        ];
+
+        for &(expr_src, input, expected_code) in err_cases {
+            let arena = Bump::new();
+            let fast_err = eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap_err();
+            let slow_err =
+                eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap_err();
+            assert_eq!(
+                fast_err.code(),
+                expected_code,
+                "unexpected error code for {expr_src}: {fast_err:?}"
+            );
+            assert_eq!(
+                fast_err, slow_err,
+                "fast error != slow error for {expr_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_path_helpers_cover_boundaries_and_fallbacks() {
+        let arena = Bump::new();
+        let frame = Frame::new_in(&arena);
+
+        // is_plain_step
+        let plain = crate::parser::parse("a").unwrap();
+        assert!(is_plain_step(&plain));
+        let mut with_keep_array = plain.clone();
+        with_keep_array.keep_array = true;
+        assert!(!is_plain_step(&with_keep_array));
+        let mut with_index = plain.clone();
+        with_index.index = Some("i".to_string());
+        assert!(!is_plain_step(&with_index));
+        let mut with_tuple = plain;
+        with_tuple.tuple = true;
+        assert!(!is_plain_step(&with_tuple));
+
+        // normalize_plain_sequence
+        let empty_seq = Value::array(&arena, ArrayFlags::SEQUENCE);
+        assert!(normalize_plain_sequence(empty_seq).is_undefined());
+        let one_seq =
+            Value::wrap_in_array(&arena, Value::number(&arena, 7.0), ArrayFlags::SEQUENCE);
+        assert_eq!(normalize_plain_sequence(one_seq).as_f64(), 7.0);
+        let one_singleton = Value::wrap_in_array(
+            &arena,
+            Value::number(&arena, 7.0),
+            ArrayFlags::SEQUENCE | ArrayFlags::SINGLETON,
+        );
+        assert!(std::ptr::eq(
+            normalize_plain_sequence(one_singleton),
+            one_singleton
+        ));
+        let two_seq = Value::array(&arena, ArrayFlags::SEQUENCE);
+        two_seq.push(Value::number(&arena, 1.0));
+        two_seq.push(Value::number(&arena, 2.0));
+        assert!(std::ptr::eq(normalize_plain_sequence(two_seq), two_seq));
+        let one_tuple = Value::wrap_in_array(
+            &arena,
+            Value::number(&arena, 7.0),
+            ArrayFlags::SEQUENCE | ArrayFlags::TUPLE_STREAM,
+        );
+        assert!(std::ptr::eq(normalize_plain_sequence(one_tuple), one_tuple));
+        let plain_arr =
+            Value::wrap_in_array(&arena, Value::number(&arena, 7.0), ArrayFlags::empty());
+        assert!(std::ptr::eq(normalize_plain_sequence(plain_arr), plain_arr));
+
+        // is_guaranteed_non_numeric_predicate
+        let shadowed = Frame::new_with_parent(&frame);
+        shadowed.bind("contains", Value::bool(true));
+        shadowed.bind("match", Value::bool(true));
+        for (src, f, expected) in [
+            ("true", frame, true),
+            ("(a = 1)", frame, true),
+            ("(1)", frame, false),
+            ("(a = 1; b = 2)", frame, false),
+            ("a = 1", frame, true),
+            ("1", frame, false),
+            (r#"$contains(a, "b")"#, frame, true),
+            (r#"$contains(a, "b")"#, shadowed, false),
+            (r#"$match(a, /b/)"#, frame, true),
+            (r#"$match(a, /b/)"#, shadowed, false),
+            ("$count(a)", frame, false),
+            (r#"$contains(?, "b")"#, frame, false),
+        ] {
+            let ast = crate::parser::parse(src).unwrap();
+            assert_eq!(
+                is_guaranteed_non_numeric_predicate(&ast, f),
+                expected,
+                "predicate check for {src}"
+            );
+        }
+        let mut non_plain_pred = crate::parser::parse("true").unwrap();
+        non_plain_pred.keep_array = true;
+        assert!(!is_guaranteed_non_numeric_predicate(&non_plain_pred, frame));
+
+        // Build test input/root objects and frame for try_eval_numeric_expr / try_resolve_plain_field / try_eval_bool
+        let root = Value::object(&arena);
+        root.insert("r", Value::number(&arena, 99.0));
+        let nested = Value::object(&arena);
+        nested.insert("b", Value::number(&arena, 7.0));
+        nested.insert("inf", Value::number(&arena, f64::INFINITY));
+        let input = Value::object(&arena);
+        input.insert("a", Value::number(&arena, 2.0));
+        input.insert("b", Value::number(&arena, 2.0));
+        input.insert("c", Value::number(&arena, 3.0));
+        input.insert("inf", Value::number(&arena, f64::INFINITY));
+        input.insert("undef", Value::undefined());
+        input.insert("s", Value::string(&arena, "beta"));
+        input.insert("s2", Value::string(&arena, "beta"));
+        input.insert("s3", Value::string(&arena, "gamma"));
+        input.insert("flag", Value::bool(true));
+        input.insert("nested", nested);
+        let eval = Evaluator::new(&arena, root, None, None);
+        let bound_frame = Frame::new_with_parent(&frame);
+        bound_frame.bind("v", Value::number(&arena, 11.0));
+        bound_frame.bind("vinf", Value::number(&arena, f64::INFINITY));
+        bound_frame.bind("vundef", Value::undefined());
+        bound_frame.bind("vobj", nested);
+
+        // try_eval_numeric_expr direct tests
+        let num_input = Value::number(&arena, 5.0);
+        let inf_input = Value::number(&arena, f64::INFINITY);
+        let inf_ast = Ast::new(AstKind::Number(f64::INFINITY), 0);
+        assert_eq!(
+            eval.try_eval_numeric_expr(&inf_ast, input, bound_frame),
+            None
+        );
+        let empty_path_ast = Ast::new(AstKind::Path(vec![]), 0);
+        assert_eq!(
+            eval.try_eval_numeric_expr(&empty_path_ast, input, bound_frame),
+            None
+        );
+        let mut non_plain_num = crate::parser::parse("a").unwrap();
+        non_plain_num.keep_array = true;
+        assert_eq!(
+            eval.try_eval_numeric_expr(&non_plain_num, input, bound_frame),
+            None
+        );
+
+        for (src, inp, expected) in [
+            ("3.5", input as &Value<'_>, Some(FastNumeric::Number(3.5))),
+            ("a", input, Some(FastNumeric::Number(2.0))),
+            ("missing", input, Some(FastNumeric::Undefined)),
+            ("undef", input, Some(FastNumeric::Undefined)),
+            ("inf", input, None),
+            ("s", input, None),
+            ("a", num_input, None),
+            ("nested.b", input, Some(FastNumeric::Number(7.0))),
+            ("nested.missing", input, Some(FastNumeric::Undefined)),
+            ("nested.inf", input, None),
+            ("nested[].b", input, None),
+            ("$", num_input, Some(FastNumeric::Number(5.0))),
+            ("$", inf_input, None),
+            ("$", Value::undefined(), Some(FastNumeric::Undefined)),
+            ("$$", input, None),
+            ("$v", input, Some(FastNumeric::Number(11.0))),
+            ("$vinf", input, None),
+            ("$vundef", input, Some(FastNumeric::Undefined)),
+            ("$sum", input, None),
+            ("$unbound", input, Some(FastNumeric::Undefined)),
+            ("(a)", input, Some(FastNumeric::Number(2.0))),
+            ("(a; c)", input, None),
+            ("-a", input, Some(FastNumeric::Number(-2.0))),
+            ("-missing", input, Some(FastNumeric::Undefined)),
+            ("a + c", input, Some(FastNumeric::Number(5.0))),
+            ("a + missing", input, Some(FastNumeric::Undefined)),
+            ("1 / 0", input, None),
+        ] {
+            let ast = crate::parser::parse(src).unwrap();
+            assert_eq!(
+                eval.try_eval_numeric_expr(&ast, inp, bound_frame),
+                expected,
+                "try_eval_numeric_expr for {src}"
+            );
+        }
+        let num_root = Value::number(&arena, 42.0);
+        let root_eval = Evaluator::new(&arena, num_root, None, None);
+        let dollar_dollar = crate::parser::parse("$$").unwrap();
+        assert_eq!(
+            root_eval.try_eval_numeric_expr(&dollar_dollar, input, bound_frame),
+            Some(FastNumeric::Number(42.0))
+        );
+
+        // try_resolve_plain_field direct tests
+        assert_eq!(
+            eval.try_resolve_plain_field(&non_plain_num, input, bound_frame),
+            None
+        );
+        for (src, inp, expected) in [
+            ("a", input as &Value<'_>, Some("2")),
+            ("missing", input, Some("<undef>")),
+            ("a", num_input, None),
+            ("$", num_input, Some("5")),
+            ("$$", input, Some(r#"{"r":99}"#)),
+            ("$v", input, Some("11")),
+            ("$sum", input, None),
+            ("$unbound", input, Some("<undef>")),
+            ("nested.b", input, Some("7")),
+            ("nested.missing", input, Some("<undef>")),
+            ("nested[].b", input, None),
+            ("nested.b[]", input, None),
+            ("$$.r", input, Some("99")),
+            ("$vobj.b", input, Some("7")),
+            ("$vundef.b", input, Some("<undef>")),
+            ("$unbound.b", input, Some("<undef>")),
+            ("a.b", input, None),
+        ] {
+            let ast = crate::parser::parse(src).unwrap();
+            let actual = eval
+                .try_resolve_plain_field(&ast, inp, bound_frame)
+                .map(|v| {
+                    if v.is_undefined() {
+                        "<undef>".to_string()
+                    } else {
+                        v.serialize(false)
+                    }
+                });
+            assert_eq!(
+                actual.as_deref(),
+                expected,
+                "try_resolve_plain_field for {src}"
+            );
+        }
+
+        // try_eval_bool direct tests
+        assert_eq!(
+            eval.try_eval_bool(&non_plain_pred, input, bound_frame),
+            None
+        );
+        let mut non_plain_eq_rhs = crate::parser::parse("missing = 1").unwrap();
+        if let AstKind::Binary(_, _, ref mut rhs) = non_plain_eq_rhs.kind {
+            rhs.keep_array = true;
+        }
+        assert!(eval
+            .try_eval_bool(&non_plain_eq_rhs, input, bound_frame)
+            .is_none());
+        let mut non_plain_eq_lhs = crate::parser::parse("1 = missing").unwrap();
+        if let AstKind::Binary(_, ref mut lhs, _) = non_plain_eq_lhs.kind {
+            lhs.keep_array = true;
+        }
+        assert!(eval
+            .try_eval_bool(&non_plain_eq_lhs, input, bound_frame)
+            .is_none());
+        let non_lit_eq_lhs = crate::parser::parse(r#"(1 + "x") = missing"#).unwrap();
+        assert!(eval
+            .try_eval_bool(&non_lit_eq_lhs, input, bound_frame)
+            .is_none());
+        let mut non_plain_cmp_rhs = crate::parser::parse("missing < 1").unwrap();
+        if let AstKind::Binary(_, _, ref mut rhs) = non_plain_cmp_rhs.kind {
+            rhs.keep_array = true;
+        }
+        assert!(eval
+            .try_eval_bool(&non_plain_cmp_rhs, input, bound_frame)
+            .is_none());
+        let mut non_plain_fn_proc = crate::parser::parse(r#"$contains(s, "b")"#).unwrap();
+        if let AstKind::Function { ref mut proc, .. } = non_plain_fn_proc.kind {
+            proc.keep_array = true;
+        }
+        assert!(eval
+            .try_eval_bool(&non_plain_fn_proc, input, bound_frame)
+            .is_none());
+        let mut non_plain_fn_arg1 = crate::parser::parse(r#"$contains(s, "b")"#).unwrap();
+        if let AstKind::Function { ref mut args, .. } = non_plain_fn_arg1.kind {
+            args[1].keep_array = true;
+        }
+        assert!(eval
+            .try_eval_bool(&non_plain_fn_arg1, input, bound_frame)
+            .is_none());
+
+        for (src, f, expected) in [
+            ("true", bound_frame, Some(true)),
+            ("false", bound_frame, Some(false)),
+            ("(a = 2)", bound_frame, Some(true)),
+            ("(a = 2; b = 2)", bound_frame, None),
+            (r#"false and (1 + "x")"#, bound_frame, Some(false)),
+            ("true and (a = 2)", bound_frame, Some(true)),
+            ("true and (a = 3)", bound_frame, Some(false)),
+            (r#"true or (1 + "x")"#, bound_frame, Some(true)),
+            ("false or (a = 2)", bound_frame, Some(true)),
+            ("false or (a = 3)", bound_frame, Some(false)),
+            ("missing = 1", bound_frame, Some(false)),
+            ("missing != 1", bound_frame, Some(false)),
+            ("missing = a", bound_frame, Some(false)),
+            (r#"missing = (1 + "x")"#, bound_frame, None),
+            ("a = 2", bound_frame, Some(true)),
+            ("a = 3", bound_frame, Some(false)),
+            ("a != 2", bound_frame, Some(false)),
+            ("a != 3", bound_frame, Some(true)),
+            ("a = missing", bound_frame, Some(false)),
+            ("a = b", bound_frame, Some(true)),
+            ("a = c", bound_frame, Some(false)),
+            ("a != b", bound_frame, Some(false)),
+            ("a != c", bound_frame, Some(true)),
+            ("2 = a", bound_frame, Some(true)),
+            ("3 = a", bound_frame, Some(false)),
+            ("2 != a", bound_frame, Some(false)),
+            ("3 != a", bound_frame, Some(true)),
+            ("2 = missing", bound_frame, Some(false)),
+            ("missing < 5", bound_frame, Some(false)),
+            ("missing < a", bound_frame, Some(false)),
+            ("missing < flag", bound_frame, None),
+            ("a < missing", bound_frame, Some(false)),
+            ("s < missing", bound_frame, Some(false)),
+            ("flag < missing", bound_frame, None),
+            // Numeric field-to-field comparisons across <, =, >
+            ("a < c", bound_frame, Some(true)),
+            ("a < b", bound_frame, Some(false)),
+            ("c < a", bound_frame, Some(false)),
+            ("a <= c", bound_frame, Some(true)),
+            ("a <= b", bound_frame, Some(true)),
+            ("c <= a", bound_frame, Some(false)),
+            ("c > a", bound_frame, Some(true)),
+            ("a > b", bound_frame, Some(false)),
+            ("a > c", bound_frame, Some(false)),
+            ("c >= a", bound_frame, Some(true)),
+            ("a >= b", bound_frame, Some(true)),
+            ("a >= c", bound_frame, Some(false)),
+            // String field-to-field comparisons across <, =, >
+            ("s < s3", bound_frame, Some(true)),
+            ("s < s2", bound_frame, Some(false)),
+            ("s3 < s", bound_frame, Some(false)),
+            ("s <= s3", bound_frame, Some(true)),
+            ("s <= s2", bound_frame, Some(true)),
+            ("s3 <= s", bound_frame, Some(false)),
+            ("s3 > s", bound_frame, Some(true)),
+            ("s > s2", bound_frame, Some(false)),
+            ("s > s3", bound_frame, Some(false)),
+            ("s3 >= s", bound_frame, Some(true)),
+            ("s >= s2", bound_frame, Some(true)),
+            ("s >= s3", bound_frame, Some(false)),
+            ("a < s", bound_frame, None),
+            // $contains and $match
+            (r#"$contains(s, "et")"#, bound_frame, Some(true)),
+            (r#"$contains(s, "zz")"#, bound_frame, Some(false)),
+            (r#"$contains(missing, "et")"#, bound_frame, Some(false)),
+            (r#"$contains(a, "et")"#, bound_frame, None),
+            (r#"$contains(s, "et")"#, shadowed, None),
+            (r#"$contains(s, /^be/)"#, bound_frame, Some(true)),
+            (r#"$contains(s, /^zz/)"#, bound_frame, Some(false)),
+            (r#"$contains(missing, /^be/)"#, bound_frame, Some(false)),
+            (r#"$contains(a, /^be/)"#, bound_frame, None),
+            ("$contains(s, 1)", bound_frame, None),
+            (r#"$match(s, /^be/)"#, bound_frame, Some(true)),
+            (r#"$match(s, /^zz/)"#, bound_frame, Some(false)),
+            (r#"$match(missing, /^be/)"#, bound_frame, Some(false)),
+            (r#"$match(a, /^be/)"#, bound_frame, None),
+            (r#"$match(s, /^be/)"#, shadowed, None),
+            (r#"$match(s, "be")"#, bound_frame, None),
+            ("$count(s)", bound_frame, None),
+        ] {
+            let ast = crate::parser::parse(src).unwrap();
+            let actual = eval.try_eval_bool(&ast, input, f).map(|r| r.unwrap());
+            assert_eq!(actual, expected, "try_eval_bool for {src}");
+        }
+        // Zero-length regex error propagated through try_eval_bool (direct, And, Or)
+        for src in [
+            r#"$match(s, /b*/)"#,
+            r#"$match(s, /b*/) and true"#,
+            r#"$match(s, /b*/) or false"#,
+        ] {
+            let ast = crate::parser::parse(src).unwrap();
+            let res = eval.try_eval_bool(&ast, input, bound_frame).unwrap();
+            assert_eq!(res.unwrap_err().code(), "D1004", "for {src}");
+        }
+
+        // deep_clone_value preserves scalar pointer identity without reallocating
+        let mut owned = HashSet::new();
+        let n = Value::number(&arena, 42.0);
+        let s = Value::string(&arena, "hello");
+        assert!(std::ptr::eq(deep_clone_value(n, &arena, &mut owned), n));
+        assert!(std::ptr::eq(deep_clone_value(s, &arena, &mut owned), s));
+
+        // Direct Value::Range input in non-numeric filter predicate
+        let range_parsed = JsonAta::new("$r[$ > 2]", &arena).unwrap();
+        range_parsed.assign_var("r", Value::range(&arena, 1, 5));
+        assert_eq!(
+            range_parsed.evaluate(None, None).unwrap().serialize(false),
+            "[3,4,5]"
+        );
+
+        // Direct evaluate_filter on empty/undefined/non-matching inputs returns an empty sequence
+        let empty_arr = Value::array(&arena, ArrayFlags::empty());
+        let eq_pred = crate::parser::parse("a = 1").unwrap();
+        let true_pred = crate::parser::parse("true").unwrap();
+        let non_matching_obj = Value::from_json_str(&arena, r#"{"a":2}"#).unwrap();
+        for (pred, filter_input) in [
+            (&eq_pred, empty_arr as &Value<'_>),
+            (&true_pred, Value::undefined()),
+            (&eq_pred, non_matching_obj),
+        ] {
+            let empty_filter_res = eval
+                .evaluate_filter(pred, filter_input, &frame, false)
+                .unwrap();
+            assert!(
+                empty_filter_res.is_array()
+                    && empty_filter_res.is_empty()
+                    && empty_filter_res.has_flags(ArrayFlags::SEQUENCE)
+            );
+        }
+
+        // Step flattening when filter returns an empty sequence on empty array or missing field
+        for doc in [
+            r#"{"orders":[{"codes":[["A"]]},{"codes":[]}]}"#,
+            r#"{"orders":[{"codes":[["A"]]},{}]}"#,
+        ] {
+            assert_eq!(
+                JsonAta::new("orders.codes[0]", &arena)
+                    .unwrap()
+                    .evaluate(Some(doc), None)
+                    .unwrap()
+                    .serialize(false),
+                "\"A\"",
+                "for {doc}"
+            );
+        }
+
+        // max_depth limits must not be bypassed by fast paths
+        for (expr_src, doc, depth) in [
+            ("1 + (2 + (3 + 4))", "{}", 2),
+            ("**.a", r#"{"x":{"a":1}}"#, 1),
+            ("items[a = 1]", r#"{"items":[{"a":1}]}"#, 2),
+        ] {
+            let err = eval_timeboxed(&arena, expr_src, Some(doc), Some(depth), None).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "U1001",
+                "expected stack overflow for {expr_src}"
+            );
+        }
+        // Unwrapped multi-element array input for evaluate_step's plain Name fast path
+        let step_arr = Value::from_json_str(&arena, r#"[{"a":1},{"a":2}]"#).unwrap();
+        let step_ast = crate::parser::parse("a").unwrap();
+        let step_err = Evaluator::new(&arena, step_arr, Some(1), None)
+            .evaluate(&step_ast, step_arr, &frame)
+            .unwrap_err();
+        assert_eq!(step_err.code(), "U1001");
     }
 }

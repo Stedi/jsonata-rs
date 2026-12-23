@@ -1,0 +1,50 @@
+[
+    {
+        "comment": "filter returning empty sequence on empty array flattens sibling nested array",
+        "expr": "orders.codes[0]",
+        "data": {
+            "orders": [
+                {"codes": [["A"]]},
+                {"codes": []}
+            ]
+        },
+        "bindings": {},
+        "result": "A"
+    },
+    {
+        "comment": "filter returning empty sequence on missing field flattens sibling nested array",
+        "expr": "orders.codes[0]",
+        "data": {
+            "orders": [
+                {"codes": [["A"]]},
+                {}
+            ]
+        },
+        "bindings": {},
+        "result": "A"
+    },
+    {
+        "comment": "chained non-numeric filter returning empty sequence on non-matching array flattens sibling nested array",
+        "expr": "orders.codes[x = 1][0]",
+        "data": {
+            "orders": [
+                {"codes": [[{"x": 1}]]},
+                {"codes": [{"x": 2}]}
+            ]
+        },
+        "bindings": {},
+        "result": {"x": 1}
+    },
+    {
+        "comment": "chained non-numeric filter returning empty sequence on non-matching object flattens sibling nested array",
+        "expr": "orders.codes[x = 1][0]",
+        "data": {
+            "orders": [
+                {"codes": [[{"x": 1}]]},
+                {"codes": {"x": 2}}
+            ]
+        },
+        "bindings": {},
+        "result": {"x": 1}
+    }
+]

@@ -1,6 +1,6 @@
 use base64::Engine;
+use hashbrown::HashSet;
 use rand::RngExt;
-use std::collections::HashSet;
 use uuid::Uuid;
 
 use crate::datetime;
@@ -1393,17 +1393,28 @@ pub fn fn_distinct<'a>(
         return Ok(arr);
     }
 
-    let result = Value::array_with_capacity(context.arena, arr.len(), ArrayFlags::empty());
-    let mut set = HashSet::new();
-    for member in arr.members() {
-        if set.contains(member) {
-            continue;
+    let cap = arr.len().min(4096);
+    let mut out = BumpVec::with_capacity_in(cap, context.arena);
+    let mut set: HashSet<&'a Value<'a>> = HashSet::with_capacity(cap);
+    match arr {
+        Value::Array(items, _) => {
+            for &member in items.iter() {
+                if set.insert(member) {
+                    out.push(member);
+                }
+            }
         }
-        set.insert(member);
-        result.push(member);
+        Value::Range(_) => {
+            for member in arr.members() {
+                if set.insert(member) {
+                    out.push(member);
+                }
+            }
+        }
+        _ => unreachable!(),
     }
 
-    Ok(result)
+    Ok(Value::array_from(context.arena, out, ArrayFlags::empty()))
 }
 
 pub fn fn_join<'a>(
@@ -3125,5 +3136,57 @@ mod url_sift_clone_tests {
         ] {
             assert_eq!(eval(expr, None).serialize(false), expected, "{expr}");
         }
+    }
+
+    #[test]
+    fn distinct_preserves_order_for_arrays_ranges_objects_and_large_sets() {
+        for (expr, input, expected) in [
+            (
+                "$distinct($)",
+                r#"[3, 1, 2, 1, "a", true, "a", null, false, true, null, 3]"#,
+                r#"[3,1,2,"a",true,null,false]"#,
+            ),
+            ("$distinct([-0, 0, 1])", "{}", "[0,1]"),
+            ("$distinct([1..5])", "{}", "[1,2,3,4,5]"),
+            ("$distinct([1..1])", "{}", "[1]"),
+            (
+                "$distinct($)",
+                r#"[{"a":1,"b":[2,3]},{"b":[2,3],"a":1},{"a":1,"b":[3,2]}]"#,
+                r#"[{"a":1,"b":[2,3]},{"a":1,"b":[3,2]}]"#,
+            ),
+        ] {
+            let arena = Bump::new();
+            let parsed = JsonAta::new(expr, &arena).unwrap();
+            let out = parsed.evaluate(Some(input), None).unwrap();
+            assert_eq!(out.serialize(false), expected, "for {expr}");
+        }
+
+        // Direct Value::Range input (not expanded by array constructor)
+        {
+            let arena = Bump::new();
+            let parsed = JsonAta::new("$distinct($r)", &arena).unwrap();
+            parsed.assign_var("r", crate::Value::range(&arena, 1, 5));
+            let out = parsed.evaluate(None, None).unwrap();
+            assert_eq!(out.serialize(false), "[1,2,3,4,5]");
+        }
+
+        // > 4096 unique items with interleaved duplicates must preserve exact order
+        let unique_count = 5000usize;
+        let mut items = Vec::with_capacity(unique_count * 2);
+        for i in 0..unique_count {
+            items.push(format!("\"k{i}\""));
+        }
+        for i in (0..unique_count).step_by(2) {
+            items.push(format!("\"k{i}\""));
+        }
+        let input = format!("[{}]", items.join(","));
+        let arena = Bump::new();
+        let parsed = JsonAta::new("$distinct($)", &arena).unwrap();
+        let out = parsed.evaluate(Some(&input), None).unwrap();
+        assert_eq!(out.len(), unique_count);
+        assert_eq!(out.get_member(0).as_str(), "k0");
+        assert_eq!(out.get_member(4095).as_str(), "k4095");
+        assert_eq!(out.get_member(4096).as_str(), "k4096");
+        assert_eq!(out.get_member(4999).as_str(), "k4999");
     }
 }

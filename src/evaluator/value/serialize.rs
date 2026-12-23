@@ -113,6 +113,92 @@ pub struct Serializer<T: Formatter> {
     fail_on_invalid_numbers: bool,
 }
 
+#[inline]
+fn is_json_escape_special(b: u8) -> bool {
+    b < 0x20 || b == b'"' || b == b'\\' || b == 0xED
+}
+
+#[inline]
+fn chunk_has_json_escape_special(chunk: &[u8; 16]) -> bool {
+    let mut special = false;
+    for &b in chunk {
+        special |= is_json_escape_special(b);
+    }
+    special
+}
+
+#[inline]
+fn scan_json_escape_special(bytes: &[u8]) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        if chunk_has_json_escape_special(chunk) {
+            let offset = chunk.iter().position(|&b| is_json_escape_special(b))?;
+            return Some(chunk_idx * 16 + offset);
+        }
+    }
+    tail.iter()
+        .position(|&b| is_json_escape_special(b))
+        .map(|offset| chunks.len() * 16 + offset)
+}
+
+#[inline]
+fn write_u64_decimal(output: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut written = 0usize;
+    for slot in buf.iter_mut().rev() {
+        *slot = b'0' + (n % 10) as u8;
+        written += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Some(digits) = buf.get(buf.len() - written..) {
+        output.extend_from_slice(digits);
+    }
+}
+
+#[inline]
+fn try_write_fast_integer(output: &mut Vec<u8>, number: f64) -> bool {
+    let abs = number.abs();
+    if abs <= 9_007_199_254_740_991.0 {
+        if number.is_sign_negative() {
+            output.push(b'-');
+        }
+        write_u64_decimal(output, abs as u64);
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn try_write_fast_two_decimal(output: &mut Vec<u8>, number: f64) -> bool {
+    // Fast exact path for 1- or 2-decimal floats (e.g. `$round(x, 2)` currency/metrics).
+    // When `c = round(abs * 100)` is in `[1, 10^14)` and `c / 100.0 == abs`, the exact decimal
+    // has at most 14 significant digits and magnitude in `[0.01, 10^12)`, so `toPrecision(15)`
+    // and ECMAScript `Number::toString` produce that exact decimal with trailing zeros trimmed.
+    let abs = number.abs();
+    let scaled = (abs * 100.0).round();
+    if (1.0..1e14).contains(&scaled) && (scaled / 100.0) == abs {
+        if number.is_sign_negative() {
+            output.push(b'-');
+        }
+        let cents = scaled as u64;
+        let int_part = cents / 100;
+        let frac_part = (cents % 100) as u8;
+        write_u64_decimal(output, int_part);
+        output.push(b'.');
+        let tens = frac_part / 10;
+        let ones = frac_part % 10;
+        output.push(b'0' + tens);
+        if ones != 0 {
+            output.push(b'0' + ones);
+        }
+        return true;
+    }
+    false
+}
+
 impl<T: Formatter> Serializer<T> {
     pub fn new(formatter: T, fail_on_invalid_numbers: bool) -> Self {
         Serializer {
@@ -141,57 +227,46 @@ impl<T: Formatter> Serializer<T> {
     }
 
     #[inline(never)]
-    fn write_wtf8_complex(&mut self, bytes: &[u8], mut start: usize) {
-        if let Some(prefix) = bytes.get(..start) {
-            self.write(prefix);
-        }
-
-        let mut skip_until = start;
-        for (index, &ch) in bytes.iter().enumerate().skip(start) {
-            if index < skip_until {
-                continue;
-            }
+    fn write_wtf8_complex(&mut self, mut rest: &[u8], mut next_special: usize) {
+        while let Some((clean, after)) = rest.split_at_checked(next_special) {
+            self.write(clean);
+            let Some((&ch, tail)) = after.split_first() else {
+                break;
+            };
             if ch == 0xED {
-                if let Some(surrogate) = decode_surrogate_at(bytes, index) {
-                    if let Some(chunk) = bytes.get(start..index) {
-                        self.write(chunk);
-                    }
+                if let Some(surrogate) = decode_surrogate_at(after, 0) {
                     let _ = write!(self.output, "\\u{surrogate:04x}");
-                    skip_until = index + 3;
-                    start = skip_until;
-                    continue;
+                    rest = after.get(3..).unwrap_or(&[]);
+                } else {
+                    self.write_char(ch);
+                    rest = tail;
                 }
-            }
-            let escape = ESCAPED.get(usize::from(ch)).copied().unwrap_or(0);
-            if escape != 0 {
-                if let Some(chunk) = bytes.get(start..index) {
-                    self.write(chunk);
-                }
+            } else {
+                let escape = ESCAPED.get(usize::from(ch)).copied().unwrap_or(0);
                 self.write(&[b'\\', escape]);
                 if escape == b'u' {
                     let _ = write!(self.output, "{ch:04x}");
                 }
-                start = index + 1;
+                rest = tail;
+            }
+            match scan_json_escape_special(rest) {
+                Some(hit) => next_special = hit,
+                None => {
+                    self.write(rest);
+                    break;
+                }
             }
         }
-        if let Some(tail) = bytes.get(start..) {
-            self.write(tail);
-        }
-
         self.write_char(b'"');
     }
 
     #[inline]
     fn write_wtf8(&mut self, bytes: &[u8]) {
         self.write_char(b'"');
-
-        for (index, &ch) in bytes.iter().enumerate() {
-            if ESCAPED.get(usize::from(ch)).copied().unwrap_or(0) != 0 || ch == 0xED {
-                self.write_wtf8_complex(bytes, index);
-                return;
-            }
+        if let Some(hit) = scan_json_escape_special(bytes) {
+            self.write_wtf8_complex(bytes, hit);
+            return;
         }
-
         self.write(bytes);
         self.write_char(b'"');
     }
@@ -213,16 +288,20 @@ impl<T: Formatter> Serializer<T> {
             return;
         }
 
-        // Match jsonata-js:
-        //   !Number.isInteger(val) ? Number(val.toPrecision(15)) : val
-        // followed by ECMAScript Number::toString(x, 10).
-        let number = if number.fract() != 0.0 {
-            round_to_precision_15(number)
-        } else {
-            number
-        };
+        if number.fract() == 0.0 {
+            if !try_write_fast_integer(&mut self.output, number) {
+                write_ecmascript_number(&mut self.output, number);
+            }
+            return;
+        }
 
-        write_ecmascript_number(&mut self.output, number);
+        if !try_write_fast_two_decimal(&mut self.output, number) {
+            // Match jsonata-js:
+            //   !Number.isInteger(val) ? Number(val.toPrecision(15)) : val
+            // followed by ECMAScript Number::toString(x, 10).
+            let number = round_to_precision_15(number);
+            write_ecmascript_number(&mut self.output, number);
+        }
     }
 
     #[inline(always)]
@@ -596,5 +675,131 @@ mod tests {
             Serializer::new(DumpFormatter, true).serialize(obj_neg_inf),
             Err(crate::Error::D1001NumberOfOutRange(..))
         ));
+    }
+
+    #[test]
+    fn fast_number_and_simd_escape_match_reference() {
+        let mut samples: Vec<f64> = vec![
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.01,
+            -0.01,
+            0.1,
+            0.2,
+            0.3,
+            0.99,
+            1.05,
+            10.50,
+            999_999_999_999.99,
+            -999_999_999_999.99,
+            9_007_199_254_740_991.0,
+            -9_007_199_254_740_991.0,
+            1e12,
+            1e15,
+            1e21,
+            1e-7,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        for i in -5000..=5000 {
+            samples.push(f64::from(i) / 100.0);
+        }
+        for &n in &samples {
+            let mut fast = Serializer::new(DumpFormatter, false);
+            fast.write_number(n);
+            let mut slow = Vec::new();
+            if !n.is_finite() {
+                slow.extend_from_slice(b"null");
+            } else if n == 0.0 {
+                slow.push(b'0');
+            } else {
+                let r = if n.fract() != 0.0 {
+                    round_to_precision_15(n)
+                } else {
+                    n
+                };
+                write_ecmascript_number(&mut slow, r);
+            }
+            assert_eq!(fast.output, slow, "mismatch for {n:?}");
+        }
+
+        for special in [b'"', b'\\', b'\n', b'\t', 0x00, 0x1F, 0xED] {
+            for pos in 0..40 {
+                let mut data = vec![b'a'; 48];
+                data[pos] = special;
+                assert_eq!(
+                    scan_json_escape_special(&data),
+                    Some(pos),
+                    "special={special:#x} pos={pos}"
+                );
+            }
+        }
+        // Tail bytes after full 16-byte chunks
+        for pos in 32..37 {
+            let mut data = vec![b' '; 37];
+            data[pos] = b'"';
+            assert_eq!(scan_json_escape_special(&data), Some(pos));
+        }
+        // Two special bytes in the same 16-byte chunk (catches |= -> ^=)
+        let mut two_specials = vec![b'a'; 32];
+        two_specials[3] = b'"';
+        two_specials[7] = b'\\';
+        assert_eq!(scan_json_escape_special(&two_specials), Some(3));
+        // Clean strings containing space (0x20, boundary of < 0x20)
+        let clean = vec![b' '; 48];
+        assert_eq!(scan_json_escape_special(&clean), None);
+
+        // Direct boundary tests for fast integer and 2-decimal writers
+        for (n, expected) in [
+            (1.0, Some("1")),
+            (-42.0, Some("-42")),
+            (9_007_199_254_740_991.0, Some("9007199254740991")),
+            (-9_007_199_254_740_991.0, Some("-9007199254740991")),
+            (9_007_199_254_740_992.0, None),
+            (-9_007_199_254_740_992.0, None),
+        ] {
+            let mut out = Vec::new();
+            let hit = try_write_fast_integer(&mut out, n);
+            assert_eq!(hit, expected.is_some(), "fast int hit for {n}");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected.unwrap_or(""),
+                "fast int output for {n}"
+            );
+        }
+
+        for (n, expected) in [
+            (0.01, Some("0.01")),
+            (-0.01, Some("-0.01")),
+            (10.5, Some("10.5")),
+            (12.34, Some("12.34")),
+            (999_999_999_999.99, Some("999999999999.99")),
+            (0.001, None),
+            (0.123, None),
+            (1e12, None),
+            (f64::INFINITY, None),
+        ] {
+            let mut out = Vec::new();
+            let hit = try_write_fast_two_decimal(&mut out, n);
+            assert_eq!(hit, expected.is_some(), "fast 2-dec hit for {n}");
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                expected.unwrap_or(""),
+                "fast 2-dec output for {n}"
+            );
+        }
+
+        // Valid UTF-8 starting with 0xED (U+D000 = ED 80 80) followed by an escape and clean tail
+        assert_eq!(
+            serialize_wtf8_json("\u{D000}hello\"world\x01tail".as_bytes()),
+            "\"\u{D000}hello\\\"world\\u0001tail\""
+        );
+        // Lone UTF-16 surrogate in WTF-8 followed by another escape
+        assert_eq!(
+            serialize_wtf8_json(&[b'a', 0xED, 0xA0, 0x80, b'\\', b'z']),
+            "\"a\\ud800\\\\z\""
+        );
     }
 }
