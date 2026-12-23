@@ -53,5 +53,29 @@
         "data": [1, 2],
         "bindings": {},
         "result": "[1,2]"
+    },
+    {
+        "comment": "$$ returns the original array",
+        "expr": "$$",
+        "data": [1, 2],
+        "result": [1, 2]
+    },
+    {
+        "comment": "$$ preserves an empty array",
+        "expr": "$$",
+        "data": [],
+        "result": []
+    },
+    {
+        "comment": "Indexing and counting $$ use the original nested arrays",
+        "expr": "{'first': $$[0], 'count': $count($$)}",
+        "data": [[1, 2], [3, 4]],
+        "result": {"first": [1, 2], "count": 2}
+    },
+    {
+        "comment": "$$ stays at the root when a path changes the context",
+        "expr": "$[0].{'current': $, 'root': $$}",
+        "data": [{"id": 1}, {"id": 2}],
+        "result": {"current": {"id": 1}, "root": [{"id": 1}, {"id": 2}]}
     }
 ]
