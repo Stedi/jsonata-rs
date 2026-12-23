@@ -1,13 +1,19 @@
 use regress::Regex;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
+use std::sync::Arc;
 
-#[derive(Debug, Clone)]
-pub struct RegexLiteral {
+#[derive(Debug)]
+struct RegexLiteralInner {
     regex: Regex,
     pattern: String, // Store the original pattern string for comparisons
     case_insensitive: bool,
     multi_line: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegexLiteral {
+    inner: Arc<RegexLiteralInner>,
 }
 
 impl RegexLiteral {
@@ -27,26 +33,28 @@ impl RegexLiteral {
         }
         let regex = Regex::with_flags(pattern, flags.as_str())?;
         Ok(Self {
-            regex,
-            pattern: pattern.to_string(),
-            case_insensitive,
-            multi_line,
+            inner: Arc::new(RegexLiteralInner {
+                regex,
+                pattern: pattern.to_string(),
+                case_insensitive,
+                multi_line,
+            }),
         })
     }
 
     /// Check if the regex pattern matches a given text.
     pub fn is_match(&self, text: &str) -> bool {
-        self.regex.find(text).is_some()
+        self.inner.regex.find(text).is_some()
     }
 
     /// Retrieve the original pattern string for display purposes.
     pub fn as_pattern(&self) -> &str {
-        &self.pattern
+        &self.inner.pattern
     }
 
     /// Get a reference to the inner `regress::Regex`.
     pub fn get_regex(&self) -> &Regex {
-        &self.regex
+        &self.inner.regex
     }
 }
 
@@ -54,15 +62,16 @@ impl Deref for RegexLiteral {
     type Target = Regex;
 
     fn deref(&self) -> &Self::Target {
-        &self.regex
+        &self.inner.regex
     }
 }
 
 impl PartialEq for RegexLiteral {
     fn eq(&self, other: &Self) -> bool {
-        self.pattern == other.pattern
-            && self.case_insensitive == other.case_insensitive
-            && self.multi_line == other.multi_line
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.pattern == other.inner.pattern
+                && self.inner.case_insensitive == other.inner.case_insensitive
+                && self.inner.multi_line == other.inner.multi_line)
     }
 }
 
@@ -70,9 +79,9 @@ impl Eq for RegexLiteral {}
 
 impl Hash for RegexLiteral {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.pattern.hash(state);
-        self.case_insensitive.hash(state);
-        self.multi_line.hash(state);
+        self.inner.pattern.hash(state);
+        self.inner.case_insensitive.hash(state);
+        self.inner.multi_line.hash(state);
     }
 }
 
