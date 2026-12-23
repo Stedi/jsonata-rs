@@ -358,7 +358,7 @@ impl<T: Formatter> Serializer<T> {
                 self.formatter.indent();
                 self.formatter.new_line(&mut self.output);
                 self.write_number(start as f64);
-                for n in (start + 1)..=end {
+                for n in (start..=end).skip(1) {
                     self.write_char(b',');
                     self.formatter.new_line(&mut self.output);
                     self.write_number(n as f64);
@@ -910,6 +910,24 @@ mod tests {
         assert_eq!(
             serialize_wtf8_json(&[b'a', 0xED, 0xA0, 0x80, b'\\', b'z']),
             "\"a\\ud800\\\\z\""
+        );
+    }
+
+    #[test]
+    fn range_serialization_handles_isize_max_singleton_without_overflow() {
+        let arena = Bump::new();
+
+        let max_str = Value::number(&arena, isize::MAX as f64).serialize(false);
+        let singleton = Value::range(&arena, isize::MAX, isize::MAX);
+        assert_eq!(singleton.serialize(false), format!("[{max_str}]"));
+        assert_eq!(singleton.serialize(true), format!("[\n  {max_str}\n]"));
+
+        let tail_range = Value::range(&arena, isize::MAX - 2, isize::MAX);
+        let n0 = Value::number(&arena, (isize::MAX - 2) as f64).serialize(false);
+        let n1 = Value::number(&arena, (isize::MAX - 1) as f64).serialize(false);
+        assert_eq!(
+            tail_range.serialize(false),
+            format!("[{n0},{n1},{max_str}]")
         );
     }
 
