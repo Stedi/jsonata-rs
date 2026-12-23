@@ -24,40 +24,46 @@ Read the [complete documentation](https://docs.jsonata.org/overview.html).
 
 ## Getting started
 
-The API is not ergonomic (yet), as you must provide a [`bumpalo`](https://github.com/fitzgen/bumpalo) arena.
-
-First, add the following to your `Cargo.toml`:
+Add `jsonata-rs` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
 jsonata-rs = "0"
-bumpalo = "3.9.1"
 ```
 
-Then you can evaluate an expression with JSON input like this:
+### One-shot evaluation
+
+Compile an `Expression` once and evaluate it against JSON strings (an `Expression` is `Send + Sync` and can be shared across threads):
 
 ```rust
-use bumpalo::Bump;
-use jsonata_rs::JsonAta;
+use jsonata_rs::Expression;
 
-// Create an arena for allocating values
-let arena = Bump::new();
+let input = r#"{ "name": "world" }"#;
+let expr = Expression::parse(r#""Hello, " & name & "!""#).unwrap();
 
-// Provide some JSON input. This could be read from a file or come from the network.
-let input = r#"{ "name": "world" }";
+// Returns `Ok(None)` when the expression evaluates to JSONata `undefined`.
+let result = expr.evaluate_json(input).unwrap();
+assert_eq!(result.as_deref(), Some(r#""Hello, world!""#));
+```
 
-// The JSONata expression to evaluate
-let expr = r#""Hello, " & name & "!"";
+### Reusable context, bindings, and custom functions
 
-// Parse the expression
-let jsonata = JsonAta::new(expr, &arena).unwrap();
+Use `Context` to reuse internal arena storage across evaluations, bind variables, set recursion/time limits, register custom Rust functions, and inspect structured `ValueRef` results without re-parsing JSON:
 
-// Evaluate the expression against the input. The second parameter should
-// contain any binding variables you want to be available during evaluations.
-let result = jsonata.evaluate(Some(input), None).unwrap();
+```rust
+use jsonata_rs::{Context, Expression};
 
-// Serialize the result into JSON
-println!("{}", result.serialize(false));
+let expr = Expression::parse("$scale(value) + $bonus").unwrap();
+let factor = 2.0;
+let mut ctx = Context::new();
+ctx.bind("bonus", 5)
+    .register_function("scale", 1, move |ctx, args| {
+        let n = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+        Ok(ctx.number(n * factor))
+    });
+
+let result = ctx.evaluate_json(&expr, r#"{ "value": 7 }"#).unwrap();
+assert_eq!(result.as_f64(), Some(19.0));
 ```
 
 To install the CLI, enable the optional `cli` feature.
@@ -130,11 +136,9 @@ The library pass compiles unit tests and an in-process fail-fast fixture runner 
 
 There are several issues to be resolved:
 
-- There are obviously still a bunch of missing features. We're aiming for feature parity with the reference implementation wherever feasible.
-- The API has not had any real thought put into it yet.
-- This implementation attempts structural sharing of the input and output values with minimal heap allocations. This was a lot of effort working out the lifetimes that may not be worth it. We may consider removing Bumpalo in the future.
-- We have made a couple of optimization passes, but there are still lots of opportunities for improvement.
-- The code is spaghetti in some places and could be more Rust-idiomatic.
+- There are still a few missing features. We're aiming for feature parity with the reference implementation wherever feasible.
+- We have made a couple of optimization passes, but there are still opportunities for improvement.
+- The internal evaluator code could be more Rust-idiomatic in some places.
 
 ### Goals
 

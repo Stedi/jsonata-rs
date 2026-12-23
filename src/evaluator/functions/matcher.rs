@@ -514,25 +514,19 @@ fn evaluate_replacement_string<'b>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Error, Expression};
 
     fn eval(expr: &str) -> String {
-        let arena = Bump::new();
-        let compiled = JsonAta::new(expr, &arena).unwrap();
-        let value = compiled.evaluate(None, None).unwrap();
-        if value.is_undefined() {
-            "undefined".to_string()
-        } else {
-            value.serialize(false)
-        }
+        let compiled = Expression::parse(expr).unwrap();
+        compiled
+            .evaluate_empty()
+            .unwrap()
+            .unwrap_or_else(|| "undefined".to_string())
     }
 
     fn eval_err(expr: &str) -> Error {
-        let arena = Bump::new();
-        let compiled = JsonAta::new(expr, &arena).unwrap();
-        compiled.evaluate(None, None).unwrap_err()
+        let compiled = Expression::parse(expr).unwrap();
+        compiled.evaluate_empty().unwrap_err()
     }
 
     #[test]
@@ -670,16 +664,23 @@ mod tests {
     #[test]
     fn regex_next_continuations_share_input_and_regex_storage() {
         use super::{RegexLiteral, Value};
+        use crate::evaluator::frame::Frame;
+        use crate::evaluator::Evaluator;
+        use crate::Arena;
 
         thread_local! {
             static CAPTURED: std::cell::RefCell<Vec<(usize, usize, usize)>> =
                 const { std::cell::RefCell::new(Vec::new()) };
         }
 
-        let arena = Bump::new();
+        let arena = Arena::new();
 
-        let expr = JsonAta::new("($m1 := /a/('abaca'); [$m1, $m1.next()])", &arena).unwrap();
-        let out = expr.evaluate(None, None).unwrap();
+        let ast = crate::parser::parse("($m1 := /a/('abaca'); [$m1, $m1.next()])").unwrap();
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+        let frame = Frame::new_in(&arena);
+        let out = evaluator
+            .evaluate(&ast, Value::undefined(), &frame)
+            .unwrap();
         let matches: Vec<&Value<'_>> = out.members().collect();
         let (
             Value::RegexNext {
@@ -706,28 +707,35 @@ mod tests {
             Value::String(s) => s.as_str().expect("valid utf-8").as_ptr() as usize,
             _ => unreachable!(),
         };
-        let rep = JsonAta::new("$replace($s, /a/, $inspect)", &arena).unwrap();
-        rep.assign_var("s", input_val);
-        rep.register_function("inspect", 1, |ctx, args| {
-            let next = args[0].get_entry("next");
-            if let Value::RegexNext {
-                regex,
-                text,
-                offset,
-            } = next
-            {
-                CAPTURED.with(|c| {
-                    c.borrow_mut().push((
-                        (*regex as *const RegexLiteral) as usize,
-                        text.as_ptr() as usize,
-                        *offset,
-                    ));
-                });
-            }
-            Ok(Value::string(ctx.arena, "X"))
-        });
+        let rep_ast = crate::parser::parse("$replace($s, /a/, $inspect)").unwrap();
+        let rep_frame = Frame::new_in(&arena);
+        rep_frame.bind("s", input_val);
+        rep_frame.bind(
+            "inspect",
+            Value::nativefn_static(&arena, "inspect", 1, |ctx, args| {
+                let next = args[0].get_entry("next");
+                if let Value::RegexNext {
+                    regex,
+                    text,
+                    offset,
+                } = *next
+                {
+                    CAPTURED.with(|c| {
+                        c.borrow_mut().push((
+                            (regex as *const RegexLiteral) as usize,
+                            text.as_ptr() as usize,
+                            offset,
+                        ));
+                    });
+                }
+                Ok(Value::string(ctx.arena, "X"))
+            }),
+        );
         assert_eq!(
-            rep.evaluate(None, None).unwrap().serialize(false),
+            evaluator
+                .evaluate(&rep_ast, Value::undefined(), &rep_frame)
+                .unwrap()
+                .serialize(false),
             r#""XbXcX""#
         );
 

@@ -666,13 +666,10 @@ pub fn fn_parse_integer<'a>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Context, Error, Expression};
 
     #[test]
     fn format_integer_rejects_non_finite_numbers() {
-        let arena = Bump::new();
         for expr in [
             r#"$formatInteger(1 / 0, "1")"#,
             r#"$formatInteger(-1 / 0, "1")"#,
@@ -683,8 +680,10 @@ mod tests {
             r#"$formatInteger(0 / 0, "W")"#,
             r#"$formatInteger(1 / 0, "I")"#,
         ] {
-            let parsed = JsonAta::new(expr, &arena).unwrap();
-            let err = parsed.evaluate(None, None).unwrap_err();
+            let err = Expression::parse(expr)
+                .unwrap()
+                .evaluate_empty()
+                .unwrap_err();
             assert!(
                 matches!(err, Error::D1001NumberOfOutRange(..)),
                 "expected D1001 for `{expr}`, got {err:?}"
@@ -694,11 +693,12 @@ mod tests {
 
     #[test]
     fn parse_integer_rejects_non_finite_overflow() {
-        let arena = Bump::new();
         let huge = "9".repeat(400);
         let expr = format!(r#"$parseInteger("{huge}", "1")"#);
-        let parsed = JsonAta::new(&expr, &arena).unwrap();
-        let err = parsed.evaluate(None, None).unwrap_err();
+        let err = Expression::parse(&expr)
+            .unwrap()
+            .evaluate_empty()
+            .unwrap_err();
         assert!(
             matches!(err, Error::D1001NumberOfOutRange(..)),
             "expected D1001 for overflow in $parseInteger, got {err:?}"
@@ -707,10 +707,14 @@ mod tests {
 
     #[test]
     fn format_integer_grouping_ordinals_and_roman_limit() {
-        let arena = Bump::new();
-        let eval_str = |expr: &str| {
-            let parsed = JsonAta::new(expr, &arena).unwrap();
-            parsed.evaluate(None, None).unwrap().as_str().into_owned()
+        let mut ctx = Context::new();
+        let mut eval_str = |expr: &str| {
+            let parsed = Expression::parse(expr).unwrap();
+            ctx.evaluate_empty(&parsed)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
         };
 
         assert_eq!(
@@ -741,10 +745,10 @@ mod tests {
 
     #[test]
     fn parse_integer_roman_negative_and_non_ascii_digits() {
-        let arena = Bump::new();
-        let eval_num = |expr: &str| {
-            let parsed = JsonAta::new(expr, &arena).unwrap();
-            parsed.evaluate(None, None).unwrap().as_f64()
+        let mut ctx = Context::new();
+        let mut eval_num = |expr: &str| {
+            let parsed = Expression::parse(expr).unwrap();
+            ctx.evaluate_empty(&parsed).unwrap().as_f64().unwrap()
         };
 
         assert_eq!(eval_num(r#"$parseInteger("MDCLXVI", "I")"#), 1666.0);

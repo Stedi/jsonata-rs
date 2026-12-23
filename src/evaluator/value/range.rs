@@ -8,7 +8,7 @@ use bumpalo::Bump;
 use super::Value;
 
 #[derive(Debug, Clone)]
-pub struct Range<'a> {
+pub(crate) struct Range<'a> {
     arena: &'a Bump,
     start: isize,
     end: isize,

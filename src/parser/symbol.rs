@@ -310,24 +310,24 @@ impl Symbol for Token {
                     parser.expect(TokenKind::LeftBrace)?;
                     let body = Box::new(parser.expression(0)?);
                     func = Ast::new(
-                        AstKind::Lambda {
+                        AstKind::Lambda(Box::new(LambdaAst {
                             name,
                             args,
                             body,
                             signature,
                             thunk: false,
-                        },
+                        })),
                         self.char_index,
                     );
                     parser.expect(TokenKind::RightBrace)?;
                 } else {
                     func = Ast::new(
-                        AstKind::Function {
+                        AstKind::Function(Box::new(FunctionAst {
                             name,
                             proc: Box::new(left),
                             args,
                             is_partial,
-                        },
+                        })),
                         self.char_index,
                     );
                 }
@@ -491,7 +491,7 @@ fn invalid_param_token(kind: &AstKind) -> String {
         AstKind::Unary(UnaryOp::ObjectConstructor(_)) | AstKind::GroupBy(..) => "{".to_string(),
         AstKind::Binary(op, ..) => op.to_string(),
         AstKind::OrderBy(..) => "^".to_string(),
-        AstKind::Block(..) | AstKind::Function { .. } | AstKind::Lambda { .. } => "(".to_string(),
+        AstKind::Block(..) | AstKind::Function(..) | AstKind::Lambda(..) => "(".to_string(),
         AstKind::Wildcard => "*".to_string(),
         AstKind::Descendent => "**".to_string(),
         AstKind::Parent(_) => "%".to_string(),
@@ -527,10 +527,8 @@ fn parse_object(parser: &mut Parser) -> Result<Object> {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
     use super::{AstKind, BinaryOp};
-    use crate::{Error, Expression, JsonAta};
+    use crate::{Error, Expression};
 
     #[test]
     fn unterminated_template_reports_expected_closing_delimiter() {
@@ -646,10 +644,9 @@ mod tests {
         ];
 
         for (expr, expected) in cases {
-            let arena = Bump::new();
-            let compiled = JsonAta::new(expr, &arena).unwrap();
-            let result = compiled.evaluate(Some(data), None).unwrap();
-            assert_eq!(result.serialize(false), expected, "expr: `{expr}`");
+            let compiled = Expression::parse(expr).unwrap();
+            let result = compiled.evaluate_json(data).unwrap();
+            assert_eq!(result.as_deref(), Some(expected), "expr: `{expr}`");
         }
     }
 }

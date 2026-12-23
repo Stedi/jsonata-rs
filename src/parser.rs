@@ -301,19 +301,17 @@ mod tests {
 
     #[test]
     fn display_binary_op_and_token_kind_errors() {
-        let arena = bumpalo::Bump::new();
-
         // Display for BinaryOp via T2001 / T2010
-        let err = crate::JsonAta::new(r#""a" + 1"#, &arena)
+        let err = crate::Expression::parse(r#""a" + 1"#)
             .unwrap()
-            .evaluate(None, None)
+            .evaluate_empty()
             .unwrap_err();
         assert!(matches!(&err, Error::T2001LeftSideNotNumber(_, op) if op == "+"));
         assert!(err.to_string().contains('+'), "unexpected error: {err}");
 
-        let err = crate::JsonAta::new("true < false", &arena)
+        let err = crate::Expression::parse("true < false")
             .unwrap()
-            .evaluate(None, None)
+            .evaluate_empty()
             .unwrap_err();
         assert!(matches!(&err, Error::T2010BinaryOpTypes(_, op) if op == "<"));
         assert!(err.to_string().contains('<'), "unexpected error: {err}");

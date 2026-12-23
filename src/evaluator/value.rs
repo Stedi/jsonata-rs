@@ -1,15 +1,14 @@
 use std::borrow::Cow;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
-use bumpalo::boxed::Box;
-use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
 use super::frame::Frame;
-use super::functions::FunctionContext;
+use super::functions::{BuiltinFn, UserFn};
 use crate::parser::ast::{Ast, AstKind, RegexLiteral};
-use crate::{Error, Result, Wtf8Slice, Wtf8String};
+use crate::wtf8::{Wtf8Slice, Wtf8String};
+use crate::{Arena, Error, Result};
 
 pub mod impls;
 pub mod iterator;
@@ -20,12 +19,19 @@ pub mod serialize;
 
 use self::range::Range;
 use self::serialize::{DumpFormatter, PrettyFormatter, Serializer};
-pub use iterator::MemberIterator;
-pub use object::{ObjectIter, ObjectKeys, ObjectMap, ObjectValues};
+pub(crate) use iterator::MemberIterator;
+pub use iterator::{ValueEntries, ValueMembers};
+pub(crate) use object::{ObjectIter, ObjectMap};
+
+#[derive(Clone, Copy)]
+pub(crate) enum NativeFunc<'a> {
+    Builtin(BuiltinFn<'a>),
+    User(&'a UserFn),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(transparent)]
-pub struct ArrayFlags(u8);
+pub(crate) struct ArrayFlags(u8);
 
 impl ArrayFlags {
     pub const SEQUENCE: Self = Self(0b0000_0001);
@@ -38,6 +44,7 @@ impl ArrayFlags {
         Self(0)
     }
 
+    #[cfg(test)]
     pub const fn bits(self) -> u8 {
         self.0
     }
@@ -116,32 +123,32 @@ static SMALL_INTS: SyncSmallInts = {
 /// cloning any part of the input that should be kept in the output, avoiding heap allocations for
 /// every Value, and allowing structural sharing.
 ///
-/// Values are all allocated in a Bump arena, making them contiguous in memory and further avoiding
-/// heap allocations for every one.
-pub enum Value<'a> {
+/// Values use the bump allocator in [`Arena`]. Callable values borrow their
+/// syntax trees and compiled regexes so resetting or dropping the arena releases them.
+pub(crate) enum Value<'a> {
     Undefined,
     Null,
     Number(f64),
     Bool(bool),
     String(Wtf8String<'a>),
-    Regex(std::boxed::Box<RegexLiteral>),
+    Regex(&'a RegexLiteral),
     Array(BumpVec<'a, &'a Value<'a>>, ArrayFlags),
     Object(ObjectMap<'a>),
     Range(Range<'a>),
     Lambda {
-        ast: Box<'a, Ast>,
+        ast: &'a Ast,
         input: &'a Value<'a>,
         frame: Frame<'a>,
     },
     NativeFn {
         name: &'a str,
         arity: usize,
-        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
+        func: NativeFunc<'a>,
     },
     Transformer {
-        pattern: std::boxed::Box<Ast>,
-        update: std::boxed::Box<Ast>,
-        delete: Option<std::boxed::Box<Ast>>,
+        pattern: &'a Ast,
+        update: &'a Ast,
+        delete: Option<&'a Ast>,
     },
     RegexNext {
         regex: &'a RegexLiteral,
@@ -196,16 +203,6 @@ impl<'a> Value<'a> {
         }
         arena.alloc(Value::Number(n))
     }
-
-    pub fn number_from_u128(arena: &'a Bump, value: u128) -> Result<&'a mut Value<'a>> {
-        let value_f64 = value as f64;
-        if value_f64 as u128 != value {
-            // number is too large to retain precision
-            return Err(Error::d1001(value_f64));
-        };
-        Ok(arena.alloc(Value::Number(value_f64)))
-    }
-
     pub fn string(arena: &'a Bump, value: &str) -> &'a mut Value<'a> {
         arena.alloc(Value::String(Wtf8String::from_str_in(value, arena)))
     }
@@ -245,10 +242,7 @@ impl<'a> Value<'a> {
     pub fn object_from(map: &ObjectMap<'a>, arena: &'a Bump) -> &'a mut Value<'a> {
         let result = Value::object_with_capacity(arena, map.len());
         if let Value::Object(o) = result {
-            o.extend(
-                map.iter()
-                    .map(|(k, v)| (BumpString::from_str_in(k.as_str(), arena), *v)),
-            );
+            o.extend(map.iter().map(|(k, &v)| (k, v)));
         }
         result
     }
@@ -263,28 +257,15 @@ impl<'a> Value<'a> {
     }
 
     pub fn lambda(
-        arena: &'a Bump,
+        arena: &'a Arena,
         node: &Ast,
         input: &'a Value<'a>,
         frame: Frame<'a>,
     ) -> &'a mut Value<'a> {
         arena.alloc(Value::Lambda {
-            ast: Box::new_in(node.clone(), arena),
+            ast: arena.store_ast(node),
             input,
             frame,
-        })
-    }
-
-    pub fn nativefn(
-        arena: &'a Bump,
-        name: &str,
-        arity: usize,
-        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
-    ) -> &'a mut Value<'a> {
-        arena.alloc(Value::NativeFn {
-            name: arena.alloc_str(name),
-            arity,
-            func,
         })
     }
 
@@ -292,21 +273,38 @@ impl<'a> Value<'a> {
         arena: &'a Bump,
         name: &'static str,
         arity: usize,
-        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
+        func: BuiltinFn<'a>,
     ) -> &'a mut Value<'a> {
-        arena.alloc(Value::NativeFn { name, arity, func })
+        arena.alloc(Value::NativeFn {
+            name,
+            arity,
+            func: NativeFunc::Builtin(func),
+        })
+    }
+
+    pub(crate) fn nativefn_user(
+        arena: &'a Bump,
+        name: &str,
+        arity: usize,
+        func: &'a UserFn,
+    ) -> &'a mut Value<'a> {
+        arena.alloc(Value::NativeFn {
+            name: arena.alloc_str(name),
+            arity,
+            func: NativeFunc::User(func),
+        })
     }
 
     pub fn transformer(
-        arena: &'a Bump,
-        pattern: &std::boxed::Box<Ast>,
-        update: &std::boxed::Box<Ast>,
-        delete: &Option<std::boxed::Box<Ast>>,
+        arena: &'a Arena,
+        pattern: &Ast,
+        update: &Ast,
+        delete: Option<&Ast>,
     ) -> &'a mut Value<'a> {
         arena.alloc(Value::Transformer {
-            pattern: pattern.clone(),
-            update: update.clone(),
-            delete: delete.clone(),
+            pattern: arena.store_ast(pattern),
+            update: arena.store_ast(update),
+            delete: delete.map(|node| arena.store_ast(node)),
         })
     }
 
@@ -315,7 +313,7 @@ impl<'a> Value<'a> {
     }
 
     pub fn range_from(arena: &'a Bump, range: &'a Range) -> &'a mut Value<'a> {
-        arena.alloc(Value::Range(range.clone()))
+        Value::range(arena, range.start(), range.end())
     }
 
     pub fn is_undefined(&self) -> bool {
@@ -364,20 +362,6 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn is_array_of_strings(&self) -> bool {
-        match self {
-            Value::Array(ref a, _) => {
-                for member in a.iter() {
-                    if !member.is_string() {
-                        return false;
-                    }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn is_valid_number(&self) -> Result<bool> {
         match self {
             Value::Number(n) => {
@@ -391,10 +375,6 @@ impl<'a> Value<'a> {
             }
             _ => Ok(false),
         }
-    }
-
-    pub fn is_nan(&self) -> bool {
-        matches!(*self, Value::Number(n) if n.is_nan())
     }
 
     pub fn is_finite(&self) -> bool {
@@ -513,9 +493,9 @@ impl<'a> Value<'a> {
 
     pub fn arity(&self) -> usize {
         match *self {
-            Value::Lambda { ref ast, .. } => {
-                if let AstKind::Lambda { ref args, .. } = ast.kind {
-                    args.len()
+            Value::Lambda { ast, .. } => {
+                if let AstKind::Lambda(ref lambda) = ast.kind {
+                    lambda.args.len()
                 } else {
                     panic!("Not a lambda function")
                 }
@@ -537,22 +517,6 @@ impl<'a> Value<'a> {
     pub fn as_f64(&self) -> f64 {
         match *self {
             Value::Number(n) => n,
-            _ => panic!("Not a number"),
-        }
-    }
-
-    // TODO(math): Completely unchecked, audit usage
-    pub fn as_usize(&self) -> usize {
-        match *self {
-            Value::Number(n) => n as usize,
-            _ => panic!("Not a number"),
-        }
-    }
-
-    // TODO(math): Completely unchecked, audit usage
-    pub fn as_isize(&self) -> isize {
-        match *self {
-            Value::Number(n) => n as isize,
             _ => panic!("Not a number"),
         }
     }
@@ -590,13 +554,6 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn remove_entry(&mut self, key: &str) {
-        match *self {
-            Value::Object(ref mut map) => map.remove(key),
-            _ => panic!("Not an object"),
-        };
-    }
-
     pub fn push(&mut self, value: &'a Value<'a>) {
         match *self {
             Value::Array(ref mut array, _) => array.push(value),
@@ -607,7 +564,8 @@ impl<'a> Value<'a> {
     pub fn insert(&mut self, key: &str, value: &'a Value<'a>) {
         match *self {
             Value::Object(ref mut map) => {
-                map.insert(BumpString::from_str_in(key, map.allocator()), value);
+                let key = map.allocator().alloc_str(key);
+                map.insert(key, value);
             }
             _ => panic!("Not an object"),
         }
@@ -689,18 +647,30 @@ impl<'a> Value<'a> {
             Self::Null => Value::null(arena),
             Self::Number(n) => Value::number(arena, *n),
             Self::Bool(b) => arena.alloc(Value::Bool(*b)),
-            Self::String(s) => arena.alloc(Value::String(s.clone())),
-            Self::Array(a, f) => Value::array_from(arena, a.clone(), *f),
+            Self::String(s) => Value::string_wtf8(arena, s.as_wtf8()),
+            Self::Array(_, flags) => self.clone_array_with_flags(arena, *flags),
             Self::Object(o) => Value::object_from(o, arena),
-            Self::Lambda { ast, input, frame } => Value::lambda(arena, ast, input, *frame),
-            Self::NativeFn { name, arity, func } => Value::nativefn(arena, name, *arity, *func),
+            Self::Lambda { ast, input, frame } => arena.alloc(Value::Lambda {
+                ast,
+                input,
+                frame: *frame,
+            }),
+            Self::NativeFn { name, arity, func } => arena.alloc(Value::NativeFn {
+                name: arena.alloc_str(name),
+                arity: *arity,
+                func: *func,
+            }),
             Self::Transformer {
                 pattern,
                 update,
                 delete,
-            } => Value::transformer(arena, pattern, update, delete),
+            } => arena.alloc(Value::Transformer {
+                pattern,
+                update,
+                delete: *delete,
+            }),
             Self::Range(range) => Value::range_from(arena, range),
-            Self::Regex(regex) => arena.alloc(Value::Regex(regex.clone())),
+            Self::Regex(regex) => arena.alloc(Value::Regex(regex)),
             Self::RegexNext {
                 regex,
                 text,
@@ -715,7 +685,13 @@ impl<'a> Value<'a> {
 
     pub fn clone_array_with_flags(&self, arena: &'a Bump, flags: ArrayFlags) -> &'a mut Value<'a> {
         match *self {
-            Value::Array(ref array, _) => arena.alloc(Value::Array(array.clone(), flags)),
+            // The source may be a persistent binding. Keep temporary copies
+            // in the evaluation arena so reset reclaims their backing storage.
+            Value::Array(ref array, _) => Value::array_from(
+                arena,
+                BumpVec::from_iter_in(array.iter().copied(), arena),
+                flags,
+            ),
             _ => panic!("Not an array"),
         }
     }
@@ -727,6 +703,18 @@ impl<'a> Value<'a> {
         } else {
             let serializer = Serializer::new(DumpFormatter, false);
             serializer.serialize(self).expect("Shouldn't fail")
+        }
+    }
+
+    pub(crate) fn serialize_to_writer<W: std::io::Write>(
+        &'a self,
+        writer: &mut W,
+        pretty: bool,
+    ) -> std::io::Result<()> {
+        if pretty {
+            Serializer::new(PrettyFormatter::default(), false).serialize_to_writer(self, writer)
+        } else {
+            Serializer::new(DumpFormatter, false).serialize_to_writer(self, writer)
         }
     }
 
@@ -744,6 +732,283 @@ impl<'a> Value<'a> {
             let const_ptr = self as *const Value<'a>;
             let mut_ptr = const_ptr as *mut Value<'a>;
             &mut *mut_ptr
+        }
+    }
+}
+
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+
+/// Structured view of a [`ValueRef`] for exhaustive pattern matching.
+#[derive(Debug)]
+pub enum ValueKind<'a> {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(Wtf8Slice<'a>),
+    Array(ValueMembers<'a>),
+    Object(ValueEntries<'a>),
+    Function,
+}
+
+/// Read-only view of a JSONata value tied to an evaluation [`Context`](crate::Context).
+///
+/// Equality follows JSONata semantics. For example, lambdas and NaN compare
+/// unequal even to themselves, so this type implements only [`PartialEq`].
+#[derive(Clone, Copy)]
+pub struct ValueRef<'a>(pub(crate) &'a Value<'a>);
+
+impl<'a> ValueRef<'a> {
+    /// Returns a structured [`ValueKind`] view of this value for exhaustive pattern matching.
+    #[must_use]
+    pub fn kind(self) -> ValueKind<'a> {
+        match self.0 {
+            Value::Undefined => ValueKind::Undefined,
+            Value::Null => ValueKind::Null,
+            Value::Bool(b) => ValueKind::Bool(*b),
+            Value::Number(n) => ValueKind::Number(*n),
+            Value::String(s) => ValueKind::String(s.as_wtf8()),
+            Value::Array(..) | Value::Range(..) => ValueKind::Array(self.members()),
+            Value::Object(..) => ValueKind::Object(self.entries()),
+            Value::Lambda { .. }
+            | Value::NativeFn { .. }
+            | Value::Transformer { .. }
+            | Value::Regex(..)
+            | Value::RegexNext { .. } => ValueKind::Function,
+        }
+    }
+
+    /// Returns `true` if this value is JSONata `undefined`.
+    #[must_use]
+    pub fn is_undefined(self) -> bool {
+        self.0.is_undefined()
+    }
+
+    /// Returns `true` if this value is JSON `null`.
+    #[must_use]
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Returns `true` if this value is a boolean.
+    #[must_use]
+    pub fn is_bool(self) -> bool {
+        self.0.is_bool()
+    }
+
+    /// Returns `true` if this value is a number.
+    #[must_use]
+    pub fn is_number(self) -> bool {
+        self.0.is_number()
+    }
+
+    /// Returns `true` if this value is a finite number with no fractional part.
+    #[must_use]
+    pub fn is_integer(self) -> bool {
+        self.0.is_integer()
+    }
+
+    /// Returns `true` if this value is a string.
+    #[must_use]
+    pub fn is_string(self) -> bool {
+        self.0.is_string()
+    }
+
+    /// Returns `true` if this value is an array (including lazy ranges).
+    #[must_use]
+    pub fn is_array(self) -> bool {
+        self.0.is_array()
+    }
+
+    /// Returns `true` if this value is an object.
+    #[must_use]
+    pub fn is_object(self) -> bool {
+        self.0.is_object()
+    }
+
+    /// Returns `true` if this value is a callable function, transformer, or regex matcher.
+    #[must_use]
+    pub fn is_function(self) -> bool {
+        self.0.is_function()
+    }
+
+    /// Applies JSONata's boolean coercion, treating undefined as false.
+    ///
+    /// # Errors
+    ///
+    /// Returns `D1001` for infinity, including infinity in an array.
+    pub fn is_truthy(self) -> Result<bool> {
+        self.0.is_truthy_checked()
+    }
+
+    /// Returns the boolean value if this value is a boolean.
+    #[must_use]
+    pub fn as_bool(self) -> Option<bool> {
+        match self.0 {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric value if this value is a number.
+    #[must_use]
+    pub fn as_f64(self) -> Option<f64> {
+        match self.0 {
+            Value::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric value as `u64` if this value is an exact non-negative integer in range.
+    #[must_use]
+    pub fn as_u64(self) -> Option<u64> {
+        match self.0 {
+            Value::Number(n) if n.fract() == 0.0 && (0.0..TWO_POW_64).contains(n) => {
+                Some(*n as u64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric value as `i64` if this value is an exact integer in range.
+    #[must_use]
+    pub fn as_i64(self) -> Option<i64> {
+        match self.0 {
+            Value::Number(n) if n.fract() == 0.0 && ((i64::MIN as f64)..TWO_POW_63).contains(n) => {
+                Some(*n as i64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the string slice if this value is a valid UTF-8 string.
+    ///
+    /// Returns `None` for non-strings or strings containing lone UTF-16 surrogates.
+    /// Use [`ValueRef::as_wtf8`] or [`ValueRef::as_str_lossy`] to inspect strings that
+    /// may contain lone surrogates.
+    #[must_use]
+    pub fn as_str(self) -> Option<&'a str> {
+        match self.0 {
+            Value::String(s) => s.as_str(),
+            _ => None,
+        }
+    }
+
+    /// Returns the WTF-8 string slice if this value is a string (preserving lone UTF-16 surrogates).
+    #[must_use]
+    pub fn as_wtf8(self) -> Option<Wtf8Slice<'a>> {
+        match self.0 {
+            Value::String(s) => Some(s.as_wtf8()),
+            _ => None,
+        }
+    }
+
+    /// Returns the string with any lone UTF-16 surrogates replaced by `U+FFFD`, if this value is a string.
+    #[must_use]
+    pub fn as_str_lossy(self) -> Option<Cow<'a, str>> {
+        match self.0 {
+            Value::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        }
+    }
+
+    /// Returns the number of elements in an array/range or entries in an object, or `0` otherwise.
+    #[must_use]
+    pub fn len(self) -> usize {
+        match self.0 {
+            Value::Array(arr, _) => arr.len(),
+            Value::Range(range) => range.len(),
+            Value::Object(map) => map.len(),
+            _ => 0,
+        }
+    }
+
+    /// Returns `true` if this value has length `0` (including non-collections).
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Looks up a field on an object, returning `None` for missing keys or non-objects.
+    #[must_use]
+    pub fn get(self, key: &str) -> Option<ValueRef<'a>> {
+        match self.0 {
+            Value::Object(map) => map.get(key).map(|v| ValueRef(v)),
+            _ => None,
+        }
+    }
+
+    /// Looks up an element by index on an array or range, returning `None` if out of bounds or not an array.
+    #[must_use]
+    pub fn get_index(self, index: usize) -> Option<ValueRef<'a>> {
+        match self.0 {
+            Value::Array(arr, _) => arr.get(index).copied().map(ValueRef),
+            Value::Range(range) => range.nth(index).map(ValueRef),
+            _ => None,
+        }
+    }
+
+    /// Returns an iterator over the elements of an array or range, or an empty iterator otherwise.
+    #[must_use]
+    pub fn members(self) -> ValueMembers<'a> {
+        ValueMembers::new(self.0)
+    }
+
+    /// Returns an iterator over key-value entries of an object in insertion order, or an empty iterator otherwise.
+    #[must_use]
+    pub fn entries(self) -> ValueEntries<'a> {
+        ValueEntries::new(self.0)
+    }
+
+    /// Serializes this value to compact JSON, returning `None` for `undefined`.
+    /// Undefined fields are omitted and undefined array members become `null`.
+    #[must_use]
+    pub fn to_json(self) -> Option<String> {
+        if self.0.is_undefined() {
+            None
+        } else {
+            Some(self.0.serialize(false))
+        }
+    }
+
+    /// Like [`Self::to_json`], with pretty-printed output.
+    #[must_use]
+    pub fn to_json_pretty(self) -> Option<String> {
+        if self.0.is_undefined() {
+            None
+        } else {
+            Some(self.0.serialize(true))
+        }
+    }
+
+    /// Streams this value as compact JSON into `writer`.
+    ///
+    /// Returns `Ok(false)` without writing anything when this value is `undefined`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error reported by `writer`.
+    pub fn write_json(self, writer: &mut impl std::io::Write) -> std::io::Result<bool> {
+        if self.0.is_undefined() {
+            Ok(false)
+        } else {
+            self.0.serialize_to_writer(writer, false)?;
+            Ok(true)
+        }
+    }
+
+    /// Like [`Self::write_json`], with pretty-printed output.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error reported by `writer`.
+    pub fn write_json_pretty(self, writer: &mut impl std::io::Write) -> std::io::Result<bool> {
+        if self.0.is_undefined() {
+            Ok(false)
+        } else {
+            self.0.serialize_to_writer(writer, true)?;
+            Ok(true)
         }
     }
 }
@@ -782,9 +1047,8 @@ mod tests {
         assert!(Value::range(&arena, -1, -1).is_truthy());
         assert!(Value::range(&arena, 0, 1).is_truthy());
         assert!(Value::range(&arena, -1, 0).is_truthy());
-        let regex = arena.alloc(Value::Regex(Box::new(
-            crate::parser::expressions::RegexLiteral::new("abc", false, false).unwrap(),
-        )));
+        let literal = crate::parser::expressions::RegexLiteral::new("abc", false, false).unwrap();
+        let regex = arena.alloc(Value::Regex(&literal));
         assert!(!regex.is_truthy());
         assert!(!regex.is_truthy_checked().unwrap());
     }
@@ -798,31 +1062,12 @@ mod tests {
     }
 
     #[test]
-    fn value_predicates_null_nan_and_array_of_strings() {
+    fn value_predicate_null() {
         let arena = Bump::new();
 
         assert!(Value::null(&arena).is_null());
         assert!(!Value::undefined().is_null());
         assert!(!Value::number(&arena, 0).is_null());
-
-        let str_arr = Value::array(&arena, ArrayFlags::empty());
-        str_arr.push(Value::string(&arena, "a"));
-        str_arr.push(Value::string(&arena, "b"));
-        assert!(str_arr.is_array_of_strings());
-
-        let empty_arr = Value::array(&arena, ArrayFlags::empty());
-        assert!(empty_arr.is_array_of_strings());
-
-        let mixed_arr = Value::array(&arena, ArrayFlags::empty());
-        mixed_arr.push(Value::string(&arena, "a"));
-        mixed_arr.push(Value::number(&arena, 1));
-        assert!(!mixed_arr.is_array_of_strings());
-
-        assert!(!Value::string(&arena, "a").is_array_of_strings());
-
-        assert!(Value::number(&arena, f64::NAN).is_nan());
-        assert!(!Value::number(&arena, 1.0).is_nan());
-        assert!(!Value::string(&arena, "NaN").is_nan());
     }
 
     #[test]
@@ -854,42 +1099,40 @@ mod tests {
 
     #[test]
     fn transformer_arity_and_map() {
-        let arena = Bump::new();
-
-        let transformer = crate::JsonAta::new(r#"|$|{"b": 2}|"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let arena = crate::Arena::new();
+        let transformer_ast = crate::parser::parse(r#"|$|{"b": 2}|"#).unwrap();
+        let evaluator = crate::evaluator::Evaluator::new(&arena, Value::undefined(), None, None);
+        let frame = crate::evaluator::frame::Frame::new_in(&arena);
+        let transformer = evaluator
+            .evaluate(&transformer_ast, Value::undefined(), &frame)
             .unwrap();
         assert_eq!(transformer.arity(), 1);
 
-        let mapped_single = crate::JsonAta::new(r#"$map([{"a": 1}], |$|{"b": 2}|)"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
-            .unwrap();
+        let mut ctx = crate::Context::new();
+        let single_expr = crate::Expression::parse(r#"$map([{"a": 1}], |$|{"b": 2}|)"#).unwrap();
+        let mapped_single = ctx.evaluate_empty(&single_expr).unwrap();
         assert!(mapped_single.is_object());
-        assert_eq!(mapped_single["a"], 1_isize);
-        assert_eq!(mapped_single["b"], 2_isize);
+        assert_eq!(mapped_single.get("a").unwrap(), 1_i64);
+        assert_eq!(mapped_single.get("b").unwrap(), 2_i64);
 
-        let mapped_multi =
-            crate::JsonAta::new(r#"$map([{"a": 1}, {"a": 2}], |$|{"b": 3}|)"#, &arena)
-                .unwrap()
-                .evaluate(None, None)
-                .unwrap();
+        let multi_expr =
+            crate::Expression::parse(r#"$map([{"a": 1}, {"a": 2}], |$|{"b": 3}|)"#).unwrap();
+        let mapped_multi = ctx.evaluate_empty(&multi_expr).unwrap();
         assert_eq!(mapped_multi.len(), 2);
-        assert_eq!(mapped_multi[0]["a"], 1_isize);
-        assert_eq!(mapped_multi[0]["b"], 3_isize);
-        assert_eq!(mapped_multi[1]["a"], 2_isize);
-        assert_eq!(mapped_multi[1]["b"], 3_isize);
+        assert_eq!(mapped_multi.get_index(0).unwrap().get("a").unwrap(), 1_i64);
+        assert_eq!(mapped_multi.get_index(0).unwrap().get("b").unwrap(), 3_i64);
+        assert_eq!(mapped_multi.get_index(1).unwrap().get("a").unwrap(), 2_i64);
+        assert_eq!(mapped_multi.get_index(1).unwrap().get("b").unwrap(), 3_i64);
     }
 
     #[test]
-    fn object_remove_entry() {
+    fn object_remove() {
         let arena = Bump::new();
 
         let obj = Value::object(&arena);
         obj.insert("a", Value::number(&arena, 1));
         obj.insert("b", Value::number(&arena, 2));
-        obj.remove_entry("a");
+        obj.remove("a");
         assert!(obj.get_entry("a").is_undefined());
         assert_eq!(*obj.get_entry("b"), 2_isize);
     }
@@ -921,6 +1164,186 @@ mod tests {
         assert!(!combined.contains(ArrayFlags::CONS));
         assert_eq!(combined & ArrayFlags::SINGLETON, ArrayFlags::SINGLETON);
         assert_eq!(combined & ArrayFlags::WRAPPED, ArrayFlags::empty());
+    }
+
+    #[test]
+    fn value_ref_predicates_ranges_and_integer_bounds() {
+        let arena = Bump::new();
+        let undef = super::ValueRef(Value::undefined());
+        let null = super::ValueRef(Value::null(&arena));
+        let b = super::ValueRef(Value::bool(false));
+        let num = super::ValueRef(Value::number(&arena, 1.0));
+        let s = super::ValueRef(Value::string(&arena, "x"));
+        let obj = super::ValueRef(Value::object(&arena));
+        let range = super::ValueRef(Value::range(&arena, 10, 12));
+
+        // Negative predicate checks so `-> true` mutants cannot survive.
+        assert!(undef.is_undefined() && !null.is_undefined());
+        assert!(null.is_null() && !undef.is_null());
+        assert!(b.is_bool() && !num.is_bool());
+        assert!(num.is_number() && !s.is_number());
+        assert!(s.is_string() && !num.is_string());
+        assert!(obj.is_object() && !num.is_object());
+        assert!(!num.is_function());
+
+        // Range len and get_index directly on Value::Range.
+        assert!(range.is_array());
+        assert_eq!(range.len(), 3);
+        assert_eq!(
+            range.get_index(0).and_then(super::ValueRef::as_i64),
+            Some(10)
+        );
+        assert_eq!(
+            range.get_index(2).and_then(super::ValueRef::as_i64),
+            Some(12)
+        );
+        assert_eq!(range.get_index(3), None);
+
+        // Exact integer upper/lower bounds for as_u64 / as_i64.
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, 0.0)).as_u64(),
+            Some(0)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, -0.0)).as_u64(),
+            Some(0)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, 42.0)).as_u64(),
+            Some(42)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, super::TWO_POW_64.next_down())).as_u64(),
+            Some(18_446_744_073_709_549_568)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, super::TWO_POW_64)).as_u64(),
+            None
+        );
+        assert_eq!(super::ValueRef(Value::number(&arena, -1.0)).as_u64(), None);
+        assert_eq!(super::ValueRef(Value::number(&arena, 1.5)).as_u64(), None);
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, f64::NAN)).as_u64(),
+            None
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, f64::INFINITY)).as_u64(),
+            None
+        );
+        assert_eq!(s.as_u64(), None);
+
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, 0.0)).as_i64(),
+            Some(0)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, -0.0)).as_i64(),
+            Some(0)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, i64::MIN as f64)).as_i64(),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, (i64::MIN as f64).next_down())).as_i64(),
+            None
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, super::TWO_POW_63.next_down())).as_i64(),
+            Some(9_223_372_036_854_774_784)
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, super::TWO_POW_63)).as_i64(),
+            None
+        );
+        assert_eq!(super::ValueRef(Value::number(&arena, 1.5)).as_i64(), None);
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, f64::NAN)).as_i64(),
+            None
+        );
+        assert_eq!(
+            super::ValueRef(Value::number(&arena, f64::NEG_INFINITY)).as_i64(),
+            None
+        );
+        assert_eq!(s.as_i64(), None);
+    }
+
+    #[test]
+    fn value_ref_kind_covers_all_variants() {
+        use super::{ValueKind, ValueRef};
+
+        let arena = Bump::new();
+        assert!(matches!(
+            ValueRef(Value::undefined()).kind(),
+            ValueKind::Undefined
+        ));
+        assert!(matches!(
+            ValueRef(Value::null(&arena)).kind(),
+            ValueKind::Null
+        ));
+        assert!(matches!(
+            ValueRef(Value::bool(true)).kind(),
+            ValueKind::Bool(true)
+        ));
+        assert!(matches!(
+            ValueRef(Value::bool(false)).kind(),
+            ValueKind::Bool(false)
+        ));
+        assert!(matches!(
+            ValueRef(Value::number(&arena, 3.5)).kind(),
+            ValueKind::Number(n) if n == 3.5
+        ));
+        assert!(matches!(
+            ValueRef(Value::string(&arena, "hello")).kind(),
+            ValueKind::String(s) if s.as_str() == Some("hello")
+        ));
+
+        let arr = Value::array(&arena, ArrayFlags::empty());
+        arr.push(Value::number(&arena, 7.0));
+        match ValueRef(arr).kind() {
+            ValueKind::Array(members) => {
+                let vals: Vec<Option<i64>> = members.map(ValueRef::as_i64).collect();
+                assert_eq!(vals, vec![Some(7)]);
+            }
+            other => panic!("expected Array, got {other:?}"),
+        }
+
+        match ValueRef(Value::range(&arena, 2, 4)).kind() {
+            ValueKind::Array(members) => {
+                let vals: Vec<Option<i64>> = members.map(ValueRef::as_i64).collect();
+                assert_eq!(vals, vec![Some(2), Some(3), Some(4)]);
+            }
+            other => panic!("expected Array for range, got {other:?}"),
+        }
+
+        let obj = Value::object(&arena);
+        obj.insert("k", Value::number(&arena, 9.0));
+        match ValueRef(obj).kind() {
+            ValueKind::Object(entries) => {
+                let pairs: Vec<(&str, Option<i64>)> =
+                    entries.map(|(k, v)| (k, v.as_i64())).collect();
+                assert_eq!(pairs, vec![("k", Some(9))]);
+            }
+            other => panic!("expected Object, got {other:?}"),
+        }
+
+        // All callable variants map to ValueKind::Function.
+        let mut ctx = crate::Context::new();
+        for expr_src in [
+            "function($x){$x}",
+            "$sum",
+            r#"|$|{"a": 1}|"#,
+            "/abc/",
+            r#"(/a/("aba")).next"#,
+        ] {
+            let expr = crate::Expression::parse(expr_src).unwrap();
+            let val = ctx.evaluate_empty(&expr).unwrap();
+            assert!(
+                matches!(val.kind(), ValueKind::Function),
+                "expected Function for {expr_src}, got {:?}",
+                val.kind()
+            );
+        }
     }
 
     #[test]

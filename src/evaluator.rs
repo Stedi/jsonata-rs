@@ -5,7 +5,7 @@ pub mod value;
 
 use frame::Frame;
 use functions::*;
-use value::{ArrayFlags, Value};
+use value::{ArrayFlags, NativeFunc, Value, ValueRef};
 
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
@@ -14,10 +14,11 @@ use hashbrown::{DefaultHashBuilder, HashMap as ArenaHashMap};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::parser::ast::*;
-use crate::{Error, Result, Wtf8String};
+use crate::wtf8::Wtf8String;
+use crate::{Arena, Error, Result};
 
 type EvalResult<T> = std::result::Result<T, Box<Error>>;
 
@@ -101,12 +102,16 @@ fn is_parallel_readonly_bool_ast(ast: &Ast, frame: Frame<'_>) -> bool {
             is_plain_name_path_readonly(lhs)
                 && (is_ord_lit(rhs) || is_plain_name_path_readonly(rhs))
         }
-        AstKind::Function {
-            ref proc,
-            ref args,
-            is_partial: false,
-            ..
-        } => {
+        AstKind::Function(ref func) => {
+            let FunctionAst {
+                ref proc,
+                ref args,
+                is_partial: false,
+                ..
+            } = **func
+            else {
+                return false;
+            };
             let [arg0, arg1] = args.as_slice() else {
                 return false;
             };
@@ -282,12 +287,16 @@ fn try_eval_bool_readonly<'a>(ast: &Ast, input: &'a Value<'a>) -> Option<bool> {
                 _ => None,
             }
         }
-        AstKind::Function {
-            ref proc,
-            ref args,
-            is_partial: false,
-            ..
-        } => {
+        AstKind::Function(ref func) => {
+            let FunctionAst {
+                ref proc,
+                ref args,
+                is_partial: false,
+                ..
+            } = **func
+            else {
+                return None;
+            };
             let [arg0, arg1] = args.as_slice() else {
                 return None;
             };
@@ -351,16 +360,17 @@ fn chain_ast() -> Result<&'static Ast> {
 }
 
 fn is_plain_ast(ast: &Ast) -> bool {
-    ast.predicates.is_none()
-        && ast.stages.is_none()
-        && ast.group_by.is_none()
-        && !ast.keep_array
+    !ast.keep_array
         && !ast.keep_singleton_array
         && !ast.cons_array
+        && ast
+            .modifiers
+            .as_deref()
+            .is_none_or(|m| m.predicates.is_none() && m.stages.is_none() && m.group_by.is_none())
 }
 
 fn is_plain_step(step: &Ast) -> bool {
-    is_plain_ast(step) && step.index.is_none() && !step.tuple
+    is_plain_ast(step) && step.index().is_none() && !step.tuple
 }
 
 fn push_flattened<'a>(out: &mut BumpVec<'a, &'a Value<'a>>, item: &'a Value<'a>) {
@@ -530,13 +540,9 @@ fn is_guaranteed_non_numeric_predicate(ast: &Ast, frame: Frame<'_>) -> bool {
             _,
             _,
         ) => true,
-        AstKind::Function {
-            ref proc,
-            is_partial: false,
-            ..
-        } => {
-            if is_plain_ast(proc) {
-                if let AstKind::Var(ref name) = proc.kind {
+        AstKind::Function(ref func) if !func.is_partial => {
+            if is_plain_ast(&func.proc) {
+                if let AstKind::Var(ref name) = func.proc.kind {
                     return (name == "contains" || name == "match") && frame.lookup(name).is_none();
                 }
             }
@@ -551,12 +557,12 @@ struct EvaluatorInternal {
     depth: usize,
     started_at: Option<Instant>,
     max_depth: Option<usize>,
-    time_limit: Option<usize>,
+    time_limit: Option<Duration>,
 }
 
 #[derive(Debug)]
 pub struct Evaluator<'a> {
-    arena: &'a Bump,
+    arena: &'a Arena,
     root_input: &'a Value<'a>,
     has_limits: bool,
     timestamp_millis: i64,
@@ -565,10 +571,10 @@ pub struct Evaluator<'a> {
 
 impl<'a> Evaluator<'a> {
     pub fn new(
-        arena: &'a Bump,
+        arena: &'a Arena,
         root_input: &'a Value<'a>,
         max_depth: Option<usize>,
-        time_limit: Option<usize>,
+        time_limit: Option<Duration>,
     ) -> Self {
         let has_limits = max_depth.is_some() || time_limit.is_some();
         let started_at = time_limit.map(|_| Instant::now());
@@ -619,7 +625,7 @@ impl<'a> Evaluator<'a> {
             internal.depth - 1
         };
         if let (Some(started_at), Some(time_limit)) = (internal.started_at, internal.time_limit) {
-            if started_at.elapsed().as_millis() >= time_limit as u128 {
+            if started_at.elapsed() >= time_limit {
                 return Err(Box::new(Error::U1001Timeout));
             }
         }
@@ -667,19 +673,14 @@ impl<'a> Evaluator<'a> {
             } => self.evaluate_ternary(cond, truthy, falsy.as_deref(), input, frame)?,
             AstKind::Path(ref steps) => self.evaluate_path_boxed(node, steps, input, frame)?,
             AstKind::Name(ref name) => fn_lookup_internal(self.arena, input, name),
-            AstKind::Lambda { .. } => Value::lambda(self.arena, node, input, frame),
-            AstKind::Function {
-                ref name,
-                ref proc,
-                ref args,
-                is_partial,
-            } => self.evaluate_function(
+            AstKind::Lambda(..) => Value::lambda(self.arena, node, input, frame),
+            AstKind::Function(ref func) => self.evaluate_function(
                 node.char_index,
-                name,
+                &func.name,
                 input,
-                proc,
-                args,
-                is_partial,
+                &func.proc,
+                &func.args,
+                func.is_partial,
                 frame,
                 None,
             )?,
@@ -693,19 +694,22 @@ impl<'a> Evaluator<'a> {
                 ref pattern,
                 ref update,
                 ref delete,
-            } => Value::transformer(self.arena, pattern, update, delete),
+            } => Value::transformer(self.arena, pattern, update, delete.as_deref()),
             AstKind::Regex(ref regex_literal) => self.evaluate_regex(regex_literal),
             AstKind::PartialArg => return Self::err_partial_arg(node.char_index),
             _ => unimplemented!("TODO: node kind not yet supported: {:#?}", node.kind),
         };
 
-        if let Some(filters) = &node.predicates {
-            result = self.apply_node_predicates(filters, result, frame)?;
-        }
+        if let Some(mods) = node.modifiers.as_deref() {
+            if let Some(ref filters) = mods.predicates {
+                result = self.apply_node_predicates(filters, result, frame)?;
+            }
 
-        if !matches!(node.kind, AstKind::Path(..)) {
-            if let Some((char_index, ref object)) = node.group_by {
-                result = self.evaluate_group_expression_boxed(char_index, object, result, frame)?;
+            if !matches!(node.kind, AstKind::Path(..)) {
+                if let Some((char_index, ref object)) = mods.group_by {
+                    result =
+                        self.evaluate_group_expression_boxed(char_index, object, result, frame)?;
+                }
             }
         }
 
@@ -803,7 +807,7 @@ impl<'a> Evaluator<'a> {
     #[inline(never)]
     fn evaluate_regex(&self, regex_literal: &RegexLiteral) -> &'a Value<'a> {
         self.arena
-            .alloc(Value::Regex(Box::new(regex_literal.clone())))
+            .alloc(Value::Regex(self.arena.store_regex(regex_literal)))
     }
 
     #[inline(never)]
@@ -1141,7 +1145,7 @@ impl<'a> Evaluator<'a> {
             for (key, value) in tuple_stream[i].entries() {
                 let new_value = fn_append(
                     self.fn_context("append", char_index, input, frame),
-                    &[result.get_entry(&key[..]), value],
+                    &[result.get_entry(key), value],
                 )?;
                 result.insert(key, new_value);
             }
@@ -1599,25 +1603,22 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
-        if let AstKind::Function {
-            ref name,
-            ref proc,
-            ref args,
-            is_partial: false,
-        } = rhs_ast.kind
+        if let AstKind::Function(ref func) = rhs_ast.kind {
+            if !func.is_partial {
+                // Function invocation with lhs as the first argument
+                return self.evaluate_function(
+                    rhs_ast.char_index,
+                    &func.name,
+                    input,
+                    &func.proc,
+                    &func.args,
+                    false,
+                    frame,
+                    Some(lhs),
+                );
+            }
+        }
         {
-            // Function invocation with lhs as the first argument
-            self.evaluate_function(
-                rhs_ast.char_index,
-                name,
-                input,
-                proc,
-                args,
-                false,
-                frame,
-                Some(lhs),
-            )
-        } else {
             let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
 
             if !rhs.is_function() {
@@ -1726,9 +1727,9 @@ impl<'a> Evaluator<'a> {
             // Fast path: plain field lookup on a single object with no limits, stages, or index binding.
             if !is_tuple_stream
                 && !self.has_limits
-                && step.index.is_none()
-                && step.stages.is_none()
-                && step.predicates.is_none()
+                && step.modifiers.as_deref().is_none_or(|m| {
+                    m.index.is_none() && m.stages.is_none() && m.predicates.is_none()
+                })
             {
                 if let (AstKind::Name(ref name), Value::Object(obj)) = (&step.kind, input) {
                     let found = obj
@@ -1847,7 +1848,7 @@ impl<'a> Evaluator<'a> {
             );
         }
 
-        if let Some((char_index, ref object)) = node.group_by {
+        if let Some(&(char_index, ref object)) = node.group_by() {
             self.evaluate_group_expression(
                 char_index,
                 object,
@@ -1879,7 +1880,7 @@ impl<'a> Evaluator<'a> {
                 input
             };
             let mut result = self.evaluate_sort(step.char_index, sort_terms, sort_input, frame)?;
-            if let Some(ref stages) = step.stages {
+            if let Some(stages) = step.stages() {
                 result = self.evaluate_stages(stages, result, frame)?;
             }
             return Ok(result);
@@ -1943,13 +1944,13 @@ impl<'a> Evaluator<'a> {
 
         // Evaluate the step on each member of the input
         for (item_index, item) in input.members().enumerate() {
-            if let Some(ref index_var) = step.index {
+            if let Some(index_var) = step.index() {
                 frame.bind(index_var, Value::number(self.arena, item_index as f64));
             }
 
             let mut item_result = self.evaluate(step, item, frame)?;
 
-            if let Some(ref stages) = step.stages {
+            if let Some(stages) = step.stages() {
                 let mut iter = stages.iter().peekable();
                 while let Some(stage) = iter.next() {
                     if let AstKind::Filter(ref expr) = stage.kind {
@@ -2009,13 +2010,13 @@ impl<'a> Evaluator<'a> {
         last_step: bool,
         next_is_sort: bool,
     ) -> Result<&'a Value<'a>> {
-        if let Some(ref index_var) = step.index {
+        if let Some(index_var) = step.index() {
             frame.bind(index_var, Value::number(self.arena, 0.0));
         }
 
         let mut item_result = self.evaluate(step, item, &frame)?;
 
-        if let Some(ref stages) = step.stages {
+        if let Some(stages) = step.stages() {
             let mut iter = stages.iter().peekable();
             while let Some(stage) = iter.next() {
                 if let AstKind::Filter(ref expr) = stage.kind {
@@ -2081,7 +2082,7 @@ impl<'a> Evaluator<'a> {
                 for (item_index, item) in sorted.members().enumerate() {
                     let tuple = Value::object(self.arena);
                     tuple.insert("@", item);
-                    if let Some(ref index_var) = step.index {
+                    if let Some(index_var) = step.index() {
                         tuple.insert(index_var, Value::number(self.arena, item_index as f64));
                     }
                     result.push(tuple);
@@ -2091,7 +2092,7 @@ impl<'a> Evaluator<'a> {
                 self.evaluate_sort(step.char_index, sort_terms, tuple_bindings, frame)?
             };
 
-            if let Some(ref stages) = step.stages {
+            if let Some(stages) = step.stages() {
                 result = self.evaluate_stages(stages, result, frame)?;
             }
 
@@ -2119,7 +2120,7 @@ impl<'a> Evaluator<'a> {
             let mut binding_sequence = self.evaluate(step, &tuple["@"], &step_frame)?;
             if !binding_sequence.is_undefined() {
                 if !binding_sequence.is_array()
-                    || (binding_sequence.has_flags(ArrayFlags::CONS) && step.stages.is_none())
+                    || (binding_sequence.has_flags(ArrayFlags::CONS) && step.stages().is_none())
                 {
                     binding_sequence =
                         Value::wrap_in_array(self.arena, binding_sequence, ArrayFlags::empty());
@@ -2134,17 +2135,17 @@ impl<'a> Evaluator<'a> {
                             output_tuple.insert(key, value);
                         }
                     } else {
-                        if let Some(ref focus_var) = step.focus {
+                        if let Some(focus_var) = step.focus() {
                             output_tuple.insert(focus_var, binding);
                             output_tuple.insert("@", &tuple["@"]);
                         } else {
                             output_tuple.insert("@", binding);
                         }
-                        if let Some(ref index_var) = step.index {
+                        if let Some(index_var) = step.index() {
                             output_tuple
                                 .insert(index_var, Value::number(self.arena, binding_index as f64));
                         }
-                        if let Some(ref ancestor_label) = step.ancestor {
+                        if let Some(ancestor_label) = step.ancestor() {
                             output_tuple.insert(ancestor_label, tuple.get_entry("@"));
                         }
                     }
@@ -2154,7 +2155,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let mut result = &*result;
-        if let Some(ref stages) = step.stages {
+        if let Some(stages) = step.stages() {
             result = self.evaluate_stages(stages, result, frame)?;
         }
 
@@ -2491,12 +2492,16 @@ impl<'a> Evaluator<'a> {
                     _ => None,
                 }
             }
-            AstKind::Function {
-                ref proc,
-                ref args,
-                is_partial: false,
-                ..
-            } => {
+            AstKind::Function(ref func) => {
+                let FunctionAst {
+                    ref proc,
+                    ref args,
+                    is_partial: false,
+                    ..
+                } = **func
+                else {
+                    return None;
+                };
                 let [arg0, arg1] = args.as_slice() else {
                     return None;
                 };
@@ -2970,7 +2975,7 @@ impl<'a> Evaluator<'a> {
         }
 
         let body = Ast::new(
-            AstKind::Function {
+            AstKind::Function(Box::new(FunctionAst {
                 name: String::new(),
                 proc: Box::new(Ast::new(
                     AstKind::Var(proc_var.to_string()),
@@ -2978,17 +2983,17 @@ impl<'a> Evaluator<'a> {
                 )),
                 args: call_args,
                 is_partial: false,
-            },
+            })),
             proc.char_index,
         );
         let lambda_ast = Ast::new(
-            AstKind::Lambda {
+            AstKind::Lambda(Box::new(LambdaAst {
                 name: String::new(),
                 args: lambda_params,
                 body: Box::new(body),
                 signature: None,
                 thunk: false,
-            },
+            })),
             proc.char_index,
         );
 
@@ -3103,42 +3108,35 @@ impl<'a> Evaluator<'a> {
         // Trampoline loop for tail-call optimization
         // TODO: This loop needs help
         while let Value::Lambda {
-            ref ast,
+            ast,
             input: lambda_input,
             frame: lambda_frame,
             ..
         } = result
         {
-            if let AstKind::Lambda {
-                ref body,
-                thunk: true,
-                ..
-            } = ast.kind
-            {
-                if let AstKind::Function {
-                    ref name,
-                    ref proc,
-                    ref args,
-                    ..
-                } = body.kind
-                {
-                    let next = self.evaluate_inner(proc, lambda_input, *lambda_frame)?;
+            if let AstKind::Lambda(ref lambda) = ast.kind {
+                if !lambda.thunk {
+                    break;
+                }
+                if let AstKind::Function(ref func) = lambda.body.kind {
+                    let next = self.evaluate_inner(&func.proc, lambda_input, *lambda_frame)?;
                     let mut stack_args = [Value::undefined(); 8];
-                    if let Some(arg_slice) = stack_args.get_mut(..args.len()) {
-                        for (slot, arg) in arg_slice.iter_mut().zip(args) {
+                    if let Some(arg_slice) = stack_args.get_mut(..func.args.len()) {
+                        for (slot, arg) in arg_slice.iter_mut().zip(&func.args) {
                             *slot = self.evaluate_inner(arg, lambda_input, *lambda_frame)?;
                         }
                         result = self.apply_function_inner(
-                            proc.char_index,
-                            name,
+                            func.proc.char_index,
+                            &func.name,
                             lambda_input,
                             next,
                             arg_slice,
                             *lambda_frame,
                         )?;
                     } else {
-                        let mut evaluated_args = BumpVec::with_capacity_in(args.len(), self.arena);
-                        for arg in args {
+                        let mut evaluated_args =
+                            BumpVec::with_capacity_in(func.args.len(), self.arena);
+                        for arg in &func.args {
                             evaluated_args.push(self.evaluate_inner(
                                 arg,
                                 lambda_input,
@@ -3146,8 +3144,8 @@ impl<'a> Evaluator<'a> {
                             )?);
                         }
                         result = self.apply_function_inner(
-                            proc.char_index,
-                            name,
+                            func.proc.char_index,
+                            &func.name,
                             lambda_input,
                             next,
                             &evaluated_args,
@@ -3195,19 +3193,13 @@ impl<'a> Evaluator<'a> {
     ) -> EvalResult<&'a Value<'a>> {
         match evaluated_proc {
             Value::Lambda {
-                ref ast,
+                ast,
                 frame: lambda_frame,
                 input: lambda_input,
                 ..
             } => {
-                if let AstKind::Lambda {
-                    ref body,
-                    ref args,
-                    ref signature,
-                    ..
-                } = ast.kind
-                {
-                    let frame = if signature.is_some() {
+                if let AstKind::Lambda(ref lambda) = ast.kind {
+                    let frame = if lambda.signature.is_some() {
                         self.bind_validated_lambda_args(
                             ast,
                             char_index,
@@ -3216,10 +3208,10 @@ impl<'a> Evaluator<'a> {
                             *lambda_frame,
                         )?
                     } else {
-                        Self::bind_lambda_args(args, evaluated_args, *lambda_frame)
+                        Self::bind_lambda_args(&lambda.args, evaluated_args, *lambda_frame)
                     };
 
-                    self.evaluate_inner(body, lambda_input, frame)
+                    self.evaluate_inner(&lambda.body, lambda_input, frame)
                 } else {
                     unreachable!()
                 }
@@ -3228,11 +3220,11 @@ impl<'a> Evaluator<'a> {
                 self.call_native_fn(name, *func, char_index, input, evaluated_args, frame)
             }
             Value::Transformer {
-                ref pattern,
-                ref update,
-                ref delete,
-            } => self.call_transformer(char_index, evaluated_args, pattern, update, delete, frame),
-            Value::Regex(ref regex_literal) => {
+                pattern,
+                update,
+                delete,
+            } => self.call_transformer(char_index, evaluated_args, pattern, update, *delete, frame),
+            Value::Regex(regex_literal) => {
                 self.apply_regex_boxed(char_index, regex_literal, evaluated_args)
             }
             Value::RegexNext {
@@ -3279,33 +3271,41 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         parent: Frame<'a>,
     ) -> EvalResult<Frame<'a>> {
-        let AstKind::Lambda {
-            ref name,
-            ref args,
-            signature: Some(ref sig),
-            ..
-        } = ast.kind
-        else {
+        let AstKind::Lambda(ref lambda) = ast.kind else {
+            unreachable!()
+        };
+        let Some(ref sig) = lambda.signature else {
             unreachable!()
         };
         let validated = sig
-            .validate(self.arena, char_index, name, evaluated_args, input)
+            .validate(self.arena, char_index, &lambda.name, evaluated_args, input)
             .map_err(Box::new)?;
-        Ok(Self::bind_lambda_args(args, validated.as_slice(), parent))
+        Ok(Self::bind_lambda_args(
+            &lambda.args,
+            validated.as_slice(),
+            parent,
+        ))
     }
 
     #[inline(never)]
     fn call_native_fn(
         &self,
         name: &'a str,
-        func: fn(FunctionContext<'a, '_>, &[&'a Value<'a>]) -> Result<&'a Value<'a>>,
+        func: NativeFunc<'a>,
         char_index: usize,
         input: &'a Value<'a>,
         evaluated_args: &[&'a Value<'a>],
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
         let context = self.fn_context(name, char_index, input, &frame);
-        func(context, evaluated_args).map_err(Box::new)
+        match func {
+            NativeFunc::Builtin(f) => f(context, evaluated_args).map_err(Box::new),
+            NativeFunc::User(f) => {
+                let mut args = BumpVec::with_capacity_in(evaluated_args.len(), self.arena);
+                args.extend(evaluated_args.iter().copied().map(ValueRef));
+                f(&context, &args).map(|v| v.0).map_err(Box::new)
+            }
+        }
     }
 
     #[inline(never)]
@@ -3315,7 +3315,7 @@ impl<'a> Evaluator<'a> {
         evaluated_args: &[&'a Value<'a>],
         pattern: &Ast,
         update: &Ast,
-        delete: &Option<Box<Ast>>,
+        delete: Option<&Ast>,
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
         let input = match evaluated_args {
@@ -3433,7 +3433,7 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         pattern_ast: &Ast,
         update_ast: &Ast,
-        delete_ast: &Option<Box<Ast>>,
+        delete_ast: Option<&Ast>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         if input.is_undefined() {
@@ -3616,7 +3616,7 @@ impl<'a> Evaluator<'a> {
                         let mut found = None;
                         let mut has_container = false;
                         for (k, &child) in obj.iter() {
-                            if found.is_none() && k.as_str() == field {
+                            if found.is_none() && k == field {
                                 found = Some(child);
                             }
                             has_container |= matches!(child, Value::Object(_) | Value::Array(..));
@@ -3800,7 +3800,7 @@ impl<'a> Evaluator<'a> {
                             let mut found = None;
                             let mut has_container = false;
                             for (k, &child) in obj.iter() {
-                                if found.is_none() && k.as_str() == self.field {
+                                if found.is_none() && k == self.field {
                                     found = Some(child);
                                 }
                                 has_container |=
@@ -3891,7 +3891,7 @@ fn deep_clone_value<'a>(
         Value::Object(entries) => {
             let cloned = Value::object_with_capacity(arena, entries.len());
             for (key, val) in entries.iter() {
-                cloned.insert(key.as_str(), deep_clone_value(val, arena, owned));
+                cloned.insert(key, deep_clone_value(val, arena, owned));
             }
             owned.insert(cloned as *const Value<'a>);
             cloned
@@ -3908,199 +3908,236 @@ fn deep_clone_value<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::JsonAta;
+    use crate::{Context, Expression};
 
     fn eval_timeboxed<'a>(
-        arena: &'a Bump,
+        ctx: &'a mut Context,
         expr: &str,
         input: Option<&str>,
         max_depth: Option<usize>,
-        time_limit: Option<usize>,
-    ) -> crate::Result<&'a Value<'a>> {
-        let jsonata = JsonAta::new(expr, arena)?;
-        jsonata.evaluate_timeboxed(input, max_depth, time_limit)
+        time_limit: Option<Duration>,
+    ) -> crate::Result<ValueRef<'a>> {
+        let parsed = Expression::parse(expr)?;
+        ctx.clear()
+            .set_max_depth(max_depth)
+            .set_time_limit(time_limit);
+        match input {
+            Some(input) => ctx.evaluate_json(&parsed, input),
+            None => ctx.evaluate_empty(&parsed),
+        }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn to_json<'a>(val: &'a Value<'a>) -> Option<String> {
         (!val.is_undefined()).then(|| val.serialize(false))
     }
 
     #[test]
     fn check_limits_exact_max_depth_boundary() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Literal expression reaches depth 1
         assert_eq!(
-            *eval_timeboxed(&arena, "1", None, Some(1), None).unwrap(),
-            1_isize
+            eval_timeboxed(&mut ctx, "1", None, Some(1), None).unwrap(),
+            1_i64
         );
         assert_eq!(
-            eval_timeboxed(&arena, "1", None, Some(0), None),
+            eval_timeboxed(&mut ctx, "1", None, Some(0), None),
             Err(Error::U1001StackOverflow)
         );
 
         // Binary expression reaches depth 2
         assert_eq!(
-            *eval_timeboxed(&arena, "1 + 2", None, Some(2), None).unwrap(),
-            3_isize
+            eval_timeboxed(&mut ctx, "1 + 2", None, Some(2), None).unwrap(),
+            3_i64
         );
         assert_eq!(
-            eval_timeboxed(&arena, "1 + 2", None, Some(1), None),
+            eval_timeboxed(&mut ctx, "1 + 2", None, Some(1), None),
             Err(Error::U1001StackOverflow)
         );
 
         // Sibling expressions in a block decrement depth between evaluations (max depth 2)
         assert_eq!(
-            *eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(2), None).unwrap(),
-            5_isize
+            eval_timeboxed(&mut ctx, "(1; 2; 3; 4; 5)", None, Some(2), None).unwrap(),
+            5_i64
         );
         assert_eq!(
-            eval_timeboxed(&arena, "(1; 2; 3; 4; 5)", None, Some(1), None),
+            eval_timeboxed(&mut ctx, "(1; 2; 3; 4; 5)", None, Some(1), None),
             Err(Error::U1001StackOverflow)
         );
     }
 
     #[test]
     fn check_limits_time_limit() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // time_limit = 0 triggers timeout on the second evaluate() call
         assert_eq!(
-            eval_timeboxed(&arena, "1 + 2", None, None, Some(0)),
+            eval_timeboxed(&mut ctx, "1 + 2", None, None, Some(Duration::ZERO)),
             Err(Error::U1001Timeout)
         );
 
         // Generous time limit allows normal evaluation to succeed
         assert_eq!(
-            *eval_timeboxed(&arena, "1 + 2", None, None, Some(5_000)).unwrap(),
-            3_isize
+            eval_timeboxed(&mut ctx, "1 + 2", None, None, Some(Duration::from_secs(5))).unwrap(),
+            3_i64
         );
 
         // Infinite tail-recursive loop with bounded max_depth hits time_limit = 1ms cleanly
         let expr = "($loop := function($n) { $loop($n + 1) }; $loop(0))";
         assert_eq!(
-            eval_timeboxed(&arena, expr, None, Some(100), Some(1)),
+            eval_timeboxed(
+                &mut ctx,
+                expr,
+                None,
+                Some(100),
+                Some(Duration::from_millis(1)),
+            ),
             Err(Error::U1001Timeout)
         );
 
         // Jumping strictly past time_limit (5ms > 1ms) kills `>= -> ==`
-        let jsonata = JsonAta::new("($pause(); 1)", &arena).unwrap();
-        jsonata.register_function("pause", 0, |_, _| {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            Ok(Value::undefined())
-        });
-        assert_eq!(
-            jsonata.evaluate_timeboxed(None, None, Some(1)),
-            Err(Error::U1001Timeout)
-        );
+        let pause_expr = Expression::parse("($pause(); 1)").unwrap();
+        ctx.clear()
+            .set_time_limit(Some(Duration::from_millis(1)))
+            .register_function("pause", 0, |ctx, _| {
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(ctx.undefined())
+            });
+        assert_eq!(ctx.evaluate_empty(&pause_expr), Err(Error::U1001Timeout));
     }
 
     #[test]
     fn tail_call_optimize_ternary_branches() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         let falsy_tail =
             "($countdown := function($n) { $n <= 0 ? 0 : $countdown($n - 1) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, falsy_tail, None, Some(20), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                falsy_tail,
+                None,
+                Some(20),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
 
         let truthy_tail =
             "($countdown := function($n) { $n > 0 ? $countdown($n - 1) : 0 }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, truthy_tail, None, Some(20), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                truthy_tail,
+                None,
+                Some(20),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
     }
 
     #[test]
     fn tail_call_optimize_block_bodies() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Tail call as last statement of a block inside a ternary branch
         let block_branch = "($countdown := function($n) { $n <= 0 ? 0 : ($next := $n - 1; $countdown($next)) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, block_branch, None, Some(25), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                block_branch,
+                None,
+                Some(25),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
 
         // Tail call inside a block directly as the lambda body
         let block_body = "($countdown := function($n) { ($next := $n - 1; $next < 0 ? 0 : $countdown($next)) }; $countdown(50))";
         assert_eq!(
-            *eval_timeboxed(&arena, block_body, None, Some(25), Some(1_000)).unwrap(),
-            0_isize
+            eval_timeboxed(
+                &mut ctx,
+                block_body,
+                None,
+                Some(25),
+                Some(Duration::from_secs(1)),
+            )
+            .unwrap(),
+            0_i64
         );
     }
 
     #[test]
     fn transformer_does_not_mutate_input_or_bound_vars() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Nested object update must not mutate $orig
-        let expr = JsonAta::new(
-            r#"($orig := $; $t := $ ~> |a|{"x": 9}|; [$orig.a.x, $t.a.x])"#,
-            &arena,
-        )
-        .unwrap();
-        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
-        assert_eq!(out.serialize(false), "[1,9]");
+        let expr =
+            Expression::parse(r#"($orig := $; $t := $ ~> |a|{"x": 9}|; [$orig.a.x, $t.a.x])"#)
+                .unwrap();
+        let out = ctx.evaluate_json(&expr, r#"{"a": {"x": 1}}"#).unwrap();
+        assert_eq!(out.to_json().as_deref(), Some("[1,9]"));
 
         // Array of objects deletion must not mutate $orig
-        let expr = JsonAta::new(
-            r#"($orig := $; $t := $ ~> |a|{}, ["x"]|; [$orig, $t])"#,
-            &arena,
-        )
-        .unwrap();
-        let out = expr
-            .evaluate(Some(r#"{"a": [{"x": 1}, {"x": 2}]}"#), None)
+        let expr =
+            Expression::parse(r#"($orig := $; $t := $ ~> |a|{}, ["x"]|; [$orig, $t])"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"{"a": [{"x": 1}, {"x": 2}]}"#)
             .unwrap();
         assert_eq!(
-            out.serialize(false),
-            r#"[{"a":[{"x":1},{"x":2}]},{"a":[{},{}]}]"#
+            out.to_json().as_deref(),
+            Some(r#"[{"a":[{"x":1},{"x":2}]},{"a":[{},{}]}]"#)
         );
 
         // Deeply nested object inside array of arrays must not mutate caller-owned Value
+        let arena = Arena::new();
         let inner = Value::object(&arena);
         inner.insert("x", Value::number(&arena, 1.0));
-        let inner_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        let inner_arr = Value::array(&arena, ArrayFlags::empty());
         inner_arr.push(inner);
-        let outer_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        let outer_arr = Value::array(&arena, ArrayFlags::empty());
         outer_arr.push(inner_arr);
         let root = Value::object(&arena);
         root.insert("a", outer_arr);
 
-        let expr = JsonAta::new(r#"$v ~> |a[0]|{"x": 9}|"#, &arena).unwrap();
-        expr.assign_var("v", root);
-        let transformed = expr.evaluate(None, None).unwrap();
+        let ast = crate::parser::parse(r#"$v ~> |a[0]|{"x": 9}|"#).unwrap();
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+        let frame = Frame::new_in(&arena);
+        frame.bind("v", root);
+        let transformed = evaluator
+            .evaluate(&ast, Value::undefined(), &frame)
+            .unwrap();
         assert_eq!(transformed.serialize(false), r#"{"a":[[{"x":9}]]}"#);
         assert_eq!(root.serialize(false), r#"{"a":[[{"x":1}]]}"#);
     }
 
     #[test]
     fn trampoline_preserves_thunk_input_and_frame() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
 
         // Tail-called $keys() must read the lambda's captured input ({"k": 1}), not the caller's outer input
-        let expr = JsonAta::new(r#"($f := inner.(function() { $keys() }); $f())"#, &arena).unwrap();
-        let out = expr
-            .evaluate(Some(r#"{"inner": {"k": 1}, "outer": 2}"#), None)
+        let expr = Expression::parse(r#"($f := inner.(function() { $keys() }); $f())"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"{"inner": {"k": 1}, "outer": 2}"#)
             .unwrap();
-        assert_eq!(out.serialize(false), r#""k""#);
+        assert_eq!(out.to_json().as_deref(), Some(r#""k""#));
 
         // Tail-called transformer must see bindings from the lambda's frame, not just the caller's frame
-        let expr = JsonAta::new(
-            r#"($f := function($n) { (|a|{"x": $n}|)($) }; $f(9))"#,
-            &arena,
-        )
-        .unwrap();
-        let out = expr.evaluate(Some(r#"{"a": {"x": 1}}"#), None).unwrap();
-        assert_eq!(out.serialize(false), r#"{"a":{"x":9}}"#);
+        let expr =
+            Expression::parse(r#"($f := function($n) { (|a|{"x": $n}|)($) }; $f(9))"#).unwrap();
+        let out = ctx.evaluate_json(&expr, r#"{"a": {"x": 1}}"#).unwrap();
+        assert_eq!(out.to_json().as_deref(), Some(r#"{"a":{"x":9}}"#));
     }
 
     #[test]
     fn path_step_after_filtered_array_constructor_does_not_panic() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             ("[a][0].a", r#"[[{"a":1}]]"#, None),
             ("[a][b=1].a", r#"[{"a":{"b":1}}]"#, None),
@@ -4110,16 +4147,20 @@ mod tests {
                 Some(r#"{"k":1}"#),
             ),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
             match expected {
                 None => assert!(
                     out.is_undefined(),
-                    "expected undefined for {expr_src} on {input}, got {}",
-                    out.serialize(false)
+                    "expected undefined for {expr_src} on {input}, got {:?}",
+                    out.to_json()
                 ),
                 Some(expected) => {
-                    assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+                    assert_eq!(
+                        out.to_json().as_deref(),
+                        Some(expected),
+                        "for {expr_src} on {input}"
+                    );
                 }
             }
         }
@@ -4127,7 +4168,7 @@ mod tests {
 
     #[test]
     fn wildcard_preserves_array_wrapping_for_array_values() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             ("*", r#"{"a":[{"b":1}]}"#, r#"[{"b":1}]"#),
             ("*", r#"{"a":[[{"b":1}],[]]}"#, r#"[{"b":1}]"#),
@@ -4136,15 +4177,19 @@ mod tests {
             ("*", r#"[1]"#, r#"1"#),
             ("a[0].*", r#"{"a":[{"b":[1]},{"b":[2,3]}]}"#, r#"[1]"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
+            assert_eq!(
+                out.to_json().as_deref(),
+                Some(expected),
+                "for {expr_src} on {input}"
+            );
         }
     }
 
     #[test]
     fn transformer_rejects_external_var_match_with_d1014() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input) in [
             (r#"($ext := {"x": 1}; {} ~> |$ext|{"x": 9}|)"#, "{}"),
             (r#"($ext := {"x": 1}; {} ~> |$ext|{}, ["x"]|)"#, "{}"),
@@ -4153,8 +4198,8 @@ mod tests {
             (r#"($r := /foo/; {} ~> |$r|{}|)"#, "{}"),
             (r#"$ ~> |$$.a|{"x":9}|"#, r#"{"a":{"x":1}}"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let err = expr.evaluate(Some(input), None).unwrap_err();
+            let expr = Expression::parse(expr_src).unwrap();
+            let err = ctx.evaluate_json(&expr, input).unwrap_err();
             assert_eq!(
                 err.code(),
                 "D1014",
@@ -4163,27 +4208,30 @@ mod tests {
         }
 
         // Nested Value::Range inside an array in input belongs to the cloned copy and must not falsely trigger D1014
-        let range_arr = Value::array(&arena, crate::ArrayFlags::empty());
+        let arena = Arena::new();
+        let range_arr = Value::array(&arena, ArrayFlags::empty());
         range_arr.push(Value::range(&arena, 1, 3));
         let root_with_range = Value::object(&arena);
         root_with_range.insert("r", range_arr);
-        let expr = JsonAta::new(r#"$v ~> |r|{}|"#, &arena).unwrap();
-        expr.assign_var("v", root_with_range);
-        let out = expr.evaluate(None, None).unwrap();
+        let ast = crate::parser::parse(r#"$v ~> |r|{}|"#).unwrap();
+        let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
+        let frame = Frame::new_in(&arena);
+        frame.bind("v", root_with_range);
+        let out = evaluator
+            .evaluate(&ast, Value::undefined(), &frame)
+            .unwrap();
         assert_eq!(out.serialize(false), r#"{"r":[[1,2,3]]}"#);
 
         // Transformer argument count errors report the exact offending argument index
-        let no_args = JsonAta::new(r#"(|$|{"b": 2}|)()"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let no_args = ctx
+            .evaluate_empty(&Expression::parse(r#"(|$|{"b": 2}|)()"#).unwrap())
             .unwrap_err();
         assert!(
             matches!(no_args, Error::T0410ArgumentNotValid(_, 1, _, _)),
             "expected T0410 arg 1, got {no_args}"
         );
-        let too_many_args = JsonAta::new(r#"(|$|{"b": 2}|)({}, {})"#, &arena)
-            .unwrap()
-            .evaluate(None, None)
+        let too_many_args = ctx
+            .evaluate_empty(&Expression::parse(r#"(|$|{"b": 2}|)({}, {})"#).unwrap())
             .unwrap_err();
         assert!(
             matches!(too_many_args, Error::T0410ArgumentNotValid(_, 2, _, _)),
@@ -4191,31 +4239,47 @@ mod tests {
         );
 
         // Self-aliasing update `|a|$|` must not panic or corrupt the object
-        let expr = JsonAta::new(r#"$ ~> |a|$|"#, &arena).unwrap();
-        let out = expr
-            .evaluate(Some(r#"{"a": {"x": 1, "y": 2}}"#), None)
+        let expr = Expression::parse(r#"$ ~> |a|$|"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"{"a": {"x": 1, "y": 2}}"#)
             .unwrap();
-        assert_eq!(*out.get_entry("a").get_entry("x"), 1_isize);
-        assert_eq!(*out.get_entry("a").get_entry("y"), 2_isize);
+        assert_eq!(out.get("a").unwrap().get("x").unwrap(), 1_i64);
+        assert_eq!(out.get("a").unwrap().get("y").unwrap(), 2_i64);
 
         // Transforming root array elements with `|$|...|` and `|a|...|`
-        let expr = JsonAta::new(r#"$ ~> |$|{"root": true}|"#, &arena).unwrap();
-        let out = expr.evaluate(Some(r#"[{"x":1},{"x":2}]"#), None).unwrap();
+        let expr = Expression::parse(r#"$ ~> |$|{"root": true}|"#).unwrap();
+        let out = ctx.evaluate_json(&expr, r#"[{"x":1},{"x":2}]"#).unwrap();
         assert_eq!(out.len(), 2);
-        assert_eq!(*out.get_member(0).get_entry("root"), true);
-        assert_eq!(*out.get_member(1).get_entry("root"), true);
+        assert_eq!(out.get_index(0).unwrap().get("root").unwrap(), true);
+        assert_eq!(out.get_index(1).unwrap().get("root").unwrap(), true);
 
-        let expr = JsonAta::new(r#"$ ~> |a|{"x": 9}|"#, &arena).unwrap();
-        let out = expr
-            .evaluate(Some(r#"[{"a":{"x":1}},{"a":{"x":2}}]"#), None)
+        let expr = Expression::parse(r#"$ ~> |a|{"x": 9}|"#).unwrap();
+        let out = ctx
+            .evaluate_json(&expr, r#"[{"a":{"x":1}},{"a":{"x":2}}]"#)
             .unwrap();
-        assert_eq!(*out.get_member(0).get_entry("a").get_entry("x"), 9_isize);
-        assert_eq!(*out.get_member(1).get_entry("a").get_entry("x"), 9_isize);
+        assert_eq!(
+            out.get_index(0)
+                .unwrap()
+                .get("a")
+                .unwrap()
+                .get("x")
+                .unwrap(),
+            9_i64
+        );
+        assert_eq!(
+            out.get_index(1)
+                .unwrap()
+                .get("a")
+                .unwrap()
+                .get("x")
+                .unwrap(),
+            9_i64
+        );
     }
 
     #[test]
     fn group_by_applies_to_non_path_expressions_and_skips_empty_tuple_streams() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             (r#"[1, 2]{"a": $}"#, "{}", r#"{"a":[1,2]}"#),
             (r#"[{"k":"x","v":1}]{k: v}"#, "{}", r#"{"x":1}"#),
@@ -4230,41 +4294,45 @@ mod tests {
             (r#"a@$x.missing{"k": "v"}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
             (r#"a@$x.missing{"k": $x}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
+            assert_eq!(
+                out.to_json().as_deref(),
+                Some(expected),
+                "for {expr_src} on {input}"
+            );
         }
     }
 
     #[test]
     fn tuple_step_after_filtered_array_constructor_does_not_panic() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, expected) in [
             ("[a][0].b@$y", r#"{"b":1}"#),
             ("[a][0].b#$j", "1"),
             ("[a][0].b@$y.$y", "1"),
             ("[a][0].b#$j.$j", "0"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(r#"{"a":{"b":1}}"#), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, r#"{"a":{"b":1}}"#).unwrap();
+            assert_eq!(out.to_json().as_deref(), Some(expected), "for {expr_src}");
         }
 
         for (expr_src, expected) in [
             ("a#$i.[$i, k]", r#"[[0,"a1"],[1,"a2"]]"#),
             ("a#$i.[$i, k][0]", "0"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr
-                .evaluate(Some(r#"{"a":[{"k":"a1"},{"k":"a2"}]}"#), None)
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx
+                .evaluate_json(&expr, r#"{"a":[{"k":"a1"},{"k":"a2"}]}"#)
                 .unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+            assert_eq!(out.to_json().as_deref(), Some(expected), "for {expr_src}");
         }
     }
 
     #[test]
     fn inclusion_operator_uses_strict_equality_for_non_primitives() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             (r#"{} in {}"#, "{}", "false"),
             (r#"{"a":1} in [{"a":1}]"#, "{}", "false"),
@@ -4288,20 +4356,22 @@ mod tests {
             (r#"1 in 1"#, "{}", "true"),
             (r#"1 in 2"#, "{}", "false"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(Some(input), None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src} on {input}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_json(&expr, input).unwrap();
+            assert_eq!(
+                out.to_json().as_deref(),
+                Some(expected),
+                "for {expr_src} on {input}"
+            );
         }
     }
 
     #[test]
     fn range_operator_exact_size_limit_boundary() {
-        let arena = Bump::new();
-
         // Size past the 10,000,000 limit reports the exact inclusive count (rhs - lhs + 1)
-        let over_limit = JsonAta::new("[0..10000002]", &arena)
+        let over_limit = Expression::parse("[0..10000002]")
             .unwrap()
-            .evaluate(None, None)
+            .evaluate_empty()
             .unwrap_err();
         assert!(
             matches!(over_limit, Error::D2014RangeOutOfBounds(_, 10_000_003)),
@@ -4313,7 +4383,7 @@ mod tests {
     fn literal_cmp_and_eq_fast_paths_handle_all_literal_kinds() {
         let arena = Bump::new();
         let num_ast = Ast::new(AstKind::Number(5.0), 0);
-        let str_ast = Ast::new(AstKind::String(crate::Wtf8Buf::from("b")), 0);
+        let str_ast = Ast::new(AstKind::String(crate::wtf8::Wtf8Buf::from("b")), 0);
         let bool_ast = Ast::new(AstKind::Bool(true), 0);
         let null_ast = Ast::new(AstKind::Null, 0);
         let non_plain = Ast {
@@ -4371,7 +4441,7 @@ mod tests {
 
         assert_eq!(plain_string_literal(&str_ast), Some("b"));
         assert_eq!(plain_string_literal(&num_ast), None);
-        let mut non_plain_str = Ast::new(AstKind::String(crate::Wtf8Buf::from("b")), 0);
+        let mut non_plain_str = Ast::new(AstKind::String(crate::wtf8::Wtf8Buf::from("b")), 0);
         non_plain_str.keep_array = true;
         assert_eq!(plain_string_literal(&non_plain_str), None);
 
@@ -4387,7 +4457,7 @@ mod tests {
 
     #[test]
     fn partial_arg_outside_function_call_returns_u2000() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
         let frame = Frame::new_in(&arena);
         let ast = Ast::new(AstKind::PartialArg, 7);
@@ -4399,7 +4469,7 @@ mod tests {
 
     #[test]
     fn comparison_and_boolean_operators_with_non_literal_operands() {
-        let arena = Bump::new();
+        let mut ctx = Context::new();
         for (expr_src, expected) in [
             // Non-literal numeric comparisons bypass eval_literal_cmp and hit finish_comparison_op
             ("($a := 1; $b := 2; $a < $b)", "true"),
@@ -4439,9 +4509,9 @@ mod tests {
             ("true or (1 + \"x\")", "true"),
             ("5 - 3", "2"),
         ] {
-            let expr = JsonAta::new(expr_src, &arena).unwrap();
-            let out = expr.evaluate(None, None).unwrap();
-            assert_eq!(out.serialize(false), expected, "for {expr_src}");
+            let expr = Expression::parse(expr_src).unwrap();
+            let out = ctx.evaluate_empty(&expr).unwrap();
+            assert_eq!(out.to_json().as_deref(), Some(expected), "for {expr_src}");
         }
     }
 
@@ -4530,10 +4600,13 @@ mod tests {
         ];
 
         for &(expr_src, input, expected) in cases {
-            let arena = Bump::new();
-            let fused = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
-            let unfused =
-                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            let mut ctx = Context::new();
+            let fused = eval_timeboxed(&mut ctx, expr_src, Some(input), None, None)
+                .unwrap()
+                .to_json();
+            let unfused = eval_timeboxed(&mut ctx, expr_src, Some(input), Some(1000), None)
+                .unwrap()
+                .to_json();
             assert_eq!(
                 fused.as_deref(),
                 expected,
@@ -4543,7 +4616,7 @@ mod tests {
         }
 
         // Direct Value::Range and ArrayFlags::CONS tests against the unfused path
-        let arena = Bump::new();
+        let arena = Arena::new();
         let frame = Frame::new_in(&arena);
 
         let top_range = Value::range(&arena, 1, 5);
@@ -4636,10 +4709,13 @@ mod tests {
         ];
 
         for &(expr_src, input, expected) in cases {
-            let arena = Bump::new();
-            let fast = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
-            let slow =
-                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            let mut ctx = Context::new();
+            let fast = eval_timeboxed(&mut ctx, expr_src, Some(input), None, None)
+                .unwrap()
+                .to_json();
+            let slow = eval_timeboxed(&mut ctx, expr_src, Some(input), Some(1000), None)
+                .unwrap()
+                .to_json();
             assert_eq!(
                 fast.as_deref(),
                 expected,
@@ -4649,7 +4725,7 @@ mod tests {
         }
 
         // Direct Value::Range mixed inside Value::Array and inside nested arrays
-        let arena = Bump::new();
+        let arena = Arena::new();
         let frame = Frame::new_in(&arena);
 
         let mixed = Value::array(&arena, ArrayFlags::empty());
@@ -4730,10 +4806,13 @@ mod tests {
         ];
 
         for &(expr_src, input, expected) in ok_cases {
-            let arena = Bump::new();
-            let fast = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
-            let slow =
-                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            let mut ctx = Context::new();
+            let fast = eval_timeboxed(&mut ctx, expr_src, Some(input), None, None)
+                .unwrap()
+                .to_json();
+            let slow = eval_timeboxed(&mut ctx, expr_src, Some(input), Some(1000), None)
+                .unwrap()
+                .to_json();
             assert_eq!(
                 fast.as_deref(),
                 expected,
@@ -4755,13 +4834,15 @@ mod tests {
                 n.is_infinite() && n.is_sign_positive()
             }),
         ] {
-            let arena = Bump::new();
-            let fast_n = eval_timeboxed(&arena, expr_src, Some("{}"), None, None)
+            let mut ctx = Context::new();
+            let fast_n = eval_timeboxed(&mut ctx, expr_src, Some("{}"), None, None)
                 .unwrap()
-                .as_f64();
-            let slow_n = eval_timeboxed(&arena, expr_src, Some("{}"), Some(1000), None)
+                .as_f64()
+                .unwrap();
+            let slow_n = eval_timeboxed(&mut ctx, expr_src, Some("{}"), Some(1000), None)
                 .unwrap()
-                .as_f64();
+                .as_f64()
+                .unwrap();
             assert!(
                 check(fast_n),
                 "unexpected fast value {fast_n} for {expr_src}"
@@ -4796,10 +4877,10 @@ mod tests {
         ];
 
         for &(expr_src, input, expected_code) in err_cases {
-            let arena = Bump::new();
-            let fast_err = eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap_err();
+            let mut ctx = Context::new();
+            let fast_err = eval_timeboxed(&mut ctx, expr_src, Some(input), None, None).unwrap_err();
             let slow_err =
-                eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap_err();
+                eval_timeboxed(&mut ctx, expr_src, Some(input), Some(1000), None).unwrap_err();
             assert_eq!(
                 fast_err.code(),
                 expected_code,
@@ -5016,10 +5097,13 @@ mod tests {
         ];
 
         for &(expr_src, input, expected) in ok_cases {
-            let arena = Bump::new();
-            let fast = to_json(eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap());
-            let slow =
-                to_json(eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap());
+            let mut ctx = Context::new();
+            let fast = eval_timeboxed(&mut ctx, expr_src, Some(input), None, None)
+                .unwrap()
+                .to_json();
+            let slow = eval_timeboxed(&mut ctx, expr_src, Some(input), Some(1000), None)
+                .unwrap()
+                .to_json();
             assert_eq!(fast.as_deref(), expected, "fast mismatch for {expr_src}");
             assert_eq!(fast, slow, "fast != slow for {expr_src}");
         }
@@ -5096,10 +5180,10 @@ mod tests {
         ];
 
         for &(expr_src, input, expected_code) in err_cases {
-            let arena = Bump::new();
-            let fast_err = eval_timeboxed(&arena, expr_src, Some(input), None, None).unwrap_err();
+            let mut ctx = Context::new();
+            let fast_err = eval_timeboxed(&mut ctx, expr_src, Some(input), None, None).unwrap_err();
             let slow_err =
-                eval_timeboxed(&arena, expr_src, Some(input), Some(1000), None).unwrap_err();
+                eval_timeboxed(&mut ctx, expr_src, Some(input), Some(1000), None).unwrap_err();
             assert_eq!(
                 fast_err.code(),
                 expected_code,
@@ -5114,7 +5198,7 @@ mod tests {
 
     #[test]
     fn fast_path_helpers_cover_boundaries_and_fallbacks() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let frame = Frame::new_in(&arena);
 
         // is_plain_step
@@ -5124,7 +5208,7 @@ mod tests {
         with_keep_array.keep_array = true;
         assert!(!is_plain_step(&with_keep_array));
         let mut with_index = plain.clone();
-        with_index.index = Some("i".to_string());
+        with_index.modifiers_mut().index = Some("i".to_string());
         assert!(!is_plain_step(&with_index));
         let mut with_tuple = plain;
         with_tuple.tuple = true;
@@ -5348,15 +5432,15 @@ mod tests {
             .try_eval_bool(&non_plain_cmp_rhs, input, bound_frame)
             .is_none());
         let mut non_plain_fn_proc = crate::parser::parse(r#"$contains(s, "b")"#).unwrap();
-        if let AstKind::Function { ref mut proc, .. } = non_plain_fn_proc.kind {
-            proc.keep_array = true;
+        if let AstKind::Function(ref mut func) = non_plain_fn_proc.kind {
+            func.proc.keep_array = true;
         }
         assert!(eval
             .try_eval_bool(&non_plain_fn_proc, input, bound_frame)
             .is_none());
         let mut non_plain_fn_arg1 = crate::parser::parse(r#"$contains(s, "b")"#).unwrap();
-        if let AstKind::Function { ref mut args, .. } = non_plain_fn_arg1.kind {
-            args[1].keep_array = true;
+        if let AstKind::Function(ref mut func) = non_plain_fn_arg1.kind {
+            func.args[1].keep_array = true;
         }
         assert!(eval
             .try_eval_bool(&non_plain_fn_arg1, input, bound_frame)
@@ -5466,10 +5550,13 @@ mod tests {
         assert!(std::ptr::eq(deep_clone_value(s, &arena, &mut owned), s));
 
         // Direct Value::Range input in non-numeric filter predicate
-        let range_parsed = JsonAta::new("$r[$ > 2]", &arena).unwrap();
-        range_parsed.assign_var("r", Value::range(&arena, 1, 5));
+        let range_ast = crate::parser::parse("$r[$ > 2]").unwrap();
+        let range_frame = Frame::new_in(&arena);
+        range_frame.bind("r", Value::range(&arena, 1, 5));
         assert_eq!(
-            range_parsed.evaluate(None, None).unwrap().serialize(false),
+            eval.evaluate(&range_ast, Value::undefined(), &range_frame)
+                .unwrap()
+                .serialize(false),
             "[3,4,5]"
         );
 
@@ -5499,12 +5586,12 @@ mod tests {
             r#"{"orders":[{"codes":[["A"]]},{}]}"#,
         ] {
             assert_eq!(
-                JsonAta::new("orders.codes[0]", &arena)
+                Expression::parse("orders.codes[0]")
                     .unwrap()
-                    .evaluate(Some(doc), None)
+                    .evaluate_json(doc)
                     .unwrap()
-                    .serialize(false),
-                "\"A\"",
+                    .as_deref(),
+                Some("\"A\""),
                 "for {doc}"
             );
         }
@@ -5515,7 +5602,8 @@ mod tests {
             ("**.a", r#"{"x":{"a":1}}"#, 1),
             ("items[a = 1]", r#"{"items":[{"a":1}]}"#, 2),
         ] {
-            let err = eval_timeboxed(&arena, expr_src, Some(doc), Some(depth), None).unwrap_err();
+            let mut ctx = Context::new();
+            let err = eval_timeboxed(&mut ctx, expr_src, Some(doc), Some(depth), None).unwrap_err();
             assert_eq!(
                 err.code(),
                 "U1001",
@@ -5587,7 +5675,7 @@ mod tests {
             arr
         }
 
-        let arena = Bump::new();
+        let arena = Arena::new();
         let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
 
         let empty_obj = Value::object(&arena);
@@ -5784,7 +5872,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn parallel_filter_matches_sequential_for_hits_misses_and_fallbacks() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let count = 600usize;
         let arr = Value::array_with_capacity(&arena, count, ArrayFlags::empty());
         for i in 0..count {

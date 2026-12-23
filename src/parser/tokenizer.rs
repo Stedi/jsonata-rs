@@ -1,7 +1,8 @@
 use std::str::Chars;
 use std::{char, str};
 
-use crate::{CodePoint, Error, Result, Wtf8Buf};
+use crate::wtf8::{CodePoint, Wtf8Buf};
+use crate::{Error, Result};
 
 use super::RegexLiteral;
 
