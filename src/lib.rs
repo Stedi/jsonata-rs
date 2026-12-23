@@ -1094,6 +1094,30 @@ mod tests {
         assert_eq!(members[0], members[2]);
         assert_eq!(members[1], members[3]);
 
+        let pre_read =
+            JsonAta::new("($after := $pause(); [$after, $millis(), $now()])", &arena).unwrap();
+        pre_read.register_function("pause", 0, |ctx, _| {
+            let start = datetime::now_millis();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while datetime::now_millis() <= start && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(Value::number(ctx.arena, datetime::now_millis() as f64))
+        });
+        let before_eval = datetime::now_millis() as f64;
+        let pre_result = pre_read.evaluate(None, None).unwrap();
+        let pre_members: Vec<&Value<'_>> = pre_result.members().collect();
+        let after_pause = pre_members[0].as_f64();
+        let eval_millis = pre_members[1].as_f64();
+        assert!(
+            eval_millis >= before_eval && eval_millis < after_pause,
+            "Expected eval timestamp ({eval_millis}) in [{before_eval}, {after_pause})"
+        );
+        assert_eq!(
+            pre_members[2].as_str().as_ref(),
+            datetime::format_date(eval_millis, None, Some(0)).unwrap()
+        );
+
         let jsonata = JsonAta::new("$millis()", &arena).unwrap();
         let first = jsonata.evaluate(None, None).unwrap().as_f64();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);

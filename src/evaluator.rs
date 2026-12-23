@@ -127,7 +127,6 @@ struct EvaluatorInternal {
     started_at: Option<Instant>,
     max_depth: Option<usize>,
     time_limit: Option<usize>,
-    timestamp_millis: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -135,6 +134,7 @@ pub struct Evaluator<'a> {
     arena: &'a Bump,
     root_input: &'a Value<'a>,
     has_limits: bool,
+    timestamp_millis: i64,
     internal: RefCell<EvaluatorInternal>,
 }
 
@@ -151,22 +151,18 @@ impl<'a> Evaluator<'a> {
             arena,
             root_input,
             has_limits,
+            timestamp_millis: crate::datetime::now_millis(),
             internal: RefCell::new(EvaluatorInternal {
                 depth: 0,
                 started_at,
                 max_depth,
                 time_limit,
-                timestamp_millis: None,
             }),
         }
     }
 
     pub(crate) fn timestamp_millis(&self) -> i64 {
-        *self
-            .internal
-            .borrow_mut()
-            .timestamp_millis
-            .get_or_insert_with(crate::datetime::now_millis)
+        self.timestamp_millis
     }
 
     fn fn_context<'e>(
