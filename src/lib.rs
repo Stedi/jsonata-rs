@@ -157,6 +157,19 @@ impl BoundValue {
         }
     }
 
+    fn contains_range(&self) -> bool {
+        match self {
+            Self::Range(_, _) => true,
+            Self::Array(items, _) => items.iter().any(Self::contains_range),
+            Self::Object(entries) => entries.iter().any(|(_, value)| value.contains_range()),
+            Self::Undefined
+            | Self::Null
+            | Self::Bool(_)
+            | Self::Number(_)
+            | Self::String(_) => false,
+        }
+    }
+
     fn to_value<'a>(&self, arena: &'a Bump) -> &'a Value<'a> {
         match self {
             Self::Undefined => Value::undefined(),
@@ -283,6 +296,7 @@ impl From<ValueRef<'_>> for Binding {
 
 enum Entry {
     Data(StoredValue),
+    Dynamic(BoundValue),
     Function {
         arity: usize,
         implementation: Box<UserFn>,
@@ -357,7 +371,13 @@ impl Context {
     /// A [`ValueRef`] is copied, preserving sequences and replacing any
     /// functions (including nested ones) with undefined.
     pub fn bind(&mut self, name: impl Into<String>, value: impl Into<Binding>) -> &mut Self {
-        self.set_binding(name.into(), Entry::Data(StoredValue::new(&value.into().0)));
+        let bound = value.into().0;
+        let entry = if bound.contains_range() {
+            Entry::Dynamic(bound)
+        } else {
+            Entry::Data(StoredValue::new(&bound))
+        };
+        self.set_binding(name.into(), entry);
         self
     }
 
@@ -412,9 +432,9 @@ impl Context {
     }
 
     fn can_project(&self) -> bool {
-        self.bindings
-            .iter()
-            .all(|(name, entry)| matches!(entry, Entry::Data(_)) && lookup_builtin(name).is_none())
+        self.bindings.iter().all(|(name, entry)| {
+            matches!(entry, Entry::Data(_) | Entry::Dynamic(_)) && lookup_builtin(name).is_none()
+        })
     }
 
     fn evaluate_parsed<'a>(
@@ -428,6 +448,7 @@ impl Context {
         for (name, entry) in &self.bindings {
             let value = match entry {
                 Entry::Data(value) => value.get(),
+                Entry::Dynamic(value) => value.to_value(&self.arena),
                 Entry::Function {
                     arity,
                     implementation,
@@ -586,6 +607,75 @@ mod tests {
             moved.evaluate_empty(&expr)?.to_json().as_deref(),
             Some("[4]")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bound_ranges_keep_projection_and_reclaim_arena_storage() -> Result<()> {
+        let source = Bump::new();
+        let top = ValueRef(Value::range(&source, 1, 100));
+        let nested_array = Value::array(&source, ArrayFlags::empty());
+        nested_array.push(Value::range(&source, 1, 100));
+        let nested_object = Value::object(&source);
+        nested_object.insert("r", Value::range(&source, 1, 100));
+        let plain = Value::object(&source);
+        let plain_arr = Value::array(&source, ArrayFlags::empty());
+        plain_arr.push(Value::number(&source, 1));
+        plain_arr.push(Value::number(&source, 2));
+        plain.insert("a", plain_arr);
+
+        let mut ctx = Context::new();
+        ctx.bind("top", top)
+            .bind("nested_array", ValueRef(nested_array))
+            .bind("nested_object", ValueRef(nested_object))
+            .bind("plain", ValueRef(plain));
+        drop(source);
+
+        assert!(ctx.can_project());
+
+        // Non-range values still share persistent storage across evaluations.
+        let plain_expr = Expression::parse("$plain")?;
+        let doc = ctx.parse_json("{}")?;
+        let first_plain = ctx.evaluate(&plain_expr, doc)?;
+        let second_plain = ctx.evaluate(&plain_expr, doc)?;
+        assert!(std::ptr::eq(first_plain.0, second_plain.0));
+
+        // Top-level and nested ranges materialize into the evaluation arena on
+        // each evaluation so Range::nth allocations are reclaimed on reset.
+        let cases = [
+            ("$top", "$sum($top)", 5050_i64),
+            ("$nested_array", "$sum($nested_array[0])", 5050_i64),
+            ("$nested_object", "$sum($nested_object.r)", 5050_i64),
+        ];
+        for (ref_src, sum_src, expected) in cases {
+            let ref_expr = Expression::parse(ref_src)?;
+            let sum_expr = Expression::parse(sum_src)?;
+            ctx.reset();
+            let doc = ctx.parse_json("{}")?;
+            let first = ctx.evaluate(&ref_expr, doc)?;
+            let second = ctx.evaluate(&ref_expr, doc)?;
+            assert!(!std::ptr::eq(first.0, second.0), "{ref_src}");
+
+            assert_eq!(ctx.evaluate_json(&sum_expr, "{}")?, expected);
+            let available_before_reset = ctx.arena.chunk_capacity();
+            ctx.reset();
+            assert!(
+                ctx.arena.chunk_capacity() > available_before_reset,
+                "{sum_src}"
+            );
+            assert_eq!(ctx.evaluate_json(&sum_expr, "{}")?, expected);
+            let steady_bytes = ctx.arena.allocated_bytes();
+            for _ in 0..8 {
+                assert_eq!(ctx.evaluate_json(&sum_expr, "{}")?, expected);
+            }
+            assert_eq!(ctx.arena.allocated_bytes(), steady_bytes, "{sum_src}");
+        }
+
+        // Invalid JSON passed to bind_json returns InvalidJson cleanly.
+        assert!(matches!(
+            ctx.bind_json("bad", "{invalid"),
+            Err(Error::InvalidJson(_))
+        ));
         Ok(())
     }
 
