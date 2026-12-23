@@ -1,4 +1,4 @@
-use bumpalo::collections::{String as BumpString, Vec as BumpVec};
+use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 use regress::Range;
 
@@ -147,6 +147,19 @@ impl<'a> Matcher<'a> {
                 let mut utf16_pos = 0;
                 let mut utf16_byte = 0;
 
+                let shared_text: Option<&'a str> = if replacement.is_function() {
+                    let s = match text_input {
+                        Value::String(s) => match s.as_str() {
+                            Some(valid) => valid,
+                            None => context.arena.alloc_str(text),
+                        },
+                        _ => context.arena.alloc_str(text),
+                    };
+                    Some(s)
+                } else {
+                    None
+                };
+
                 for m in regex.find_iter(text).take(limit) {
                     if m.range().is_empty() {
                         return Err(Error::D1004ZeroLengthMatch(context.char_index));
@@ -165,8 +178,14 @@ impl<'a> Matcher<'a> {
                             let end = utf16_pos;
                             utf16_byte = m.end();
 
-                            let match_obj =
-                                replace_match_object(context.arena, regex, text, &m, start, end);
+                            let match_obj = replace_match_object(
+                                context.arena,
+                                regex,
+                                shared_text.unwrap_or(""),
+                                &m,
+                                start,
+                                end,
+                            );
                             result.push_str(&invoke_replacement(context, func, match_obj)?);
                         }
                         Value::String(replacement_str) => {
@@ -377,8 +396,8 @@ fn match_groups<'a>(arena: &'a Bump, input_str: &str, m: &regress::Match) -> &'a
 
 fn replace_match_object<'a>(
     arena: &'a Bump,
-    regex_literal: &RegexLiteral,
-    input_str: &str,
+    regex_literal: &'a RegexLiteral,
+    input_str: &'a str,
     m: &regress::Match,
     start: usize,
     end: usize,
@@ -392,8 +411,8 @@ fn replace_match_object<'a>(
     match_obj.insert("end", Value::number(arena, end as f64));
     match_obj.insert("groups", match_groups(arena, input_str, m));
     let next_fn = arena.alloc(Value::RegexNext {
-        regex: Box::new(regex_literal.clone()),
-        text: BumpString::from_str_in(input_str, arena),
+        regex: regex_literal,
+        text: input_str,
         offset: m.end(),
     });
     match_obj.insert("next", next_fn);
@@ -641,6 +660,83 @@ mod tests {
         assert_eq!(
             eval("$replace('abcdefghij', /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)/, '$10-$01-$00')"),
             r#""j-abcdefghij1-abcdefghij0""#
+        );
+    }
+
+    #[test]
+    fn regex_next_continuations_share_input_and_regex_storage() {
+        use super::{RegexLiteral, Value};
+
+        thread_local! {
+            static CAPTURED: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        let arena = Bump::new();
+
+        let expr = JsonAta::new("($m1 := /a/('abaca'); [$m1, $m1.next()])", &arena).unwrap();
+        let out = expr.evaluate(None, None).unwrap();
+        let matches: Vec<&Value<'_>> = out.members().collect();
+        let (
+            Value::RegexNext {
+                regex: r1,
+                text: t1,
+                offset: o1,
+            },
+            Value::RegexNext {
+                regex: r2,
+                text: t2,
+                offset: o2,
+            },
+        ) = (matches[0].get_entry("next"), matches[1].get_entry("next"))
+        else {
+            panic!("expected RegexNext continuations");
+        };
+        assert!(std::ptr::eq(*r1, *r2));
+        assert_eq!(t1.as_ptr(), t2.as_ptr());
+        assert_eq!((*o1, *o2), (1, 3));
+
+        CAPTURED.with(|c| c.borrow_mut().clear());
+        let input_val = Value::string(&arena, "abaca");
+        let input_ptr = match input_val {
+            Value::String(s) => s.as_str().expect("valid utf-8").as_ptr() as usize,
+            _ => unreachable!(),
+        };
+        let rep = JsonAta::new("$replace($s, /a/, $inspect)", &arena).unwrap();
+        rep.assign_var("s", input_val);
+        rep.register_function("inspect", 1, |ctx, args| {
+            let next = args[0].get_entry("next");
+            if let Value::RegexNext {
+                regex,
+                text,
+                offset,
+            } = next
+            {
+                CAPTURED.with(|c| {
+                    c.borrow_mut().push((
+                        (*regex as *const RegexLiteral) as usize,
+                        text.as_ptr() as usize,
+                        *offset,
+                    ));
+                });
+            }
+            Ok(Value::string(ctx.arena, "X"))
+        });
+        assert_eq!(
+            rep.evaluate(None, None).unwrap().serialize(false),
+            r#""XbXcX""#
+        );
+
+        let seen = CAPTURED.with(|c| c.borrow().clone());
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].0, seen[1].0);
+        assert_eq!(seen[1].0, seen[2].0);
+        assert_eq!(seen[0].1, input_ptr);
+        assert_eq!(seen[1].1, input_ptr);
+        assert_eq!(seen[2].1, input_ptr);
+        assert_eq!(
+            seen.iter().map(|entry| entry.2).collect::<Vec<_>>(),
+            vec![1, 3, 5]
         );
     }
 }

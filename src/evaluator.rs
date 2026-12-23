@@ -2254,10 +2254,10 @@ impl<'a> Evaluator<'a> {
                 self.apply_regex_boxed(char_index, regex_literal, evaluated_args)
             }
             Value::RegexNext {
-                ref regex,
-                ref text,
+                regex,
+                text,
                 offset,
-            } => self.build_regex_match_boxed(char_index, regex, text.as_str(), *offset, true),
+            } => self.build_regex_match_boxed(char_index, regex, text, *offset, true),
             _ => Err(Box::new(Error::T1006InvokedNonFunction(
                 char_index,
                 token.to_string(),
@@ -2364,7 +2364,7 @@ impl<'a> Evaluator<'a> {
     fn apply_regex_boxed(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         evaluated_args: &[&'a Value<'a>],
     ) -> EvalResult<&'a Value<'a>> {
         self.apply_regex(char_index, regex_literal, evaluated_args)
@@ -2375,8 +2375,8 @@ impl<'a> Evaluator<'a> {
     fn build_regex_match_boxed(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
-        text: &str,
+        regex_literal: &'a RegexLiteral,
+        text: &'a str,
         offset: usize,
         is_next: bool,
     ) -> EvalResult<&'a Value<'a>> {
@@ -2387,24 +2387,27 @@ impl<'a> Evaluator<'a> {
     fn apply_regex(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         evaluated_args: &[&'a Value<'a>],
     ) -> Result<&'a Value<'a>> {
         let Some(arg) = evaluated_args.first().copied() else {
             return Ok(Value::undefined());
         };
-        if !arg.is_string() {
+        let Value::String(ref s) = arg else {
             return Ok(Value::undefined());
-        }
-        let text = arg.as_str();
-        self.build_regex_match(char_index, regex_literal, &text, 0, false)
+        };
+        let text: &'a str = match s.as_str() {
+            Some(valid) => valid,
+            None => self.arena.alloc_str(&s.to_string_lossy()),
+        };
+        self.build_regex_match(char_index, regex_literal, text, 0, false)
     }
 
     fn build_regex_match(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
-        text: &str,
+        regex_literal: &'a RegexLiteral,
+        text: &'a str,
         offset: usize,
         is_next: bool,
     ) -> Result<&'a Value<'a>> {
@@ -2435,8 +2438,8 @@ impl<'a> Evaluator<'a> {
         }
         obj.insert("groups", groups);
         let next_fn = self.arena.alloc(Value::RegexNext {
-            regex: std::boxed::Box::new(regex_literal.clone()),
-            text: bumpalo::collections::String::from_str_in(text, self.arena),
+            regex: regex_literal,
+            text,
             offset: m.end(),
         });
         obj.insert("next", next_fn);
