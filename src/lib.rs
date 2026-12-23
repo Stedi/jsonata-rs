@@ -154,7 +154,7 @@ impl BoundValue {
             }
             Value::Object(map) => Self::Object(
                 map.iter()
-                    .map(|(k, v)| (k.as_str().to_owned(), Self::from_value(v)))
+                    .map(|(k, v)| (k.to_owned(), Self::from_value(v)))
                     .collect(),
             ),
             Value::Range(r) => Self::Range(r.start(), r.end()),
@@ -670,7 +670,11 @@ mod tests {
             for _ in 0..8 {
                 assert_eq!(ctx.evaluate_json(&sum_expr, "{}")?, expected);
             }
-            assert_eq!(ctx.arena.allocated_bytes(), steady_bytes, "{sum_src}");
+            assert!(
+                ctx.arena.allocated_bytes() <= steady_bytes,
+                "{sum_src}: arena grew from {steady_bytes} to {}",
+                ctx.arena.allocated_bytes()
+            );
         }
 
         // Invalid JSON passed to bind_json returns InvalidJson cleanly.

@@ -32,7 +32,7 @@ impl<'a> Frame<'a> {
             let entries = tuple.entries();
             let mut vec = BumpVec::with_capacity_in(entries.len(), arena);
             for (key, value) in entries {
-                vec.push((key.as_str(), *value));
+                vec.push((key, *value));
             }
             vec
         } else {

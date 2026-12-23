@@ -480,9 +480,8 @@ fn collect_keys<'a>(
     match value {
         Value::Object(map) => {
             for key in map.keys() {
-                let key_str = key.as_str();
-                if seen.insert(key_str) {
-                    result.push(Value::string(arena, key_str));
+                if seen.insert(key) {
+                    result.push(Value::string(arena, key));
                 }
             }
         }
@@ -2131,7 +2130,7 @@ fn deep_clone_value<'a>(arena: &'a Bump, value: &'a Value<'a>) -> &'a Value<'a> 
         Value::Object(map) => {
             let cloned = Value::object_with_capacity(arena, map.len());
             for (k, v) in map.iter() {
-                cloned.insert(k.as_str(), deep_clone_value(arena, v));
+                cloned.insert(k, deep_clone_value(arena, v));
             }
             cloned
         }

@@ -1,6 +1,6 @@
 use std::hash::BuildHasher;
 
-use bumpalo::collections::{String as BumpString, Vec as BumpVec};
+use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 use hashbrown::{DefaultHashBuilder, HashTable};
 
@@ -18,9 +18,13 @@ const VAL_STR_CACHE_SIZE: usize = 512;
 const VAL_STR_CACHE_MASK: usize = VAL_STR_CACHE_SIZE - 1;
 const VAL_STR_CACHE_MAX_LEN: usize = 32;
 const VAL_STR_CACHE_MIN_INPUT_LEN: usize = 1024;
+const KEY_STR_CACHE_SIZE: usize = 512;
+const KEY_STR_CACHE_MASK: usize = KEY_STR_CACHE_SIZE - 1;
+const KEY_STR_CACHE_MAX_LEN: usize = 32;
 
 const _: () = assert!(KEY_SLOT_COUNT.is_power_of_two() && KEY_SEEN_WORDS * 64 == KEY_SLOT_COUNT);
 const _: () = assert!(VAL_STR_CACHE_SIZE.is_power_of_two());
+const _: () = assert!(KEY_STR_CACHE_SIZE.is_power_of_two());
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_ARRAY_MIN_BYTES: usize = 2_097_152;
 #[cfg(not(target_arch = "wasm32"))]
@@ -322,18 +326,40 @@ fn intern_string_in<'a>(
     Value::string(arena, s)
 }
 
-fn dedup_entries_linear<'a>(slice: &mut [(BumpString<'a>, &'a Value<'a>)]) -> usize {
+#[inline]
+fn intern_key_in<'a>(
+    arena: &'a Bump,
+    cache: Option<&mut [Option<&'a str>; KEY_STR_CACHE_SIZE]>,
+    key: &str,
+    slot: usize,
+) -> &'a str {
+    if key.len() <= KEY_STR_CACHE_MAX_LEN {
+        if let Some(cache) = cache {
+            if let Some(entry) = cache.get_mut(slot & KEY_STR_CACHE_MASK) {
+                if let Some(cached) = *entry {
+                    if cached == key {
+                        return cached;
+                    }
+                }
+                let interned: &'a str = arena.alloc_str(key);
+                *entry = Some(interned);
+                return interned;
+            }
+        }
+    }
+    arena.alloc_str(key)
+}
+
+fn dedup_entries_linear<'a>(slice: &mut [(&'a str, &'a Value<'a>)]) -> usize {
     let mut write_len = 0usize;
     for i in 0..slice.len() {
         let (head, tail) = slice.split_at_mut(i);
-        let Some(((key, val), _)) = tail.split_first() else {
+        let Some((&(key_str, val), _)) = tail.split_first() else {
             break;
         };
-        let key_str = key.as_str();
-        let val = *val;
         if let Some((_, prev_val)) = head
             .get_mut(..write_len)
-            .and_then(|s| s.iter_mut().find(|(k, _)| k.as_str() == key_str))
+            .and_then(|s| s.iter_mut().find(|&&mut (k, _)| k == key_str))
         {
             *prev_val = val;
         } else {
@@ -347,7 +373,7 @@ fn dedup_entries_linear<'a>(slice: &mut [(BumpString<'a>, &'a Value<'a>)]) -> us
 }
 
 fn dedup_entries_hash<'a>(
-    slice: &mut [(BumpString<'a>, &'a Value<'a>)],
+    slice: &mut [(&'a str, &'a Value<'a>)],
     table: &mut HashTable<usize>,
     hasher_slot: &mut Option<DefaultHashBuilder>,
 ) -> usize {
@@ -356,14 +382,12 @@ fn dedup_entries_hash<'a>(
     table.reserve(slice.len(), |_| 0);
     let mut write_len = 0usize;
     for i in 0..slice.len() {
-        let Some((key, val)) = slice.get(i) else {
+        let Some(&(key_str, val)) = slice.get(i) else {
             break;
         };
-        let key_str = key.as_str();
-        let val = *val;
         let hash = hasher.hash_one(key_str);
         if let Some(&prev) = table.find(hash, |&idx| {
-            slice.get(idx).is_some_and(|(k, _)| k.as_str() == key_str)
+            slice.get(idx).is_some_and(|&(k, _)| k == key_str)
         }) {
             if let Some((_, prev_val)) = slice.get_mut(prev) {
                 *prev_val = val;
@@ -375,9 +399,7 @@ fn dedup_entries_hash<'a>(
             }
             write_len += 1;
             table.insert_unique(hash, new_idx, |&idx| {
-                slice
-                    .get(idx)
-                    .map_or(0, |(k, _)| hasher.hash_one(k.as_str()))
+                slice.get(idx).map_or(0, |&(k, _)| hasher.hash_one(k))
             });
         }
     }
@@ -966,19 +988,23 @@ struct JsonParser<'a, 'src> {
     #[cfg(not(target_arch = "wasm32"))]
     parallel_min_bytes: usize,
     scratch_vals: Vec<&'a Value<'a>>,
-    scratch_entries: Vec<(BumpString<'a>, &'a Value<'a>)>,
+    scratch_entries: Vec<(&'a str, &'a Value<'a>)>,
     dedup_table: HashTable<usize>,
     dedup_hasher: Option<DefaultHashBuilder>,
     unescape_buf: String,
     val_str_cache: Option<Box<[Option<&'a Value<'a>>; VAL_STR_CACHE_SIZE]>>,
+    key_str_cache: Option<Box<[Option<&'a str>; KEY_STR_CACHE_SIZE]>>,
 }
 
 impl<'a, 'src> JsonParser<'a, 'src> {
     fn new(arena: &'a Bump, input: &'src str) -> Self {
-        let val_str_cache = if input.len() >= VAL_STR_CACHE_MIN_INPUT_LEN {
-            Some(Box::new([None; VAL_STR_CACHE_SIZE]))
+        let (val_str_cache, key_str_cache) = if input.len() >= VAL_STR_CACHE_MIN_INPUT_LEN {
+            (
+                Some(Box::new([None; VAL_STR_CACHE_SIZE])),
+                Some(Box::new([None; KEY_STR_CACHE_SIZE])),
+            )
         } else {
-            None
+            (None, None)
         };
         Self {
             rest: input,
@@ -991,6 +1017,7 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             dedup_hasher: None,
             unescape_buf: String::new(),
             val_str_cache,
+            key_str_cache,
         }
     }
 
@@ -1006,6 +1033,7 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             dedup_hasher: None,
             unescape_buf: String::new(),
             val_str_cache: None,
+            key_str_cache: None,
         }
     }
 
@@ -1033,11 +1061,24 @@ impl<'a, 'src> JsonParser<'a, 'src> {
     }
 
     #[inline]
-    fn parse_key_with_slot(&mut self) -> Result<(BumpString<'a>, usize)> {
-        let arena = self.arena;
-        let key = self.parse_str_temp()?;
+    fn parse_key_with_slot(&mut self) -> Result<(&'a str, usize)> {
+        let after_open = self.rest.strip_prefix('"').unwrap_or(self.rest);
+        let pos = scan_string_special(after_open.as_bytes());
+        let key = if let Some((content, tail)) = after_open.split_at_checked(pos) {
+            if let Some(after_close) = tail.strip_prefix('"') {
+                self.rest = after_close;
+                content
+            } else {
+                let _ = self.parse_str_slow(after_open, pos)?;
+                self.unescape_buf.as_str()
+            }
+        } else {
+            let _ = self.parse_str_slow(after_open, pos)?;
+            self.unescape_buf.as_str()
+        };
         let slot = fast_key_slot(key.as_bytes());
-        Ok((BumpString::from_str_in(key, arena), slot))
+        let interned = intern_key_in(self.arena, self.key_str_cache.as_deref_mut(), key, slot);
+        Ok((interned, slot))
     }
 
     #[inline]
@@ -1412,10 +1453,11 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         };
 
         let mut entries = BumpVec::with_capacity_in(write_len, arena);
-        entries.extend(self.scratch_entries.drain(start..).take(write_len));
+        entries.extend_from_slice(slice.get(..write_len).unwrap_or(&[]));
+        self.scratch_entries.truncate(start);
         Ok(Value::object_from_map(
             arena,
-            ObjectMap::from_unique_entries_in(entries, arena),
+            ObjectMap::from_unique_entries(entries),
         ))
     }
 
@@ -1683,7 +1725,10 @@ impl<'a, 'src> JsonParser<'a, 'src> {
                     object.reserve(fields.len());
                 }
                 let val = self.parse_projected(child_mask, depth + 1)?;
-                object.insert(BumpString::from_str_in(key_str, arena), val);
+                let slot = fast_key_slot(key_str.as_bytes());
+                let interned =
+                    intern_key_in(arena, self.key_str_cache.as_deref_mut(), key_str, slot);
+                object.insert(interned, val);
             } else {
                 self.skip_value(depth + 1)?;
             }
@@ -1864,6 +1909,31 @@ mod tests {
         assert_eq!(val.get_entry("empty_arr").len(), 0);
         assert!(val.get_entry("empty_obj").is_object());
         assert_eq!(val.get_entry("empty_obj").entries().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn key_interning_shares_repeated_keys_and_skips_long_keys() -> Result<()> {
+        let arena = Bump::new();
+        let long_key = "k".repeat(KEY_STR_CACHE_MAX_LEN + 1);
+        let mut items = Vec::with_capacity(40);
+        for i in 0..40 {
+            items.push(format!(
+                r#"{{"status":"ok","count":{i},"{long_key}":{i},"pad":"0123456789abcdef0123456789"}}"#
+            ));
+        }
+        let doc = format!("[{}]", items.join(","));
+        assert!(doc.len() >= VAL_STR_CACHE_MIN_INPUT_LEN);
+
+        let arr = Value::from_json_str(&arena, &doc)?;
+        let first_keys: Vec<&str> = arr.get_member(0).entries().map(|(k, _)| k).collect();
+        let second_keys: Vec<&str> = arr.get_member(1).entries().map(|(k, _)| k).collect();
+        assert_eq!(first_keys, second_keys);
+        // Short keys (<= KEY_STR_CACHE_MAX_LEN) share the exact same arena pointer.
+        assert!(std::ptr::eq(first_keys[0], second_keys[0]));
+        assert!(std::ptr::eq(first_keys[1], second_keys[1]));
+        // Keys exceeding KEY_STR_CACHE_MAX_LEN are not cached.
+        assert!(!std::ptr::eq(first_keys[2], second_keys[2]));
         Ok(())
     }
 
@@ -2204,10 +2274,8 @@ mod tests {
         assert_eq!(fast_key_slot(b""), 0);
 
         let dup_empty = Value::from_json_str(&arena, r#"{"":1,"":2,"":3}"#)?;
-        let dup_empty_entries: Vec<(&str, f64)> = dup_empty
-            .entries()
-            .map(|(k, v)| (k.as_str(), v.as_f64()))
-            .collect();
+        let dup_empty_entries: Vec<(&str, f64)> =
+            dup_empty.entries().map(|(k, v)| (k, v.as_f64())).collect();
         assert_eq!(dup_empty_entries, vec![("", 3.0)]);
 
         let c0 = "aaaa_0_zzzz";
@@ -2222,7 +2290,7 @@ mod tests {
         )?;
         let entries: Vec<(&str, f64)> = small_colliding_dup
             .entries()
-            .map(|(k, v)| (k.as_str(), v.as_f64()))
+            .map(|(k, v)| (k, v.as_f64()))
             .collect();
         assert_eq!(entries, vec![(c0, 10.0), (c1, 20.0), (c2, 3.0)]);
 
@@ -2910,8 +2978,8 @@ mod conformance_tests {
             (Value::Object(a), Value::Object(b)) => {
                 assert_eq!(a.len(), b.len(), "object length mismatch for {context}");
                 for (k, av) in a.iter() {
-                    let bv = b.get(k.as_str()).unwrap_or_else(|| {
-                        panic!("extra key {:?} in actual object for {context}", k.as_str())
+                    let bv = b.get(k).unwrap_or_else(|| {
+                        panic!("extra key {k:?} in actual object for {context}")
                     });
                     assert_values_match_serde(av, bv, &format!("{context}.{k}"));
                 }

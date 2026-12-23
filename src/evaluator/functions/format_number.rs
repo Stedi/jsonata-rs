@@ -573,7 +573,7 @@ pub fn fn_format_number<'a>(
     let mut props = DecimalFormat::default();
     if let Some(opts) = opts {
         for (k, v) in opts.entries() {
-            match k.as_str() {
+            match k {
                 "decimal-separator" => props.decimal_separator = read_option_char(v, &context)?,
                 "grouping-separator" => {
                     props.grouping_separator = read_option_char(v, &context)?;

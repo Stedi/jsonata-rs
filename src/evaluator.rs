@@ -3826,7 +3826,7 @@ fn deep_clone_value<'a>(
         Value::Object(entries) => {
             let cloned = Value::object_with_capacity(arena, entries.len());
             for (key, val) in entries.iter() {
-                cloned.insert(key.as_str(), deep_clone_value(val, arena, owned));
+                cloned.insert(key, deep_clone_value(val, arena, owned));
             }
             owned.insert(cloned as *const Value<'a>);
             cloned

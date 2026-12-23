@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
-use bumpalo::collections::String as BumpString;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 
@@ -243,10 +242,7 @@ impl<'a> Value<'a> {
     pub fn object_from(map: &ObjectMap<'a>, arena: &'a Bump) -> &'a mut Value<'a> {
         let result = Value::object_with_capacity(arena, map.len());
         if let Value::Object(o) = result {
-            o.extend(
-                map.iter()
-                    .map(|(k, v)| (BumpString::from_str_in(k.as_str(), arena), *v)),
-            );
+            o.extend(map.iter().map(|(k, &v)| (k, v)));
         }
         result
     }
@@ -568,7 +564,8 @@ impl<'a> Value<'a> {
     pub fn insert(&mut self, key: &str, value: &'a Value<'a>) {
         match *self {
             Value::Object(ref mut map) => {
-                map.insert(BumpString::from_str_in(key, map.allocator()), value);
+                let key = map.allocator().alloc_str(key);
+                map.insert(key, value);
             }
             _ => panic!("Not an object"),
         }

@@ -132,7 +132,7 @@ impl<'a> Iterator for ValueEntries<'a> {
         self.0
             .as_mut()
             .and_then(Iterator::next)
-            .map(|(k, v)| (k.as_str(), ValueRef(v)))
+            .map(|(k, &v)| (k, ValueRef(v)))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -145,7 +145,7 @@ impl DoubleEndedIterator for ValueEntries<'_> {
         self.0
             .as_mut()
             .and_then(DoubleEndedIterator::next_back)
-            .map(|(k, v)| (k.as_str(), ValueRef(v)))
+            .map(|(k, &v)| (k, ValueRef(v)))
     }
 }
 
