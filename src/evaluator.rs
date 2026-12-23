@@ -2253,25 +2253,14 @@ impl<'a> Evaluator<'a> {
         frame: &Frame<'a>,
         chained: bool,
     ) -> Result<&'a Value<'a>> {
-        if input.is_undefined() {
-            return Ok(Value::undefined());
-        }
         let is_tuple_stream = input.has_flags(ArrayFlags::TUPLE_STREAM);
         let flags = if is_tuple_stream {
             ArrayFlags::SEQUENCE | ArrayFlags::TUPLE_STREAM
         } else {
             ArrayFlags::SEQUENCE
         };
-        let finish = |result: Option<&'a mut Value<'a>>| -> &'a Value<'a> {
-            match result {
-                Some(r) => r,
-                None if is_tuple_stream => Value::array(self.arena, flags),
-                None => Value::undefined(),
-            }
-        };
-
-        if input.is_array() && input.is_empty() {
-            return Ok(finish(None));
+        if input.is_undefined() {
+            return Ok(Value::array(self.arena, flags));
         }
 
         if !is_tuple_stream
@@ -2279,19 +2268,17 @@ impl<'a> Evaluator<'a> {
             && is_guaranteed_non_numeric_predicate(predicate, *frame)
         {
             if let Value::Array(items, _) = input {
-                let mut result: Option<&'a mut Value<'a>> = None;
+                let result = Value::array(self.arena, flags);
                 for &item in items.iter() {
                     let matched = match self.try_eval_bool(predicate, item, *frame) {
                         Some(res) => res?,
                         None => self.evaluate(predicate, item, frame)?.is_truthy_checked()?,
                     };
                     if matched {
-                        result
-                            .get_or_insert_with(|| Value::array(self.arena, flags))
-                            .push(item);
+                        result.push(item);
                     }
                 }
-                return Ok(finish(result));
+                return Ok(result);
             } else if !input.is_array() {
                 let matched = match self.try_eval_bool(predicate, input, *frame) {
                     Some(res) => res?,
@@ -2302,12 +2289,12 @@ impl<'a> Evaluator<'a> {
                 return Ok(if matched {
                     Value::wrap_in_array(self.arena, input, flags)
                 } else {
-                    Value::undefined()
+                    Value::array(self.arena, flags)
                 });
             }
         }
 
-        let mut result: Option<&'a mut Value<'a>> = None;
+        let result = Value::array(self.arena, flags);
         let input = Value::wrap_in_array_if_needed(self.arena, input, ArrayFlags::empty());
 
         let get_index = |n: f64| -> Option<usize> {
@@ -2321,7 +2308,7 @@ impl<'a> Evaluator<'a> {
 
         if let Some(name) = plain_filter_var(predicate, is_tuple_stream) {
             if input.is_empty() {
-                return Ok(finish(result));
+                return Ok(result);
             }
             let val = self.evaluate_var(name, input, frame)?;
             if val.is_valid_number()? {
@@ -2331,35 +2318,29 @@ impl<'a> Evaluator<'a> {
                         if chained && item.is_array() {
                             return Ok(item);
                         }
-                        result
-                            .get_or_insert_with(|| Value::array(self.arena, flags))
-                            .push(item);
+                        result.push(item);
                     }
                 }
             } else if val.is_array_of_valid_numbers()? {
                 for (item_index, item) in input.members().enumerate() {
                     val.members().for_each(|v| {
                         if get_index(v.as_f64()) == Some(item_index) {
-                            result
-                                .get_or_insert_with(|| Value::array(self.arena, flags))
-                                .push(item);
+                            result.push(item);
                         }
                     });
                 }
             } else if val.is_truthy_checked()? {
                 for item in input.members() {
-                    result
-                        .get_or_insert_with(|| Value::array(self.arena, flags))
-                        .push(item);
+                    result.push(item);
                 }
             }
-            return Ok(finish(result));
+            return Ok(result);
         }
 
         let mut position = None;
         let mut same_position = true;
 
-        let mut push_if_matched = |result: &mut Option<&'a mut Value<'a>>,
+        let mut push_if_matched = |result: &mut Value<'a>,
                                    index: &'a Value<'a>,
                                    item_index: usize,
                                    item: &'a Value<'a>|
@@ -2373,9 +2354,7 @@ impl<'a> Evaluator<'a> {
                     }
                     position = resolved;
                     if resolved == Some(item_index) {
-                        result
-                            .get_or_insert_with(|| Value::array(self.arena, flags))
-                            .push(item);
+                        result.push(item);
                     }
                 }
                 Value::Array(..) | Value::Range(..) => {
@@ -2383,23 +2362,17 @@ impl<'a> Evaluator<'a> {
                     if index.is_array_of_valid_numbers()? {
                         index.members().for_each(|v| {
                             if get_index(v.as_f64()) == Some(item_index) {
-                                result
-                                    .get_or_insert_with(|| Value::array(self.arena, flags))
-                                    .push(item);
+                                result.push(item);
                             }
                         });
                     } else if index.is_truthy_checked()? {
-                        result
-                            .get_or_insert_with(|| Value::array(self.arena, flags))
-                            .push(item);
+                        result.push(item);
                     }
                 }
                 _ => {
                     same_position = false;
                     if index.is_truthy_checked()? {
-                        result
-                            .get_or_insert_with(|| Value::array(self.arena, flags))
-                            .push(item);
+                        result.push(item);
                     }
                 }
             }
@@ -2414,7 +2387,7 @@ impl<'a> Evaluator<'a> {
                         if item.is_array() {
                             return Ok(item);
                         } else {
-                            return Ok(Value::wrap_in_array(self.arena, item, flags));
+                            result.push(item);
                         }
                     }
                 }
@@ -2424,18 +2397,15 @@ impl<'a> Evaluator<'a> {
                     if let Value::Array(items, _) = input {
                         for (item_index, &item) in items.iter().enumerate() {
                             let index = self.evaluate(predicate, item, frame)?;
-                            push_if_matched(&mut result, index, item_index, item)?;
+                            push_if_matched(result, index, item_index, item)?;
                         }
-                        if let Some(res) = result {
-                            if chained && same_position && res.len() == 1 {
-                                let only = res.get_member(0);
-                                if only.is_array() {
-                                    return Ok(only);
-                                }
+                        if chained && same_position && result.len() == 1 {
+                            let only = result.get_member(0);
+                            if only.is_array() {
+                                return Ok(only);
                             }
-                            return Ok(res);
                         }
-                        return Ok(Value::undefined());
+                        return Ok(result);
                     }
                 }
                 for (item_index, item) in input.members().enumerate() {
@@ -2445,12 +2415,12 @@ impl<'a> Evaluator<'a> {
                     } else {
                         self.evaluate(predicate, item, frame)?
                     };
-                    push_if_matched(&mut result, index, item_index, item)?;
+                    push_if_matched(result, index, item_index, item)?;
                 }
             }
         }
 
-        Ok(finish(result))
+        Ok(result)
     }
 
     fn evaluate_wildcard(&self, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
@@ -4829,13 +4799,41 @@ mod tests {
             "[3,4,5]"
         );
 
-        // Direct evaluate_filter on empty non-tuple result avoids empty sequence allocation
+        // Direct evaluate_filter on empty/undefined/non-matching inputs returns an empty sequence
         let empty_arr = Value::array(&arena, ArrayFlags::empty());
         let eq_pred = crate::parser::parse("a = 1").unwrap();
-        let empty_filter_res = eval
-            .evaluate_filter(&eq_pred, empty_arr, &frame, false)
-            .unwrap();
-        assert!(empty_filter_res.is_undefined());
+        let true_pred = crate::parser::parse("true").unwrap();
+        let non_matching_obj = Value::from_json_str(&arena, r#"{"a":2}"#).unwrap();
+        for (pred, filter_input) in [
+            (&eq_pred, empty_arr as &Value<'_>),
+            (&true_pred, Value::undefined()),
+            (&eq_pred, non_matching_obj),
+        ] {
+            let empty_filter_res = eval
+                .evaluate_filter(pred, filter_input, &frame, false)
+                .unwrap();
+            assert!(
+                empty_filter_res.is_array()
+                    && empty_filter_res.is_empty()
+                    && empty_filter_res.has_flags(ArrayFlags::SEQUENCE)
+            );
+        }
+
+        // Step flattening when filter returns an empty sequence on empty array or missing field
+        for doc in [
+            r#"{"orders":[{"codes":[["A"]]},{"codes":[]}]}"#,
+            r#"{"orders":[{"codes":[["A"]]},{}]}"#,
+        ] {
+            assert_eq!(
+                JsonAta::new("orders.codes[0]", &arena)
+                    .unwrap()
+                    .evaluate(Some(doc), None)
+                    .unwrap()
+                    .serialize(false),
+                "\"A\"",
+                "for {doc}"
+            );
+        }
 
         // max_depth limits must not be bypassed by fast paths
         for (expr_src, doc, depth) in [
