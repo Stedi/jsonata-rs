@@ -277,13 +277,11 @@ pub(super) fn stringify<'a>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Arena, Error, JsonAta};
 
     #[test]
     fn excess_and_invalid_arguments_report_one_based_position() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr, expected) in [
             ("$lowercase(1)", 1),
             ("$uppercase('a', 'b')", 2),

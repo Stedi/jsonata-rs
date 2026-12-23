@@ -1,9 +1,8 @@
-use bumpalo::Bump;
-use jsonata_rs::{Error, JsonAta, Result};
+use jsonata_rs::{Arena, Error, JsonAta, Result};
 
 #[test]
 fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
-    let arena = Bump::new();
+    let arena = Arena::new();
     for (expr, index) in [
         ("$pad('x', 3, 5)", 3),
         ("$pad('long', 1, false)", 3),
@@ -36,7 +35,7 @@ fn invalid_string_arguments_report_the_supplied_position() -> Result<()> {
 
 #[test]
 fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
-    let arena = Bump::new();
+    let arena = Arena::new();
     for (expr, code) in [
         ("$replace('a', 'b', -0.5)", "D3011"),
         ("$split(',', -1)", "D3020"),
@@ -71,7 +70,7 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
 
 #[test]
 fn incompatible_context_is_distinct_from_invalid_arguments() -> Result<()> {
-    let arena = Bump::new();
+    let arena = Arena::new();
     for expr in [
         "$length()",
         "$trim()",

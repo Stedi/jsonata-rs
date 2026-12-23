@@ -1,5 +1,4 @@
-use bumpalo::Bump;
-use jsonata_rs::{ArrayFlags, JsonAta, Value};
+use jsonata_rs::{Arena, ArrayFlags, JsonAta, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,7 +82,7 @@ fn run_fixture(
     resource: &Path,
     dataset_cache: &mut HashMap<(String, String), String>,
 ) {
-    let arena = Bump::new();
+    let arena = Arena::new();
     let content = fs::read_to_string(resource)
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", resource.display()));
     let test_jsonata = JsonAta::new(&content, &arena)

@@ -1,7 +1,6 @@
 #![cfg(test)]
 
-use bumpalo::Bump;
-use jsonata_rs::{ArrayFlags, Error, JsonAta, Value};
+use jsonata_rs::{Arena, ArrayFlags, Error, JsonAta, Value};
 use std::fs;
 use std::path;
 
@@ -88,7 +87,7 @@ fn assert_error(case: &Value<'_>, error: &Error, expr: &str) {
 }
 
 fn test_case(resource: &str) {
-    let arena = Bump::new();
+    let arena = Arena::new();
     let test_jsonata = JsonAta::new(
         &fs::read_to_string(path::Path::new(resource)).unwrap(),
         &arena,

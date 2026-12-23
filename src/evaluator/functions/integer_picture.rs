@@ -666,13 +666,11 @@ pub fn fn_parse_integer<'a>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Arena, Error, JsonAta};
 
     #[test]
     fn format_integer_rejects_non_finite_numbers() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for expr in [
             r#"$formatInteger(1 / 0, "1")"#,
             r#"$formatInteger(-1 / 0, "1")"#,
@@ -694,7 +692,7 @@ mod tests {
 
     #[test]
     fn parse_integer_rejects_non_finite_overflow() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let huge = "9".repeat(400);
         let expr = format!(r#"$parseInteger("{huge}", "1")"#);
         let parsed = JsonAta::new(&expr, &arena).unwrap();
@@ -707,7 +705,7 @@ mod tests {
 
     #[test]
     fn format_integer_grouping_ordinals_and_roman_limit() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval_str = |expr: &str| {
             let parsed = JsonAta::new(expr, &arena).unwrap();
             parsed.evaluate(None, None).unwrap().as_str().into_owned()
@@ -741,7 +739,7 @@ mod tests {
 
     #[test]
     fn parse_integer_roman_negative_and_non_ascii_digits() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval_num = |expr: &str| {
             let parsed = JsonAta::new(expr, &arena).unwrap();
             parsed.evaluate(None, None).unwrap().as_f64()

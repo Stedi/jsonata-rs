@@ -527,7 +527,7 @@ fn parse_object(parser: &mut Parser) -> Result<Object> {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
+    use crate::Arena;
 
     use super::{AstKind, BinaryOp};
     use crate::{Error, Expression, JsonAta};
@@ -646,7 +646,7 @@ mod tests {
         ];
 
         for (expr, expected) in cases {
-            let arena = Bump::new();
+            let arena = Arena::new();
             let compiled = JsonAta::new(expr, &arena).unwrap();
             let result = compiled.evaluate(Some(data), None).unwrap();
             assert_eq!(result.serialize(false), expected, "expr: `{expr}`");

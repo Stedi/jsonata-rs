@@ -546,7 +546,7 @@ impl<'a> Analyzer<'a> {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
+    use crate::Arena;
 
     use super::{builtin_uses_implicit_ctx, has_modifiers, FieldMask};
     use crate::{Expression, Value};
@@ -555,11 +555,11 @@ mod tests {
         let expr = Expression::parse(expr_str).unwrap();
         let mask = FieldMask::from_ast(expr.ast());
 
-        let arena_full = Bump::new();
+        let arena_full = Arena::new();
         let full_input = Value::from_json_str(&arena_full, json).unwrap();
         let full_res = expr.evaluate(&arena_full, full_input).unwrap();
 
-        let arena_proj = Bump::new();
+        let arena_proj = Arena::new();
         let proj_input = Value::from_json_str_projected(&arena_proj, json, mask.as_ref()).unwrap();
         let proj_res = expr.evaluate(&arena_proj, proj_input).unwrap();
 
@@ -897,8 +897,8 @@ mod tests {
 
             // Also exercise Expression::evaluate_json (above PROJECTION_MIN_BYTES).
             let compiled = Expression::parse(expr).unwrap();
-            let arena_a = Bump::new();
-            let arena_b = Bump::new();
+            let arena_a = Arena::new();
+            let arena_b = Arena::new();
             let via_eval_json = compiled.evaluate_json(&arena_a, doc).unwrap();
             let full_val = Value::from_json_str(&arena_b, doc).unwrap();
             let via_full = compiled.evaluate(&arena_b, full_val).unwrap();
@@ -927,7 +927,7 @@ mod tests {
         assert!(mask.is_some());
 
         // Malformed JSON inside a skipped key must still return InvalidJson.
-        let arena = Bump::new();
+        let arena = Arena::new();
         let bad = r#"{"a": {"b": 1}, "skipped": [1, 2, tru]}"#;
         assert!(Value::from_json_str_projected(&arena, bad, mask.as_ref()).is_err());
 
@@ -1040,8 +1040,8 @@ mod tests {
         ] {
             assert_projected_matches_full(expr, &doc);
             let compiled = Expression::parse(expr).unwrap();
-            let arena_a = Bump::new();
-            let arena_b = Bump::new();
+            let arena_a = Arena::new();
+            let arena_b = Arena::new();
             let via_eval_json = compiled.evaluate_json(&arena_a, &doc).unwrap();
             let full_val = Value::from_json_str(&arena_b, &doc).unwrap();
             let via_full = compiled.evaluate(&arena_b, full_val).unwrap();
@@ -1053,7 +1053,7 @@ mod tests {
 
         // Predicate error inside $count((items)[...]) must not be suppressed.
         let err_expr = Expression::parse(r#"$count((items)[price < "bad"])"#).unwrap();
-        let arena = Bump::new();
+        let arena = Arena::new();
         assert!(err_expr.evaluate_json(&arena, &doc).is_err());
 
         // Non-last block expression is consumed as Full; 2-arg $each does not use implicit ctx.

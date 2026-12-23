@@ -24,30 +24,35 @@ Read the [complete documentation](https://docs.jsonata.org/overview.html).
 
 ## Getting started
 
-The API is not ergonomic (yet), as you must provide a [`bumpalo`](https://github.com/fitzgen/bumpalo) arena.
+Use `jsonata_rs::Arena` to store evaluation results. When migrating from
+`bumpalo::Bump`, replace `Bump::new()` with `Arena::new()` and keep passing
+`&arena` to `JsonAta` and `Expression`. You can remove your direct dependency on
+`bumpalo` if you used it only for evaluation.
+
+Call `arena.reset()` between batches after releasing all results and bound
+expressions. Resetting frees the syntax trees and regexes held by functions
+and reuses the bump allocator for ordinary values.
 
 First, add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
 jsonata-rs = "0"
-bumpalo = "3.9.1"
 ```
 
 Then you can evaluate an expression with JSON input like this:
 
 ```rust
-use bumpalo::Bump;
-use jsonata_rs::JsonAta;
+use jsonata_rs::{Arena, JsonAta};
 
 // Create an arena for allocating values
-let arena = Bump::new();
+let arena = Arena::new();
 
 // Provide some JSON input. This could be read from a file or come from the network.
-let input = r#"{ "name": "world" }";
+let input = r#"{ "name": "world" }"#;
 
 // The JSONata expression to evaluate
-let expr = r#""Hello, " & name & "!"";
+let expr = r#""Hello, " & name & "!""#;
 
 // Parse the expression
 let jsonata = JsonAta::new(expr, &arena).unwrap();

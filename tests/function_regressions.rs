@@ -1,9 +1,8 @@
-use bumpalo::Bump;
-use jsonata_rs::{ArrayFlags, JsonAta, Value};
+use jsonata_rs::{Arena, ArrayFlags, JsonAta, Value};
 
 #[test]
 fn boolean_of_value_range() {
-    let arena = Bump::new();
+    let arena = Arena::new();
 
     for (start, end, expected) in [(0, 0, false), (1, 1, true), (0, 1, true), (-1, 0, true)] {
         let jsonata = JsonAta::new("$boolean($r)", &arena).unwrap();
@@ -19,7 +18,7 @@ fn boolean_of_value_range() {
 
 #[test]
 fn sort_large_array_does_not_stack_overflow() {
-    let arena = Bump::new();
+    let arena = Arena::new();
     let count = 20_000usize;
     let arr = Value::array_with_capacity(&arena, count, ArrayFlags::empty());
     for n in (0..count).rev() {
@@ -37,7 +36,7 @@ fn sort_large_array_does_not_stack_overflow() {
 
 #[test]
 fn range_values_work_with_reduce_zip_sort_and_single() {
-    let arena = Bump::new();
+    let arena = Arena::new();
 
     let reduce = JsonAta::new("$reduce($r, function($a, $b) { $a + $b })", &arena).unwrap();
     reduce.assign_var("r", Value::range(&arena, 1, 4));
@@ -66,7 +65,7 @@ fn range_values_work_with_reduce_zip_sort_and_single() {
 
 #[test]
 fn reverse_wraps_scalar_and_requires_argument() {
-    let arena = Bump::new();
+    let arena = Arena::new();
     for (expr_src, expected) in [
         ("$reverse(1)", "[1]"),
         (r#"$reverse("abc")"#, r#"["abc"]"#),
@@ -91,7 +90,7 @@ fn reverse_wraps_scalar_and_requires_argument() {
 
 #[test]
 fn builtin_argument_validation_context_and_range_support() {
-    let arena = Bump::new();
+    let arena = Arena::new();
 
     // $count and $append handle Value::Range directly without miscounting or panicking
     let count_range = JsonAta::new("$count($r)", &arena).unwrap();

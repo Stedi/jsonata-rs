@@ -778,13 +778,11 @@ pub fn fn_format_number<'a>(
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::JsonAta;
+    use crate::{Arena, JsonAta};
 
     #[test]
     fn empty_exponent_separator_raises_d3093_while_passive_e_stays_literal() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for pic in ["0e", "0e euro", "$0e"] {
             let expr = JsonAta::new(&format!(r#"$formatNumber(123, "{pic}")"#), &arena).unwrap();
             let err = expr.evaluate(Some("{}"), None).unwrap_err();
@@ -804,7 +802,7 @@ mod tests {
 
     #[test]
     fn format_number_applies_custom_decimal_format_options() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval_str = |expr: &str| {
             JsonAta::new(expr, &arena)
                 .unwrap()

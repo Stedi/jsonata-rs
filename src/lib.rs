@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::OnceLock;
 
-use bumpalo::Bump;
-
+mod arena;
 mod datetime;
 mod errors;
 mod evaluator;
 mod parser;
 mod wtf8;
 
+pub use arena::Arena;
 pub use errors::Error;
 pub use evaluator::functions::FunctionContext;
 pub use evaluator::value::{ArrayFlags, ObjectIter, ObjectKeys, ObjectMap, ObjectValues, Value};
@@ -22,7 +22,7 @@ use parser::ast::Ast;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn wrap_root_input<'a>(arena: &'a Bump, input: &'a Value<'a>) -> &'a Value<'a> {
+fn wrap_root_input<'a>(arena: &'a Arena, input: &'a Value<'a>) -> &'a Value<'a> {
     if input.is_array() && !input.has_flags(ArrayFlags::WRAPPED) {
         Value::wrap_in_array(arena, input, ArrayFlags::WRAPPED)
     } else {
@@ -60,7 +60,7 @@ impl Expression {
     /// # Errors
     ///
     /// Returns an [`Error`] if evaluation fails.
-    pub fn evaluate<'a>(&self, arena: &'a Bump, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
+    pub fn evaluate<'a>(&self, arena: &'a Arena, input: &'a Value<'a>) -> Result<&'a Value<'a>> {
         self.evaluate_timeboxed(arena, input, None, None)
     }
 
@@ -71,7 +71,7 @@ impl Expression {
     /// Returns an [`Error`] if evaluation fails or exceeds `max_depth` or `time_limit`.
     pub fn evaluate_timeboxed<'a>(
         &self,
-        arena: &'a Bump,
+        arena: &'a Arena,
         input: &'a Value<'a>,
         max_depth: Option<usize>,
         time_limit: Option<usize>,
@@ -87,7 +87,7 @@ impl Expression {
     /// # Errors
     ///
     /// Returns an [`Error`] if `input` is invalid JSON or evaluation fails.
-    pub fn evaluate_json<'a>(&self, arena: &'a Bump, input: &str) -> Result<&'a Value<'a>> {
+    pub fn evaluate_json<'a>(&self, arena: &'a Arena, input: &str) -> Result<&'a Value<'a>> {
         let input = if input.len() >= PROJECTION_MIN_BYTES {
             let mask = self
                 .field_mask
@@ -99,7 +99,7 @@ impl Expression {
         self.evaluate(arena, input)
     }
 
-    pub fn bind<'a>(&'a self, arena: &'a Bump) -> JsonAta<'a> {
+    pub fn bind<'a>(&'a self, arena: &'a Arena) -> JsonAta<'a> {
         JsonAta {
             ast: AstRef::Borrowed(&self.ast),
             field_mask: MaskRef::Borrowed(&self.field_mask),
@@ -158,11 +158,16 @@ pub struct JsonAta<'a> {
     field_mask: MaskRef<'a>,
     frame: Frame<'a>,
     disable_projection: Cell<bool>,
-    arena: &'a Bump,
+    arena: &'a Arena,
 }
 
 impl<'a> JsonAta<'a> {
-    pub fn new(expr: &str, arena: &'a Bump) -> Result<JsonAta<'a>> {
+    /// Parses an expression and binds it to the evaluation arena.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if the expression fails to parse.
+    pub fn new(expr: &str, arena: &'a Arena) -> Result<JsonAta<'a>> {
         Ok(Self {
             ast: AstRef::Owned(Box::new(parser::parse(expr)?)),
             field_mask: MaskRef::Owned(OnceLock::new()),
@@ -271,7 +276,7 @@ mod tests {
 
     #[test]
     fn register_function_simple() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$test()", &arena).unwrap();
         jsonata.register_function("test", 0, |ctx, _| Ok(Value::number(ctx.arena, 1)));
 
@@ -282,7 +287,7 @@ mod tests {
 
     #[test]
     fn register_function_override_now() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$now()", &arena).unwrap();
         jsonata.register_function("now", 0, |ctx, _| {
             Ok(Value::string(ctx.arena, "time for tea"))
@@ -295,7 +300,7 @@ mod tests {
 
     #[test]
     fn register_function_map_squareroot() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$map([1,4,9,16], $squareroot)", &arena).unwrap();
         jsonata.register_function("squareroot", 1, |ctx, args| {
             let num = &args[0];
@@ -316,7 +321,7 @@ mod tests {
 
     #[test]
     fn register_function_filter_even() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$filter([1,4,9,16], $even)", &arena).unwrap();
         jsonata.register_function("even", 1, |_ctx, args| {
             let num = &args[0];
@@ -337,7 +342,7 @@ mod tests {
 
     #[test]
     fn comparisons_validate_both_operands_before_propagating_undefined() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for expr in ["false > $x", "$x <= false"] {
             let result = JsonAta::new(expr, &arena)?.evaluate(None, None);
             assert!(
@@ -355,7 +360,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_bindings_simple() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$a + $b", &arena).unwrap();
 
         let a = &serde_json::Value::Number(serde_json::Number::from(1));
@@ -372,7 +377,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_bindings_nested() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$foo[0].a + $foo[1].b", &arena).unwrap();
 
         let foo_string = r#"
@@ -398,7 +403,7 @@ mod tests {
 
     #[test]
     fn number_rejects_non_finite_string_conversions() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for expr in [
             "$number('10e500')",
             "$number('-1e500')",
@@ -416,7 +421,7 @@ mod tests {
 
     #[test]
     fn root_input_var_is_not_overridden_by_user_binding() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$$.a", &arena).unwrap();
 
         let override_val = Value::object_with_capacity(&arena, 1);
@@ -437,7 +442,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_random() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$random()", &arena).unwrap();
 
         let result = jsonata.evaluate(None, None).unwrap();
@@ -448,7 +453,7 @@ mod tests {
 
     #[test]
     fn test_now_default_utc() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let before = datetime::now_millis();
         let jsonata = JsonAta::new("$now()", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
@@ -471,7 +476,7 @@ mod tests {
 
     #[test]
     fn test_now_with_valid_timezone_and_format() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "$now('[M01]/[D01]/[Y0001] [h#1]:[m01][P] [z]', '-0500')",
             &arena,
@@ -497,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_now_with_valid_format_but_no_timezone() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$now('[M01]/[D01]/[Y0001] [h#1]:[m01][P]')", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
         let result_str = result.as_str();
@@ -516,7 +521,7 @@ mod tests {
 
     #[test]
     fn test_now_with_invalid_timezone() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$now('', 'invalid')", &arena).unwrap();
         let result = jsonata.evaluate(None, None);
 
@@ -538,7 +543,7 @@ mod tests {
 
     #[test]
     fn test_now_with_valid_timezone_but_no_format() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$now('', '-0500')", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
         let result_str = result.as_str();
@@ -554,7 +559,7 @@ mod tests {
 
     #[test]
     fn test_now_with_too_many_arguments() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Call $now() with more than two arguments (this should cause an error due to max_args! constraint)
         let jsonata = JsonAta::new("$now('', '-0500', 'extra')", &arena).unwrap();
@@ -578,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_now_with_edge_case_timezones() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Extreme positive timezone
         let jsonata = JsonAta::new("$now('[H01]:[m01] [z]', '+1440')", &arena).unwrap();
@@ -602,7 +607,7 @@ mod tests {
 
     #[test]
     fn test_custom_format_with_components() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // 12-hour format with AM/PM and timezone
         let jsonata = JsonAta::new(
@@ -630,7 +635,7 @@ mod tests {
 
     #[test]
     fn test_now_with_invalid_timezone_should_fail() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$now('', 'invalid')", &arena).unwrap();
         let result = jsonata.evaluate(None, None);
 
@@ -648,7 +653,7 @@ mod tests {
 
     #[test]
     fn test_now_invalid_timezone_with_format() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$now('[h]:[m]:[s]', 'xx')", &arena).unwrap();
         let result = jsonata.evaluate(None, None);
 
@@ -666,7 +671,7 @@ mod tests {
 
     #[test]
     fn test_now_invalid_format_with_timezone() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$now('[h01]:[m01]:[s01]', 'xx')", &arena).unwrap();
         let result = jsonata.evaluate(None, None);
 
@@ -684,7 +689,7 @@ mod tests {
 
     #[test]
     fn test_now_non_string_and_undefined_args() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         for (expr, arg_index) in [
             ("$now(123)", 1),
@@ -743,7 +748,7 @@ mod tests {
 
     #[test]
     fn test_from_millis_with_custom_format() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Create an instance of JsonAta with a custom format for the date
         let jsonata = JsonAta::new(
@@ -773,7 +778,7 @@ mod tests {
 
     #[test]
     fn test_to_millis_with_custom_format() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Create an instance of JsonAta with a custom format to convert to millis
         let jsonata = JsonAta::new(
@@ -809,7 +814,7 @@ mod tests {
 
     #[test]
     fn sum_and_join_require_an_argument_but_accept_undefined() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for expr in ["$sum()", "$join()"] {
             let result = JsonAta::new(expr, &arena)?.evaluate(None, None);
             assert!(
@@ -827,7 +832,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_reduce() {
-        let arena = Bump::new(); // Initialize the memory arena
+        let arena = Arena::new(); // Initialize the memory arena
         let jsonata = JsonAta::new(
             "$reduce([1..5], function($i, $j){$i * $j})", // Example expression
             &arena,
@@ -842,7 +847,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_reduce_sum() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "$reduce([1..5], function($i, $j){$i + $j})", // Adding 1 to 5
             &arena,
@@ -857,7 +862,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_reduce_custom_initial_value() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "$reduce([1..5], function($i, $j){$i * $j}, 10)", // Multiply with initial value 10
             &arena,
@@ -872,7 +877,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_reduce_empty_array() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "$reduce([], function($i, $j){$i + $j})", // Reducing an empty array
             &arena,
@@ -887,7 +892,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_reduce_single_element() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "$reduce([42], function($i, $j){$i + $j})", // Single element array
             &arena,
@@ -902,7 +907,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_reduce_subtraction() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "$reduce([10, 3, 2], function($i, $j){$i - $j})", // Subtracting elements
             &arena,
@@ -917,7 +922,7 @@ mod tests {
 
     #[test]
     fn evaluate_with_reduce_initial_value_greater() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "$reduce([1..3], function($i, $j){$i - $j}, 10)", // Initial value is greater than array elements
             &arena,
@@ -932,7 +937,7 @@ mod tests {
 
     #[test]
     fn test_match_regex_with_jsonata() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         let jsonata = JsonAta::new(r#"$match("123456789", /^[0-9]{9}$/)"#, &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
@@ -960,7 +965,7 @@ mod tests {
 
     #[test]
     fn length_distinguishes_incompatible_context_from_invalid_arguments() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let length = JsonAta::new("$length()", &arena)?;
         for input in ["23", "{}"] {
             assert!(matches!(
@@ -985,14 +990,14 @@ mod tests {
             "$toMillis(1)",
             "$toMillis('1970-01-01T00:00:00.000Z', 1)",
         ] {
-            let arena = Bump::new();
+            let arena = Arena::new();
             let jsonata = JsonAta::new(expr, &arena).unwrap();
             let err = jsonata.evaluate(None, None).unwrap_err();
 
             assert_eq!(err.code(), "T0410", "Expected type error from {expr}");
         }
 
-        let arena = Bump::new();
+        let arena = Arena::new();
         let from_millis_pic = JsonAta::new("$fromMillis('foo')", &arena).unwrap();
         assert!(from_millis_pic.evaluate(None, None).unwrap().is_undefined());
         assert_eq!(
@@ -1003,7 +1008,7 @@ mod tests {
             "T0411"
         );
 
-        let arena = Bump::new();
+        let arena = Arena::new();
         let bad_tz = JsonAta::new("$now('[Y0001]', 'badtz')", &arena).unwrap();
         let err = bad_tz.evaluate(None, None).unwrap_err();
         assert!(
@@ -1023,7 +1028,7 @@ mod tests {
     #[test]
     fn number_rounds_prefixed_integers_and_rejects_overflow() {
         let number = |s: &str| {
-            let arena = Bump::new();
+            let arena = Arena::new();
             let jsonata = JsonAta::new(&format!("$number('{s}')"), &arena).unwrap();
             jsonata
                 .evaluate(None, None)
@@ -1073,7 +1078,7 @@ mod tests {
 
     #[test]
     fn evaluate_millis_returns_number() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("$millis()", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
 
@@ -1082,7 +1087,7 @@ mod tests {
 
     #[test]
     fn test_from_millis_formats_date() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let before = datetime::now_millis();
         let jsonata = JsonAta::new("$fromMillis($millis(),'[Y01][M01][D01]')", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
@@ -1102,7 +1107,7 @@ mod tests {
 
     #[test]
     fn builtin_can_be_shadowed_by_local_binding() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new("($sum := function($x) { $x + 1 }; $sum(5))", &arena).unwrap();
         let result = jsonata.evaluate(None, None).unwrap();
         assert_eq!(result.as_f64(), 6.0);
@@ -1110,7 +1115,7 @@ mod tests {
 
     #[test]
     fn function_chaining_composes_functions() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(r#"($trim ~> $uppercase)("  hello  ")"#, &arena)?;
         let result = jsonata.evaluate(None, None)?;
         assert_eq!(result.as_str(), "HELLO");
@@ -1119,7 +1124,7 @@ mod tests {
 
     #[test]
     fn evaluate_timeboxed_enforces_depth_and_time_limits() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let jsonata = JsonAta::new(
             "($f := function($n) { $n = 0 ? 0 : $f($n - 1) }; $f(10))",
             &arena,
@@ -1134,7 +1139,7 @@ mod tests {
 
     #[test]
     fn invoking_builtin_or_bound_function_without_dollar_suggests_dollar() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let builtin_err = JsonAta::new(r#"uppercase("hi")"#, &arena)?.evaluate(None, None);
         assert!(matches!(
             builtin_err,
@@ -1152,7 +1157,7 @@ mod tests {
 
     #[test]
     fn value_from_json_str_rejects_invalid_and_trailing_json() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         assert!(matches!(
             Value::from_json_str(&arena, "not json"),
             Err(Error::InvalidJson(_))
@@ -1176,7 +1181,7 @@ mod tests {
         let handles = [1, 2].map(|scale| {
             let expr = std::sync::Arc::clone(&expr);
             std::thread::spawn(move || {
-                let arena = Bump::new();
+                let arena = Arena::new();
                 let json =
                     format!(r#"{{"items":[{{"price":{scale},"qty":3}},{{"price":2,"qty":5}}]}}"#);
                 expr.evaluate_json(&arena, &json).unwrap().as_f64()
@@ -1192,7 +1197,7 @@ mod tests {
         let sum_expr = Expression::parse("$sum(nums)").unwrap();
         let max_expr = Expression::parse("$max(nums)").unwrap();
 
-        let mut arena = Bump::new();
+        let mut arena = Arena::new();
         for offset in [0, 10, 20] {
             arena.reset();
             let json = format!(
@@ -1216,7 +1221,7 @@ mod tests {
     #[test]
     fn expression_bind_supports_vars_and_custom_functions() {
         let expr = Expression::parse("$double(x) + $bonus").unwrap();
-        let arena = Bump::new();
+        let arena = Arena::new();
         let bound = expr.bind(&arena);
         bound.assign_var("bonus", Value::number(&arena, 5));
         bound.register_function("double", 1, |ctx, args| {
@@ -1239,7 +1244,7 @@ mod tests {
 
     #[test]
     fn function_and_trampoline_calls_overflow_stack_arg_buffer() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let direct = JsonAta::new(
             "(function($a,$b,$c,$d,$e,$f,$g,$h,$i){$a + $i})(1,2,3,4,5,6,7,8,9)",
             &arena,
@@ -1262,7 +1267,7 @@ mod tests {
 
     #[test]
     fn filter_index_and_path_keep_array_flags() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let filter =
             JsonAta::new("$filter([10, 20, 30], function($v, $i) { $i = 1 })", &arena).unwrap();
         assert_eq!(filter.evaluate(None, None).unwrap().serialize(false), "20");
@@ -1303,7 +1308,7 @@ mod tests {
     #[test]
     fn path_sort_does_not_mutate_input_and_step_preserves_empty_or_flattens_singleton_sequence(
     ) -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let sort_expr = JsonAta::new(r#"{"sorted": a^($), "orig": a}"#, &arena)?;
         let sort_res = sort_expr.evaluate(Some(r#"{"a":[3,1,2]}"#), None)?;
         assert_eq!(sort_res.get_entry("sorted").serialize(false), "[1,2,3]");
@@ -1329,7 +1334,7 @@ mod tests {
 
     #[test]
     fn fast_path_group_object_preserves_two_pass_semantics() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval = |expr: &str, input: &str| {
             JsonAta::new(expr, &arena)
                 .unwrap()
@@ -1391,7 +1396,7 @@ mod tests {
 
     #[test]
     fn fast_path_literal_comparisons_and_errors() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval = |expr: &str| {
             JsonAta::new(expr, &arena)
                 .unwrap()
@@ -1435,7 +1440,7 @@ mod tests {
 
     #[test]
     fn fast_path_filter_and_path_edge_cases() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval = |expr: &str, input: &str| {
             JsonAta::new(expr, &arena)
                 .unwrap()
@@ -1503,7 +1508,7 @@ mod tests {
     fn projection_skips_unreferenced_fields_above_threshold() -> Result<()> {
         let big_doc = format!(r#"{{"a": 42, "junk": "{}"}}"#, "x".repeat(4096));
 
-        let arena_expr = Bump::new();
+        let arena_expr = Arena::new();
         let expr = Expression::parse("a")?;
         assert_eq!(expr.evaluate_json(&arena_expr, &big_doc)?.as_f64(), 42.0);
         assert!(
@@ -1512,7 +1517,7 @@ mod tests {
             arena_expr.allocated_bytes()
         );
 
-        let arena_jsonata = Bump::new();
+        let arena_jsonata = Arena::new();
         let jsonata = JsonAta::new("a", &arena_jsonata)?;
         jsonata.assign_var("plain", Value::number(&arena_jsonata, 1));
         assert!(!jsonata.disable_projection.get());
@@ -1523,7 +1528,7 @@ mod tests {
             arena_jsonata.allocated_bytes()
         );
 
-        let arena_bound = Bump::new();
+        let arena_bound = Arena::new();
         let bound = expr.bind(&arena_bound);
         assert_eq!(bound.evaluate(Some(&big_doc), None)?.as_f64(), 42.0);
         assert!(
@@ -1538,7 +1543,7 @@ mod tests {
 
     #[test]
     fn lone_surrogates_preserve_identity_serialization_and_url_encoding() -> Result<()> {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval =
             |expr: &str| -> Result<&Value<'_>> { JsonAta::new(expr, &arena)?.evaluate(None, None) };
 

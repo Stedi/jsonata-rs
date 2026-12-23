@@ -7,6 +7,7 @@ use frame::Frame;
 use functions::*;
 use value::{ArrayFlags, Value};
 
+use crate::Arena;
 use bumpalo::collections::Vec as BumpVec;
 use bumpalo::Bump;
 use hashbrown::hash_map::Entry as HashEntry;
@@ -131,7 +132,7 @@ struct EvaluatorInternal {
 
 #[derive(Debug)]
 pub struct Evaluator<'a> {
-    arena: &'a Bump,
+    arena: &'a Arena,
     root_input: &'a Value<'a>,
     has_limits: bool,
     internal: RefCell<EvaluatorInternal>,
@@ -139,7 +140,7 @@ pub struct Evaluator<'a> {
 
 impl<'a> Evaluator<'a> {
     pub fn new(
-        arena: &'a Bump,
+        arena: &'a Arena,
         root_input: &'a Value<'a>,
         max_depth: Option<usize>,
         time_limit: Option<usize>,
@@ -261,7 +262,7 @@ impl<'a> Evaluator<'a> {
                 ref pattern,
                 ref update,
                 ref delete,
-            } => Value::transformer(self.arena, pattern, update, delete),
+            } => Value::transformer(self.arena, pattern, update, delete.as_deref()),
             AstKind::Regex(ref regex_literal) => self.evaluate_regex(regex_literal),
             AstKind::PartialArg => return Self::err_partial_arg(node.char_index),
             _ => unimplemented!("TODO: node kind not yet supported: {:#?}", node.kind),
@@ -371,7 +372,7 @@ impl<'a> Evaluator<'a> {
     #[inline(never)]
     fn evaluate_regex(&self, regex_literal: &RegexLiteral) -> &'a Value<'a> {
         self.arena
-            .alloc(Value::Regex(Box::new(regex_literal.clone())))
+            .alloc(Value::Regex(self.arena.store_regex(regex_literal)))
     }
 
     #[inline(never)]
@@ -2121,7 +2122,7 @@ impl<'a> Evaluator<'a> {
         // Trampoline loop for tail-call optimization
         // TODO: This loop needs help
         while let Value::Lambda {
-            ref ast,
+            ast,
             input: lambda_input,
             frame: lambda_frame,
             ..
@@ -2213,7 +2214,7 @@ impl<'a> Evaluator<'a> {
     ) -> EvalResult<&'a Value<'a>> {
         match evaluated_proc {
             Value::Lambda {
-                ref ast,
+                ast,
                 frame: lambda_frame,
                 input: lambda_input,
                 ..
@@ -2246,16 +2247,16 @@ impl<'a> Evaluator<'a> {
                 self.call_native_fn(name, *func, char_index, input, evaluated_args, frame)
             }
             Value::Transformer {
-                ref pattern,
-                ref update,
-                ref delete,
-            } => self.call_transformer(char_index, evaluated_args, pattern, update, delete, frame),
-            Value::Regex(ref regex_literal) => {
+                pattern,
+                update,
+                delete,
+            } => self.call_transformer(char_index, evaluated_args, pattern, update, *delete, frame),
+            Value::Regex(regex_literal) => {
                 self.apply_regex_boxed(char_index, regex_literal, evaluated_args)
             }
             Value::RegexNext {
-                ref regex,
-                ref text,
+                regex,
+                text,
                 offset,
             } => self.build_regex_match_boxed(char_index, regex, text.as_str(), *offset, true),
             _ => Err(Box::new(Error::T1006InvokedNonFunction(
@@ -2333,7 +2334,7 @@ impl<'a> Evaluator<'a> {
         evaluated_args: &[&'a Value<'a>],
         pattern: &Ast,
         update: &Ast,
-        delete: &Option<Box<Ast>>,
+        delete: Option<&Ast>,
         frame: Frame<'a>,
     ) -> EvalResult<&'a Value<'a>> {
         let input = match evaluated_args {
@@ -2364,7 +2365,7 @@ impl<'a> Evaluator<'a> {
     fn apply_regex_boxed(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         evaluated_args: &[&'a Value<'a>],
     ) -> EvalResult<&'a Value<'a>> {
         self.apply_regex(char_index, regex_literal, evaluated_args)
@@ -2375,7 +2376,7 @@ impl<'a> Evaluator<'a> {
     fn build_regex_match_boxed(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         text: &str,
         offset: usize,
         is_next: bool,
@@ -2387,7 +2388,7 @@ impl<'a> Evaluator<'a> {
     fn apply_regex(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         evaluated_args: &[&'a Value<'a>],
     ) -> Result<&'a Value<'a>> {
         let Some(arg) = evaluated_args.first().copied() else {
@@ -2403,7 +2404,7 @@ impl<'a> Evaluator<'a> {
     fn build_regex_match(
         &self,
         char_index: usize,
-        regex_literal: &RegexLiteral,
+        regex_literal: &'a RegexLiteral,
         text: &str,
         offset: usize,
         is_next: bool,
@@ -2435,7 +2436,7 @@ impl<'a> Evaluator<'a> {
         }
         obj.insert("groups", groups);
         let next_fn = self.arena.alloc(Value::RegexNext {
-            regex: std::boxed::Box::new(regex_literal.clone()),
+            regex: regex_literal,
             text: bumpalo::collections::String::from_str_in(text, self.arena),
             offset: m.end(),
         });
@@ -2448,7 +2449,7 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         pattern_ast: &Ast,
         update_ast: &Ast,
-        delete_ast: &Option<Box<Ast>>,
+        delete_ast: Option<&Ast>,
         frame: &Frame<'a>,
     ) -> Result<&'a Value<'a>> {
         if input.is_undefined() {
@@ -2575,7 +2576,7 @@ mod tests {
     use crate::JsonAta;
 
     fn eval_timeboxed<'a>(
-        arena: &'a Bump,
+        arena: &'a Arena,
         expr: &str,
         input: Option<&str>,
         max_depth: Option<usize>,
@@ -2587,7 +2588,7 @@ mod tests {
 
     #[test]
     fn check_limits_exact_max_depth_boundary() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Literal expression reaches depth 1
         assert_eq!(
@@ -2622,7 +2623,7 @@ mod tests {
 
     #[test]
     fn check_limits_time_limit() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // time_limit = 0 triggers timeout on the second evaluate() call
         assert_eq!(
@@ -2657,7 +2658,7 @@ mod tests {
 
     #[test]
     fn tail_call_optimize_ternary_branches() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         let falsy_tail =
             "($countdown := function($n) { $n <= 0 ? 0 : $countdown($n - 1) }; $countdown(50))";
@@ -2676,7 +2677,7 @@ mod tests {
 
     #[test]
     fn tail_call_optimize_block_bodies() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Tail call as last statement of a block inside a ternary branch
         let block_branch = "($countdown := function($n) { $n <= 0 ? 0 : ($next := $n - 1; $countdown($next)) }; $countdown(50))";
@@ -2695,7 +2696,7 @@ mod tests {
 
     #[test]
     fn transformer_does_not_mutate_input_or_bound_vars() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Nested object update must not mutate $orig
         let expr = JsonAta::new(
@@ -2739,7 +2740,7 @@ mod tests {
 
     #[test]
     fn trampoline_preserves_thunk_input_and_frame() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Tail-called $keys() must read the lambda's captured input ({"k": 1}), not the caller's outer input
         let expr = JsonAta::new(r#"($f := inner.(function() { $keys() }); $f())"#, &arena).unwrap();
@@ -2760,7 +2761,7 @@ mod tests {
 
     #[test]
     fn path_step_after_filtered_array_constructor_does_not_panic() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, input) in [
             ("[a][0].a", r#"[[{"a":1}]]"#),
             ("[a][b=1].a", r#"[{"a":{"b":1}}]"#),
@@ -2778,7 +2779,7 @@ mod tests {
 
     #[test]
     fn wildcard_preserves_array_wrapping_for_array_values() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, input, expected) in [
             ("*", r#"{"a":[{"b":1}]}"#, r#"[{"b":1}]"#),
             ("*", r#"{"a":[[{"b":1}],[]]}"#, r#"[{"b":1}]"#),
@@ -2795,7 +2796,7 @@ mod tests {
 
     #[test]
     fn transformer_rejects_external_var_match_with_d1014() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, input) in [
             (r#"($ext := {"x": 1}; {} ~> |$ext|{"x": 9}|)"#, "{}"),
             (r#"($ext := {"x": 1}; {} ~> |$ext|{}, ["x"]|)"#, "{}"),
@@ -2866,7 +2867,7 @@ mod tests {
 
     #[test]
     fn group_by_applies_to_non_path_expressions_and_skips_empty_tuple_streams() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, input, expected) in [
             (r#"[1, 2]{"a": $}"#, "{}", r#"{"a":[1,2]}"#),
             (r#"[{"k":"x","v":1}]{k: v}"#, "{}", r#"{"x":1}"#),
@@ -2889,7 +2890,7 @@ mod tests {
 
     #[test]
     fn tuple_step_after_filtered_array_constructor_does_not_panic() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, expected) in [
             ("[a][0].b@$y", r#"{"b":1}"#),
             ("[a][0].b#$j", "1"),
@@ -2915,7 +2916,7 @@ mod tests {
 
     #[test]
     fn inclusion_operator_uses_strict_equality_for_non_primitives() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, input, expected) in [
             (r#"{} in {}"#, "{}", "false"),
             (r#"{"a":1} in [{"a":1}]"#, "{}", "false"),
@@ -2947,7 +2948,7 @@ mod tests {
 
     #[test]
     fn range_operator_exact_size_limit_boundary() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         // Size past the 10,000,000 limit reports the exact inclusive count (rhs - lhs + 1)
         let over_limit = JsonAta::new("[0..10000002]", &arena)
@@ -2962,7 +2963,7 @@ mod tests {
 
     #[test]
     fn literal_cmp_and_eq_fast_paths_handle_all_literal_kinds() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let num_ast = Ast::new(AstKind::Number(5.0), 0);
         let str_ast = Ast::new(AstKind::String(crate::Wtf8Buf::from("b")), 0);
         let bool_ast = Ast::new(AstKind::Bool(true), 0);
@@ -3038,7 +3039,7 @@ mod tests {
 
     #[test]
     fn partial_arg_outside_function_call_returns_u2000() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let evaluator = Evaluator::new(&arena, Value::undefined(), None, None);
         let frame = Frame::new_in(&arena);
         let ast = Ast::new(AstKind::PartialArg, 7);
@@ -3050,7 +3051,7 @@ mod tests {
 
     #[test]
     fn comparison_and_boolean_operators_with_non_literal_operands() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, expected) in [
             // Non-literal numeric comparisons bypass eval_literal_cmp and hit finish_comparison_op
             ("($a := 1; $b := 2; $a < $b)", "true"),

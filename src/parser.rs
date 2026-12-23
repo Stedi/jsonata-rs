@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn display_binary_op_and_token_kind_errors() {
-        let arena = bumpalo::Bump::new();
+        let arena = crate::Arena::new();
 
         // Display for BinaryOp via T2001 / T2010
         let err = crate::JsonAta::new(r#""a" + 1"#, &arena)

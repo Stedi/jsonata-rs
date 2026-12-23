@@ -1,9 +1,8 @@
-use bumpalo::Bump;
-use jsonata_rs::{Error, JsonAta};
+use jsonata_rs::{Arena, Error, JsonAta};
 
 #[test]
 fn arithmetic_validates_operands_before_undefined_propagation() {
-    let arena = Bump::new();
+    let arena = Arena::new();
 
     for (expr, expected_op) in [
         ("$x + true", "+"),

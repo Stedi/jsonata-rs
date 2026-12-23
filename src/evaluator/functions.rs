@@ -102,14 +102,14 @@ mod integer_picture;
 pub use format_number::fn_format_number;
 pub use integer_picture::{fn_format_integer, fn_parse_integer};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FunctionContext<'a, 'e> {
     pub name: &'a str,
     pub char_index: usize,
     pub input: &'a Value<'a>,
     pub frame: Frame<'a>,
     pub evaluator: &'e Evaluator<'a>,
-    pub arena: &'a Bump,
+    pub arena: &'a crate::Arena,
 }
 
 pub(crate) type NativeFn<'a> =
@@ -2237,13 +2237,11 @@ pub fn fn_decode_url_component<'a>(
 
 #[cfg(test)]
 mod eval_tests {
-    use bumpalo::Bump;
-
-    use crate::JsonAta;
+    use crate::{Arena, JsonAta};
 
     #[test]
     fn eval_with_explicit_undefined_focus_uses_context_input() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let expr = JsonAta::new(r#"$eval("a", missing)"#, &arena).unwrap();
         let out = expr.evaluate(Some(r#"{"a": 10}"#), None).unwrap();
         assert_eq!(out.serialize(false), "10");
@@ -2251,7 +2249,7 @@ mod eval_tests {
 
     #[test]
     fn eval_with_non_array_focus_preserves_scalar_context() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let expr = JsonAta::new(r#"$eval("$length()", "hello")"#, &arena).unwrap();
         let out = expr.evaluate(Some("{}"), None).unwrap();
         assert_eq!(out.serialize(false), "5");
@@ -2263,7 +2261,7 @@ mod eval_tests {
 
     #[test]
     fn eval_with_json_array_focus_wraps_as_single_document() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let expr = JsonAta::new(r#"$eval("a[0]", [{"a": 1}, {"a": 2}])"#, &arena).unwrap();
         let out = expr.evaluate(Some("{}"), None).unwrap();
         assert_eq!(out.serialize(false), "1");
@@ -2280,7 +2278,7 @@ mod eval_tests {
 
     #[test]
     fn eval_with_sequence_focus_iterates_sequence_items() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let expr = JsonAta::new(r#"$eval("a[0]", items[a > 0])"#, &arena).unwrap();
         let out = expr
             .evaluate(Some(r#"{"items": [{"a": 1}, {"a": 2}]}"#), None)
@@ -2290,7 +2288,7 @@ mod eval_tests {
 
     #[test]
     fn eval_with_already_wrapped_input_does_not_double_wrap() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let input = r#"[{"a": 1}, {"a": 2}]"#;
 
         let expr = JsonAta::new(r#"$eval("$")"#, &arena).unwrap();
@@ -2308,7 +2306,7 @@ mod eval_tests {
 
     #[test]
     fn eval_validates_arguments_and_formats_errors() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         let expr = JsonAta::new(r#"$eval(123)"#, &arena).unwrap();
         let err = expr.evaluate(Some("{}"), None).unwrap_err();
@@ -2336,13 +2334,11 @@ mod eval_tests {
 
 #[cfg(test)]
 mod datetime_tests {
-    use bumpalo::Bump;
-
-    use crate::JsonAta;
+    use crate::{Arena, JsonAta};
 
     #[test]
     fn from_millis_and_to_millis_ignore_undefined_optional_args() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let expr = JsonAta::new("$fromMillis(0, '[Y0001]', nonexistent)", &arena);
         assert!(expr.is_ok());
         if let Ok(expr) = expr {
@@ -2367,13 +2363,11 @@ mod datetime_tests {
 
 #[cfg(test)]
 mod simple_builtin_tests {
-    use bumpalo::Bump;
-
-    use crate::JsonAta;
+    use crate::{Arena, JsonAta};
 
     #[test]
     fn spread_array_preserves_singleton_and_average_shuffle_require_arg() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for (expr_src, expected) in [
             (r#"$spread([{}, {"a": 1}])"#, r#"[{"a":1}]"#),
             (r#"$spread([{"a": 1}])"#, r#"[{"a":1}]"#),
@@ -2404,11 +2398,9 @@ mod simple_builtin_tests {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
+    use crate::{Arena, Error, JsonAta, Value};
 
-    use crate::{Error, JsonAta, Value};
-
-    fn eval_ok<'a>(arena: &'a Bump, expr: &str, input: Option<&str>) -> &'a Value<'a> {
+    fn eval_ok<'a>(arena: &'a Arena, expr: &str, input: Option<&str>) -> &'a Value<'a> {
         let parsed = JsonAta::new(expr, arena).expect("expression should parse");
         parsed
             .evaluate(input, None)
@@ -2416,7 +2408,7 @@ mod tests {
     }
 
     fn eval_err(expr: &str, input: Option<&str>) -> Error {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let parsed = JsonAta::new(expr, &arena).expect("expression should parse");
         parsed
             .evaluate(input, None)
@@ -2425,7 +2417,7 @@ mod tests {
 
     #[test]
     fn append_preserves_array_and_range_flags_and_validates_args() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         assert_eq!(
             eval_ok(&arena, "$append([], 1)", None).serialize(false),
@@ -2472,7 +2464,7 @@ mod tests {
 
     #[test]
     fn boolean_handles_range_variants_and_implicit_context() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         for (start, end, expected) in [(0, 0, false), (1, 1, true), (0, 1, true), (1, 3, true)] {
             let expr = JsonAta::new("$boolean($r)", &arena).expect("parse");
@@ -2494,7 +2486,7 @@ mod tests {
 
     #[test]
     fn lookup_validates_args_and_handles_undefined_key() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         assert!(eval_ok(&arena, r#"$lookup({"a": 1}, missing)"#, Some("{}")).is_undefined());
         assert!(eval_ok(&arena, r#"$lookup(missing, "a")"#, Some("{}")).is_undefined());
@@ -2519,7 +2511,7 @@ mod tests {
 
     #[test]
     fn count_handles_range_and_required_arg_checks() {
-        let arena = Bump::new();
+        let arena = Arena::new();
 
         let count_range = JsonAta::new("$count($r)", &arena).expect("parse");
         count_range.assign_var("r", Value::range(&arena, 1, 5));
@@ -2560,13 +2552,11 @@ mod tests {
 
 #[cfg(test)]
 mod pattern_tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Arena, Error, JsonAta};
 
     #[test]
     fn literal_replace_rejects_non_string_replacement_when_applied() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for expr in [
             "$replace('abc', 'b', /x/, 1)",
             "$replace('abc', 'b', function($m) { 'x' })",
@@ -2592,7 +2582,7 @@ mod pattern_tests {
 
     #[test]
     fn custom_matcher_replace_handles_string_and_rejects_invalid_replacement() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let replaced = JsonAta::new(
             "($m := function($s){{'match':'b','start':1,'end':2,'groups':[]}}; $replace('abc', $m, 'X'))",
             &arena,
@@ -2616,7 +2606,7 @@ mod pattern_tests {
 
     #[test]
     fn custom_matcher_split_includes_tail_and_skips_matcher_at_zero_limit() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let full = JsonAta::new(
             "($m := function($s){{'match':',','start':1,'end':2,'groups':[],'next':function(){{'match':',','start':3,'end':4,'groups':[]}}}}; $split('a,b,c', $m))",
             &arena,
@@ -2635,7 +2625,7 @@ mod pattern_tests {
 
     #[test]
     fn custom_matcher_accepts_any_recognized_match_field() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         for matcher in [
             "function($s){{'start': 0}}",
             "function($s){{'end': 1}}",
@@ -2654,13 +2644,11 @@ mod pattern_tests {
 
 #[cfg(test)]
 mod url_sift_clone_tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Arena, Error, JsonAta};
 
     #[test]
     fn clone_deep_copies_nested_objects_and_arrays() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let obj_expr = r#"($orig := {"nested": {"a": 1}}; {"orig": $orig, "copy": $clone($orig)})"#;
         let obj_pair = JsonAta::new(obj_expr, &arena)
             .unwrap()
@@ -2692,7 +2680,7 @@ mod url_sift_clone_tests {
 
     #[test]
     fn decode_url_handles_utf8_boundaries_and_reserved_case() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval_str = |expr: &str| {
             JsonAta::new(expr, &arena)
                 .unwrap()
@@ -2717,7 +2705,7 @@ mod url_sift_clone_tests {
 
     #[test]
     fn regex_next_reports_function_type_and_zero_arity() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let typ = JsonAta::new(r#"$type((/a/("abac")).next)"#, &arena)
             .unwrap()
             .evaluate(None, None)
@@ -2739,7 +2727,7 @@ mod url_sift_clone_tests {
 
     #[test]
     fn round_handles_context_missing_precision_overflow_and_neg_zero() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval = |expr: &str, data: Option<&str>| {
             JsonAta::new(expr, &arena).unwrap().evaluate(data, None)
         };
@@ -2806,7 +2794,7 @@ mod url_sift_clone_tests {
 
     #[test]
     fn builtins_enforce_arity_context_and_undefined_signatures() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval = |expr: &str, data: Option<&str>| {
             JsonAta::new(expr, &arena).unwrap().evaluate(data, None)
         };
@@ -2999,7 +2987,7 @@ mod url_sift_clone_tests {
 
     #[test]
     fn non_finite_numeric_and_substring_builtins() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval = |expr: &str| JsonAta::new(expr, &arena).unwrap().evaluate(None, None);
 
         assert_eq!(eval("$substring('hello', 0/0)").unwrap().as_str(), "");
@@ -3050,7 +3038,7 @@ mod url_sift_clone_tests {
 
     #[test]
     fn trim_uses_jsonata_whitespace_only() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval = |expr: &str, data: Option<&str>| {
             JsonAta::new(expr, &arena)
                 .unwrap()

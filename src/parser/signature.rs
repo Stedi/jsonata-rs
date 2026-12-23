@@ -606,13 +606,11 @@ fn fit_table(atoms: &[ParamSpec], symbols: &[u8], to_end: bool) -> Vec<Vec<bool>
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
-
-    use crate::{Error, JsonAta};
+    use crate::{Arena, Error, JsonAta};
 
     #[test]
     fn t0410_reports_exact_argument_index() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let cases = [
             ("(function($a, $b)<n+s:a>{[$a, $b]})(1, 2, true)", 3),
             ("(function($a)<s:s>{$a})(1)", 1),
@@ -632,7 +630,7 @@ mod tests {
 
     #[test]
     fn t0412_reports_array_element_type_names() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let cases = [
             ("λ($a)<a<a>>{$a}(1)", "arrays"),
             ("λ($a)<a<b>>{$a}(1)", "booleans"),
@@ -655,7 +653,7 @@ mod tests {
 
     #[test]
     fn signature_error_positions_lazy_quantifiers_and_heap_spillover() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         assert!(matches!(
             JsonAta::new("λ($a)<n<n>>{$a}", &arena),
             Err(Error::S0401InvalidTypeParameter(8, ref label)) if label == "n"

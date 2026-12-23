@@ -1,8 +1,7 @@
-use bumpalo::Bump;
 use clap::Parser;
 use std::path::PathBuf;
 
-use jsonata_rs::JsonAta;
+use jsonata_rs::{Arena, JsonAta};
 
 /// A command line JSON processor using JSONata
 #[derive(Parser, Debug)]
@@ -38,7 +37,7 @@ fn main() {
         None => opt.expr.expect("No JSONata expression provided"),
     };
 
-    let arena = Bump::new();
+    let arena = Arena::new();
     let jsonata = JsonAta::new(&expr, &arena);
 
     match jsonata {

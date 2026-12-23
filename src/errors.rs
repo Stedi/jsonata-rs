@@ -676,14 +676,14 @@ impl fmt::Display for Error {
 
 #[cfg(test)]
 mod tests {
-    use bumpalo::Bump;
+    use crate::Arena;
 
     use super::Error;
     use crate::JsonAta;
 
     #[test]
     fn error_accessors_cover_location_token_message_index_function_and_value() {
-        let arena = Bump::new();
+        let arena = Arena::new();
         let eval_err = |expr: &str| {
             JsonAta::new(expr, &arena)
                 .and_then(|e| e.evaluate(None, None))

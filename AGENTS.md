@@ -17,7 +17,7 @@
 
 ## Public API
 
-The crate exports `JsonAta`, `Value`, `ArrayFlags`, `Error`, `FunctionContext` and `Result`, and every `Value` lives in a caller-provided `bumpalo::Bump`. `Value::entries()` returns a `hashbrown` type, so a breaking `hashbrown` update is a breaking change for us.
+The crate exports `Arena`, `JsonAta`, `Expression`, `Value`, `ArrayFlags`, `Error`, `FunctionContext` and `Result`. Evaluations use a caller-provided `Arena`. Store heap-owning callable state in its typed arenas because the bump allocator skips destructors. `Value::entries()` returns a `hashbrown` type, so a breaking `hashbrown` update is a breaking change for us.
 
 ## Releases and dependency updates
 

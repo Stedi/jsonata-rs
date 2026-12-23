@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn hash_distinguishes_values_and_is_consistent_for_equal_values() {
-        let arena = Bump::new();
+        let arena = crate::Arena::new();
         assert_eq!(
             hash_of(Value::number(&arena, 1.0)),
             hash_of(Value::number(&arena, 1.0))
