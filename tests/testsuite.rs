@@ -9,9 +9,6 @@ use std::sync::{Mutex, OnceLock};
 
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
 
-const TAIL_RECURSION_TIMEOUT_FIXTURE: &str = "tail-recursion/case006.json";
-const TAIL_RECURSION_TIMEOUT_CAP_MS: usize = 50;
-
 fn load_dataset(subdir: &str, name: &str) -> String {
     static CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -124,15 +121,7 @@ fn test_case(resource: &str) {
 
         let timelimit = &case["timelimit"];
         let timelimit = if timelimit.is_integer() {
-            let ms = timelimit.as_usize();
-            if resource
-                .replace('\\', "/")
-                .ends_with(TAIL_RECURSION_TIMEOUT_FIXTURE)
-            {
-                Some(ms.min(TAIL_RECURSION_TIMEOUT_CAP_MS))
-            } else {
-                Some(ms)
-            }
+            Some(timelimit.as_usize())
         } else {
             None
         };

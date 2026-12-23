@@ -13,9 +13,6 @@ categories = ["command-line-utilities", "compilers", "parser-implementations"]
 [package.metadata.cargo-shear]
 ignored-paths = ["scripts/mutants-fixtures.rs"]
 
-[lib]
-doctest = false
-
 [[bin]]
 name = "jsonata"
 required-features = ["cli"]
