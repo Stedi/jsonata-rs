@@ -144,16 +144,15 @@ mod tests {
         assert!(iter.next().is_none());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     mod model_tests {
         use super::*;
         use crate::evaluator::value::ArrayFlags;
         use bumpalo::Bump;
-        use stateright::{Checker, Model, Property};
+        use std::collections::VecDeque;
 
         const MAX_LEN: usize = 4;
 
-        #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Source {
             Array(usize),
             Range(usize),
@@ -167,7 +166,7 @@ mod tests {
             }
         }
 
-        #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum Step {
             Next,
             NextBack,
@@ -180,18 +179,12 @@ mod tests {
             DoubleEnded,
         }
 
-        #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+        #[derive(Clone, Debug)]
         struct IterState {
             source: Source,
             history: Vec<Step>,
             ref_lo: usize,
             ref_hi: usize,
-            mismatch: Option<(Option<isize>, Option<isize>)>,
-        }
-
-        struct MemberIteratorModel {
-            mode: Mode,
-            source: Source,
         }
 
         fn all_sources() -> Vec<Source> {
@@ -235,111 +228,90 @@ mod tests {
             got.map(Value::as_isize)
         }
 
-        impl Model for MemberIteratorModel {
-            type State = IterState;
-            type Action = Step;
+        fn check_mode(mode: Mode) {
+            let mode_steps: &[Step] = match mode {
+                Mode::ForwardOnly => &[Step::Next],
+                Mode::BackwardOnly => &[Step::NextBack],
+                Mode::DoubleEnded => &[Step::Next, Step::NextBack],
+            };
 
-            fn init_states(&self) -> Vec<Self::State> {
-                let len = self.source.len();
-                vec![IterState {
-                    source: self.source,
+            for source in all_sources() {
+                let mut queue = VecDeque::from([IterState {
+                    source,
                     history: Vec::new(),
                     ref_lo: 0,
-                    ref_hi: len,
-                    mismatch: None,
-                }]
-            }
+                    ref_hi: source.len(),
+                }]);
+                let mut saw_clean_exhaustion = false;
 
-            fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-                if state.mismatch.is_some() || state.history.len() >= state.source.len() + 2 {
-                    return;
-                }
-                match self.mode {
-                    Mode::ForwardOnly => actions.push(Step::Next),
-                    Mode::BackwardOnly => actions.push(Step::NextBack),
-                    Mode::DoubleEnded => {
-                        actions.push(Step::Next);
-                        actions.push(Step::NextBack);
+                while let Some(state) = queue.pop_front() {
+                    if state.ref_lo == state.ref_hi && state.history.len() > state.source.len() {
+                        saw_clean_exhaustion = true;
+                    }
+                    if state.history.len() >= state.source.len() + 2 {
+                        continue;
+                    }
+
+                    for &action in mode_steps {
+                        let observed = replay_and_step(state.source, &state.history, action);
+                        let mut ref_lo = state.ref_lo;
+                        let mut ref_hi = state.ref_hi;
+                        let expected = match action {
+                            Step::Next => {
+                                if ref_lo < ref_hi {
+                                    let out = Some(ref_lo as isize);
+                                    ref_lo += 1;
+                                    out
+                                } else {
+                                    None
+                                }
+                            }
+                            Step::NextBack => {
+                                if ref_lo < ref_hi {
+                                    ref_hi -= 1;
+                                    Some(ref_hi as isize)
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        assert_eq!(
+                            observed, expected,
+                            "mismatch for {:?} after {:?} + {:?}",
+                            state.source, state.history, action
+                        );
+
+                        let mut history = state.history.clone();
+                        history.push(action);
+                        queue.push_back(IterState {
+                            source: state.source,
+                            history,
+                            ref_lo,
+                            ref_hi,
+                        });
                     }
                 }
-            }
 
-            fn next_state(
-                &self,
-                last_state: &Self::State,
-                action: Self::Action,
-            ) -> Option<Self::State> {
-                let observed = replay_and_step(last_state.source, &last_state.history, action);
-                let mut ref_lo = last_state.ref_lo;
-                let mut ref_hi = last_state.ref_hi;
-                let expected = match action {
-                    Step::Next => {
-                        if ref_lo < ref_hi {
-                            let out = Some(ref_lo as isize);
-                            ref_lo += 1;
-                            out
-                        } else {
-                            None
-                        }
-                    }
-                    Step::NextBack => {
-                        if ref_lo < ref_hi {
-                            ref_hi -= 1;
-                            Some(ref_hi as isize)
-                        } else {
-                            None
-                        }
-                    }
-                };
-
-                let mut history = last_state.history.clone();
-                history.push(action);
-                let mismatch = (observed != expected).then_some((observed, expected));
-
-                Some(IterState {
-                    source: last_state.source,
-                    history,
-                    ref_lo,
-                    ref_hi,
-                    mismatch,
-                })
-            }
-
-            fn properties(&self) -> Vec<Property<Self>> {
-                vec![
-                    Property::always("matches reference", |_, s: &IterState| s.mismatch.is_none()),
-                    Property::sometimes("exhausts cleanly", |_, s: &IterState| {
-                        s.mismatch.is_none()
-                            && s.ref_lo == s.ref_hi
-                            && s.history.len() > s.source.len()
-                    }),
-                ]
-            }
-        }
-
-        fn check_mode(mode: Mode) {
-            for source in all_sources() {
-                MemberIteratorModel { mode, source }
-                    .checker()
-                    .threads(1)
-                    .spawn_bfs()
-                    .join()
-                    .assert_properties();
+                assert!(
+                    saw_clean_exhaustion,
+                    "expected clean exhaustion for {:?} in {:?}",
+                    source, mode
+                );
             }
         }
 
         #[test]
-        fn stateright_member_iterator_forward() {
+        fn model_member_iterator_forward() {
             check_mode(Mode::ForwardOnly);
         }
 
         #[test]
-        fn stateright_member_iterator_backward() {
+        fn model_member_iterator_backward() {
             check_mode(Mode::BackwardOnly);
         }
 
         #[test]
-        fn stateright_member_iterator_double_ended() {
+        fn model_member_iterator_double_ended() {
             check_mode(Mode::DoubleEnded);
         }
     }

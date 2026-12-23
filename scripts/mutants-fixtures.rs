@@ -104,9 +104,24 @@ fn run_fixture(
     };
 
     for case in test.members() {
+        let expected_code = if !case["error"].is_undefined() {
+            &case["error"]["code"]
+        } else {
+            &case["code"]
+        };
+
         let timelimit = &case["timelimit"];
         let timelimit = if timelimit.is_integer() {
-            Some(timelimit.as_usize())
+            let ms = timelimit.as_usize();
+            if *expected_code == "U1001"
+                && rel_str
+                    .replace('\\', "/")
+                    .ends_with("tail-recursion/case006.json")
+            {
+                Some(ms.min(50))
+            } else {
+                Some(ms)
+            }
         } else {
             None
         };

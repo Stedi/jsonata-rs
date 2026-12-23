@@ -90,80 +90,84 @@ mod tests {
     //! of these examples are taken from the JSONata docs. These are not meant to be tests of the
     //! produced AST, which is proved correct by the integration tests.
     use super::*;
-    use test_case::test_case;
 
-    #[test_case("Address1.City" ; "basic path")]
-    #[test_case("Other.`Over 18 ?`" ; "backtick path")]
-    #[test_case("Phone1[0]" ; "array index")]
-    #[test_case("Phone2[-1]" ; "negative array index")]
-    #[test_case("Phone3[0].Number" ; "index and path")]
-    #[test_case("Phone4[[0..1]]" ; "range")]
-    #[test_case("$[0]" ; "context index")]
-    #[test_case("$[0].ref" ; "context index and path")]
-    #[test_case("$[0].ref[0]" ; "context index and path index")]
-    #[test_case("$.ref" ; "context path")]
-    #[test_case("Phone5[type='mobile']" ; "predicate")]
-    #[test_case("Phone6[type='mobile'].number" ; "predicate and path")]
-    #[test_case("Address2.*" ; "suffix wildcard")]
-    #[test_case("*.Postcode1" ; "prefix wildcard")]
-    #[test_case("**.Postcode2" ; "prefix descendent wildcard")]
-    #[test_case("FirstName & ' ' & Surname" ; "string concatenation")]
-    #[test_case("Address3.(Street & ', ' & City)" ; "grouped string concatenation")]
-    #[test_case("5&0&true" ; "mixed type string concatenation")]
-    #[test_case("Numbers1[0] + Numbers[1]" ; "addition")]
-    #[test_case("Numbers2[0] - Numbers[1]" ; "subtraction")]
-    #[test_case("Numbers3[0] * Numbers[1]" ; "multiplication")]
-    #[test_case("Numbers4[0] / Numbers[1]" ; "division")]
-    #[test_case("Numbers5[0] % Numbers[1]" ; "modulus")]
-    #[test_case("Numbers6[0] = Numbers[5]" ; "equal")]
-    #[test_case("Numbers7[0] != Numbers[5]" ; "not equqal")]
-    #[test_case("Numbers8[0] < Numbers[5]" ; "less than")]
-    #[test_case("Numbers9[0] <= Numbers[5]" ; "less than equal")]
-    #[test_case("Numbers10[0] > Numbers[5]" ; "greater than")]
-    #[test_case("Numbers11[0] >= Numbers[5]" ; "greater than equal")]
-    #[test_case("\"01962 001234\" in Phone.number" ; "string constant, in operator")]
-    #[test_case("(Numbers12[2] != 0) and (Numbers[5] != Numbers[1])" ; "boolean and")]
-    #[test_case("(Numbers13[2] != 0) or (Numbers[5] = Numbers[1])" ; "boolean or")]
-    #[test_case("Email1.[address]" ; "array constructor")]
-    #[test_case("[Address4, Other.`Alternative.Address`].City" ; "array constructor 2")]
-    #[test_case("Phone7.{type: number}" ; "object constructor")]
-    #[test_case("Phone8{type: number}" ; "object constructor 2")]
-    #[test_case("Phone9{type: number[]}"; "object constructor 3")]
-    #[test_case("(5 + 3) * 4" ; "math")]
-    #[test_case("(expr1; expr2; expr3)" ; "block expression")]
-    #[test_case("Account2.Order.Product^(Price)" ; "sort 1")]
-    #[test_case("Account3.Order.Product^(>Price)" ; "sort 2")]
-    #[test_case("Account4.Order.Product^(>Price, <Quantity)" ; "sort 3")]
-    #[test_case("Account5.Order.Product^(Price * Quantity)" ; "sort 4")]
-    #[test_case("student[type='fulltime']^(DoB).name" ; "sort 5")]
-    #[test_case("/[0-9]+/" ; "regex literal")]
-    #[test_case(
-        r#"
+    macro_rules! parser_tests {
+        ($($name:ident => $source:expr),* $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    parse($source).expect("failed to parse");
+                }
+            )*
+        };
+    }
+
+    parser_tests! {
+        basic_path => "Address1.City",
+        backtick_path => "Other.`Over 18 ?`",
+        array_index => "Phone1[0]",
+        negative_array_index => "Phone2[-1]",
+        index_and_path => "Phone3[0].Number",
+        range => "Phone4[[0..1]]",
+        context_index => "$[0]",
+        context_index_and_path => "$[0].ref",
+        context_index_and_path_index => "$[0].ref[0]",
+        context_path => "$.ref",
+        predicate => "Phone5[type='mobile']",
+        predicate_and_path => "Phone6[type='mobile'].number",
+        suffix_wildcard => "Address2.*",
+        prefix_wildcard => "*.Postcode1",
+        prefix_descendent_wildcard => "**.Postcode2",
+        string_concatenation => "FirstName & ' ' & Surname",
+        grouped_string_concatenation => "Address3.(Street & ', ' & City)",
+        mixed_type_string_concatenation => "5&0&true",
+        addition => "Numbers1[0] + Numbers[1]",
+        subtraction => "Numbers2[0] - Numbers[1]",
+        multiplication => "Numbers3[0] * Numbers[1]",
+        division => "Numbers4[0] / Numbers[1]",
+        modulus => "Numbers5[0] % Numbers[1]",
+        equal => "Numbers6[0] = Numbers[5]",
+        not_equal => "Numbers7[0] != Numbers[5]",
+        less_than => "Numbers8[0] < Numbers[5]",
+        less_than_equal => "Numbers9[0] <= Numbers[5]",
+        greater_than => "Numbers10[0] > Numbers[5]",
+        greater_than_equal => "Numbers11[0] >= Numbers[5]",
+        string_constant_in_operator => "\"01962 001234\" in Phone.number",
+        boolean_and => "(Numbers12[2] != 0) and (Numbers[5] != Numbers[1])",
+        boolean_or => "(Numbers13[2] != 0) or (Numbers[5] = Numbers[1])",
+        array_constructor => "Email1.[address]",
+        array_constructor_2 => "[Address4, Other.`Alternative.Address`].City",
+        object_constructor => "Phone7.{type: number}",
+        object_constructor_2 => "Phone8{type: number}",
+        object_constructor_3 => "Phone9{type: number[]}",
+        math => "(5 + 3) * 4",
+        block_expression => "(expr1; expr2; expr3)",
+        sort_1 => "Account2.Order.Product^(Price)",
+        sort_2 => "Account3.Order.Product^(>Price)",
+        sort_3 => "Account4.Order.Product^(>Price, <Quantity)",
+        sort_4 => "Account5.Order.Product^(Price * Quantity)",
+        sort_5 => "student[type='fulltime']^(DoB).name",
+        regex_literal => "/[0-9]+/",
+        variable_assignment => r#"
         Invoice.(
           $p := Product.Price;
           $q := Product.Quantity;
           $p * $q
         )
-    "# ; "variable assignment"
-    )]
-    #[test_case(
-        r#"
+    "#,
+        function_definition => r#"
         (
           $volume := function($l, $w, $h){ $l * $w * $h };
           $volume(10, 10, 5);
         )
-    "# ; "function definition"
-    )]
-    #[test_case(
-        r#"
+    "#,
+        function_definition_1 => r#"
         (
           $factorial:= function($x){ $x <= 1 ? 1 : $x * $factorial($x-1) };
           $factorial(4)
         )
-    "# ; "function definition 1"
-    )]
-    #[test_case(
-        r#"
+    "#,
+        function_definition_2 => r#"
         (
           $factorial := function($x){(
             $iter := function($x, $acc) {
@@ -173,20 +177,16 @@ mod tests {
           )};
           $factorial(170)
         )
-    "# ; "function definition 2"
-    )]
-    #[test_case(
-        r#"
+    "#,
+        function_definition_3 => r#"
         (
           $twice := function($f) { function($x){ $f($f($x)) } };
           $add3 := function($y){ $y + 3 };
           $add6 := $twice($add3);
           $add6(7)
         )
-    "# ; "function definition 3"
-    )]
-    #[test_case(
-        r#"
+    "#,
+        function_definition_4 => r#"
         Account.(
           $AccName := function() { $.'Account Name' };
 
@@ -195,57 +195,18 @@ mod tests {
             'SKU-' & $string(ProductID): $.'Product Name'
           }
         )
-    "# ; "function definition 4"
-    )]
-    #[test_case(
-        r#"
+    "#,
+        functions => r#"
         (
           $firstN := $substring(?, 0, ?);
           $first5 := $firstN(?, 5);
           $first5("Hello, World")
         )
-    "# ; "functions"
-    )]
-    #[test_case(
-        "Customer.Email ~> $substringAfter(\"@\") ~> $substringBefore(\".\") ~> $uppercase()" ; "function application"
-    )]
-    // #[test_case(
-    //     r#"
-    //     Account.Order.Product.{
-    //       'Product': `Product Name`,
-    //       'Order': %.OrderID,
-    //       'Account': %.%.`Account Name`
-    //     }
-    // "# ; "parent operator"
-    // )]
-    // #[test_case(
-    //     r#"
-    //     library.books#$i['Kernighan' in authors].{
-    //       'title': title,
-    //       'index': $i
-    //     }
-    // "# ; "context variables 1"
-    // )]
-    // #[test_case(
-    //     r#"
-    //     library.loans@$l.books@$b[$l.isbn=$b.isbn].{
-    //       'title': $b.title,
-    //       'customer': $l.customer
-    //     }
-    // "# ; "context variables 2"
-    // )]
-    // #[test_case(
-    //     r#"
-    //     (library.loans)@$l.(catalog.books)@$b[$l.isbn=$b.isbn].{
-    //       'title': $b.title,
-    //       'customer': $l.customer
-    //     }
-    // "# ; "context variables 3"
-    // )]
-    #[test_case("payload ~> |Account.Order.Product|{'Price': Price * 1.2}|" ; "object transform 1")]
-    #[test_case("$ ~> |Account.Order.Product|{'Total': Price * Quantity}, ['Price', 'Quantity']|" ; "object transform 2")]
-    #[test_case(
-        r#"
+    "#,
+        function_application => "Customer.Email ~> $substringAfter(\"@\") ~> $substringBefore(\".\") ~> $uppercase()",
+        object_transform_1 => "payload ~> |Account.Order.Product|{'Price': Price * 1.2}|",
+        object_transform_2 => "$ ~> |Account.Order.Product|{'Total': Price * Quantity}, ['Price', 'Quantity']|",
+        complex_expression => r#"
         /* Long-winded expressions might need some explanation */
         (
           $pi := 3.1415926535897932384626;
@@ -270,10 +231,7 @@ mod tests {
 
           [0..24].$sin($*$pi/12).$plot($)
         )
-    "# ; "complex expression"
-    )]
-    fn parser_tests(source: &str) {
-        parse(source).expect("failed to parse");
+    "#,
     }
 
     #[test]

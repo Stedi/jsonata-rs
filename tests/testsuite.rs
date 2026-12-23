@@ -2,10 +2,25 @@
 
 use bumpalo::Bump;
 use jsonata_rs::{ArrayFlags, Error, JsonAta, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path;
+use std::sync::{Mutex, OnceLock};
 
 include!(concat!(env!("OUT_DIR"), "/generated_tests.rs"));
+
+fn load_dataset(subdir: &str, name: &str) -> String {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (subdir.to_string(), name.to_string());
+    if let Some(cached) = cache.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+    let dataset = format!("tests/{subdir}/datasets/{name}.json");
+    let content = fs::read_to_string(&dataset).unwrap();
+    cache.lock().unwrap().insert(key, content.clone());
+    content
+}
 
 fn assert_error(case: &Value<'_>, error: &Error, expr: &str) {
     let expected_code = if case["error"]["code"].is_undefined() {
@@ -98,6 +113,12 @@ fn test_case(resource: &str) {
     let test = Value::wrap_in_array_if_needed(&arena, test, ArrayFlags::empty());
 
     for case in test.members() {
+        let expected_code = if case["error"]["code"].is_undefined() {
+            &case["code"]
+        } else {
+            &case["error"]["code"]
+        };
+
         let timelimit = &case["timelimit"];
         let timelimit = if timelimit.is_integer() {
             Some(timelimit.as_usize())
@@ -129,8 +150,6 @@ fn test_case(resource: &str) {
             panic!("No expression")
         };
 
-        eprintln!("EXPR: {expr}");
-
         let data = &case["data"];
         let dataset = &case["dataset"];
 
@@ -140,19 +159,13 @@ fn test_case(resource: &str) {
             } else {
                 "testsuite"
             };
-            let dataset = format!("tests/{subdir}/datasets/{}.json", dataset.as_str());
-            fs::read_to_string(&dataset).unwrap()
+            load_dataset(subdir, &dataset.as_str())
         } else if data.is_undefined() {
-            "".to_string()
+            String::new()
         } else {
             data.serialize(false)
         };
 
-        let expected_code = if case["error"]["code"].is_undefined() {
-            &case["code"]
-        } else {
-            &case["error"]["code"]
-        };
         let jsonata = JsonAta::new(&expr, &arena);
 
         match jsonata {
@@ -206,18 +219,15 @@ fn test_case(resource: &str) {
                                 "Value: {result:?}, did not match expected result_re",
                             );
                         } else {
-                            eprintln!("RESULT: {}", result);
-                            assert_eq!(expected_result, result);
+                            assert_eq!(expected_result, result, "Unexpected result for {expr}");
                         }
                     }
                     Err(error) => {
-                        eprintln!("ERROR: {}", error);
                         assert_error(case, &error, &expr);
                     }
                 }
             }
             Err(error) => {
-                eprintln!("{}", error);
                 assert_error(case, &error, &expr);
             }
         }
