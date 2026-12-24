@@ -1,8 +1,8 @@
 # JSONata benchmarks
 
-Compare [29 workloads](workloads/manifest.json) across jsonata-rs, jsonata-js, gnata, and jsonata-core. Inputs range from a 22-byte object to an 85 KiB catalog. The suite uses [upstream fixtures](../tests/testsuite/datasets) and [generated data](workloads/generate.py) with fixed random seeds.
+Compare [29 small workloads](workloads/manifest.json) across jsonata-rs, jsonata-js, gnata, and jsonata-core. Inputs range from a 22-byte object to an 85 KiB catalog. The suite uses [upstream fixtures](../tests/testsuite/datasets) and [generated data](workloads/generate.py) with fixed random seeds.
 
-For inputs up to 1 GiB, see the separate [large-file benchmark for jsonata-rs](#large-files).
+For inputs up to 1 GiB, see the separate [large-file comparison](#large-files).
 
 The four-engine comparison requires Python 3.10+, Rust with Cargo, Go 1.25.6+, and Node.js with npm. Run it from the repository root.
 
@@ -68,32 +68,70 @@ After each round, the script compares the last output of every measured batch wi
 
 ## Large files
 
-To see how jsonata-rs scales as the input grows, run the [large-file benchmark](large.py) separately. It requires Python 3.10+ and Rust with Cargo on macOS or Linux. The default run uses about 1.2 GiB of temporary disk space. The 1 GiB sort peaked at 4.70 GiB of RAM on the test machine.
+Run all four engines on the same 64 MiB, 256 MiB, and 1 GiB files. Use the [same tools](#jsonata-benchmarks) on Linux or macOS. The default run uses about 1.2 GiB of temporary disk space. Peak memory reached 17.9 GiB on the test machine.
 
 ```sh
 python3 benchmarks/large.py
 ```
 
-For a quick check on a smaller machine, run `python3 benchmarks/large.py --sizes 8 32 --rounds 1`.
+For a quick check with less memory, run `python3 benchmarks/large.py --sizes 8 32 --rounds 1`.
 
-The script generates one JSON document at a time, with 64 events per batch and six nested spans per event. Each size adds more batches to the same deterministic sequence. It runs three queries on each document.
+The [generator](large.py) writes one JSON document at a time. Larger inputs extend the same sequence of batches. Each batch has 64 events with six nested spans per event.
 
-- `filter` sums the duration of requests with status codes of 500 or higher. It can skip most of the nested fields.
-- `sort` sorts events by duration within each batch and sums the IDs of the slowest events. The result is a single number.
+- `filter` sums request durations for status codes of 500 or higher.
+- `sort` sorts each batch by duration and sums the IDs of the slowest events.
 - `project` combines the service name and message from every event into a large array of strings.
 
-| Input (MiB) | Events | Query | Wall (s) | CPU (s) | Peak RSS (MiB) | Output (bytes) |
-|---:|---:|:---|---:|---:|---:|---:|
-| 64.0 | 105,856 | filter | 0.085 | 0.076 | 83 | 9 |
-| 64.0 | 105,856 | sort | 0.135 | 0.132 | 305 | 8 |
-| 64.0 | 105,856 | project | 0.090 | 0.105 | 145 | 6,830,724 |
-| 256.0 | 422,144 | filter | 0.271 | 0.271 | 324 | 9 |
-| 256.0 | 422,144 | sort | 0.505 | 0.504 | 1,208 | 10 |
-| 256.0 | 422,144 | project | 0.337 | 0.396 | 570 | 27,571,826 |
-| 1,024.0 | 1,685,376 | filter | 1.117 | 1.111 | 1,289 | 10 |
-| 1,024.0 | 1,685,376 | sort | 2.063 | 2.042 | 4,815 | 11 |
-| 1,024.0 | 1,685,376 | project | 1.368 | 1.616 | 2,270 | 111,096,959 |
+The generator computes expected outputs independently of all four engines. Each runner checks every result. An error, timeout, or incorrect answer marks only that engine, query, and input size as **Failed**. The script discards any partial timings for that cell, logs the reason to stderr, and continues. Use `--timeout` to change the 120-second limit per process.
 
-These results used [the same jsonata-rs version and hardware](#results) with Python 3.15.3. Each sample ran in a fresh process. Wall time and CPU time are medians of three runs. CPU time sums user and system time across all threads. Peak RSS is the highest resident memory measured in those runs, including the input.
+Node.js returned `ERR_STRING_TOO_LONG` while loading the 1 GiB file for jsonata-js, before evaluation. 🟢 marks the lowest median elapsed time for each workload.
 
-The [runner](src/bin/large.rs) measures `Expression::evaluate_json` from in-memory JSON text through compact output serialization. It excludes file reads, expression compilation, and verification. The generator computes the expected output independently, and the runner checks every byte after each run. Temporary files are removed after each input size.
+### Elapsed time (seconds)
+
+| Input (MiB) | Query | Events | Output (bytes) | jsonata-rs | jsonata-js | gnata | jsonata-core |
+|---:|:---|---:|---:|---:|---:|---:|---:|
+| 64.0 | filter | 105,856 | 9 | 🟢 **0.068** | 0.249 | 0.361 | 0.385 |
+| 64.0 | sort | 105,856 | 8 | 🟢 **0.119** | 0.576 | 0.396 | 0.399 |
+| 64.0 | project | 105,856 | 6,830,724 | 🟢 **0.083** | 0.366 | 0.384 | 0.455 |
+| 256.0 | filter | 422,144 | 9 | 🟢 **0.272** | 1.030 | 1.436 | 1.644 |
+| 256.0 | sort | 422,144 | 10 | 🟢 **0.474** | 2.387 | 1.604 | 1.612 |
+| 256.0 | project | 422,144 | 27,571,826 | 🟢 **0.329** | 1.458 | 1.542 | 1.812 |
+| 1,024.0 | filter | 1,685,376 | 10 | 🟢 **1.086** | Failed | 5.664 | 6.595 |
+| 1,024.0 | sort | 1,685,376 | 11 | 🟢 **1.936** | Failed | 6.450 | 6.435 |
+| 1,024.0 | project | 1,685,376 | 111,096,959 | 🟢 **1.316** | Failed | 6.096 | 7.231 |
+
+### Peak resident memory (MiB)
+
+| Input (MiB) | Query | jsonata-rs | jsonata-js | gnata | jsonata-core |
+|---:|:---|---:|---:|---:|---:|
+| 64.0 | filter | 83 | 441 | 879 | 1,157 |
+| 64.0 | sort | 305 | 411 | 876 | 1,154 |
+| 64.0 | project | 145 | 485 | 962 | 1,178 |
+| 256.0 | filter | 324 | 1,077 | 3,480 | 4,607 |
+| 256.0 | sort | 1,208 | 1,072 | 3,466 | 4,592 |
+| 256.0 | project | 570 | 1,249 | 3,756 | 4,700 |
+| 1,024.0 | filter | 1,289 | Failed | 13,870 | 18,324 |
+| 1,024.0 | sort | 4,815 | Failed | 13,809 | 18,324 |
+| 1,024.0 | project | 2,270 | Failed | 15,024 | 18,324 |
+
+### CPU time (seconds)
+
+| Input (MiB) | Query | jsonata-rs | jsonata-js | gnata | jsonata-core |
+|---:|:---|---:|---:|---:|---:|
+| 64.0 | filter | 0.068 | 0.323 | 0.577 | 0.384 |
+| 64.0 | sort | 0.119 | 0.643 | 0.617 | 0.399 |
+| 64.0 | project | 0.097 | 0.509 | 0.622 | 0.453 |
+| 256.0 | filter | 0.271 | 1.238 | 2.357 | 1.627 |
+| 256.0 | sort | 0.473 | 2.585 | 2.494 | 1.609 |
+| 256.0 | project | 0.381 | 1.690 | 2.492 | 1.810 |
+| 1,024.0 | filter | 1.084 | Failed | 9.418 | 6.579 |
+| 1,024.0 | sort | 1.934 | Failed | 10.147 | 6.426 |
+| 1,024.0 | project | 1.543 | Failed | 9.892 | 7.211 |
+
+### Measurement details
+
+These results used the [same machine and engine versions](#results) with Python 3.15.3.
+
+Each sample runs in a fresh process, one engine at a time. The starting engine rotates each round. The [Rust](src/bin/large.rs), [Go](gnata/cmd/large/main.go), and [JavaScript](jsonata-js/large.mjs) runners time JSON parsing, evaluation, and compact serialization. File I/O, expression compilation, and output checks are outside the timer.
+
+Elapsed time and CPU time are medians of three runs. CPU time sums user and system time across all threads. Peak resident memory is the highest value observed across the three runs, including the input.

@@ -1,7 +1,8 @@
-"""Measure jsonata-rs on nested JSON files in fresh processes (Linux and macOS)."""
+"""Compare four JSONata engines on nested JSON files in fresh processes (Linux and macOS)."""
 
 import argparse
 import json
+import math
 import random
 import statistics
 import subprocess
@@ -9,7 +10,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+from bench import ROOT, build
+
+RUST = ROOT / "target/release/large"
+ENGINES = {
+    "jsonata-rs": [RUST, "jsonata-rs"],
+    "jsonata-js": ["node", ROOT / "jsonata-js/large.mjs"],
+    "gnata": [ROOT / "target/gnata-large"],
+    "jsonata-core": [RUST, "jsonata-core"],
+}
 MIB = 1024**2
 BATCH_SIZE = 64
 QUERIES = {
@@ -83,29 +92,77 @@ def generate(directory, size):
     return source, count
 
 
-def measure(directory, size, rounds):
+def sample(engine, source, query, expected, timeout):
+    result = subprocess.run(
+        [*ENGINES[engine], source, query, expected],
+        capture_output=True,
+        timeout=timeout,
+    )
+    if result.returncode:
+        reason = result.stderr.decode(errors="replace").strip()
+        raise ValueError(reason[:400] or f"exit status {result.returncode}")
+    stats = json.loads(result.stdout)
+    for key in ("seconds", "cpu", "peak_bytes"):
+        value = stats.get(key) if isinstance(stats, dict) else None
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid {key} measurement")
+    if not stats["seconds"] or not stats["peak_bytes"]:
+        raise ValueError("missing elapsed time or peak memory")
+    return stats
+
+
+def measure(directory, size, rounds, timeout):
     print(f"Generating {size:,} MiB", file=sys.stderr)
     source, count = generate(directory, size)
-    samples = {name: [] for name in QUERIES}
+    samples = {name: {engine: [] for engine in ENGINES} for name in QUERIES}
+    order = list(ENGINES)
     for i in range(rounds):
         for name, expr in QUERIES.items():
-            print(f"{size:,} MiB  round {i + 1}/{rounds}  {name}", file=sys.stderr)
-            result = subprocess.run(
-                [ROOT / "target/release/large", source, expr, directory / name],
-                stdout=subprocess.PIPE,
-                check=True,
-            )
-            samples[name].append(json.loads(result.stdout))
+            for engine in order:
+                rows = samples[name][engine]
+                if rows is None:
+                    continue
+                print(f"{size:,} MiB  round {i + 1}/{rounds}  {name}  {engine}", file=sys.stderr)
+                try:
+                    rows.append(sample(engine, source, expr, directory / name, timeout))
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    # A partial set of samples must never contribute a timing.
+                    samples[name][engine] = None
+                    print(f"Failed: {error}", file=sys.stderr)
+        order = order[1:] + order[:1]
 
-    for name, rows in samples.items():
-        wall = statistics.median(row["seconds"] for row in rows)
-        cpu = statistics.median(row["cpu"] for row in rows)
-        peak = max(row["peak_bytes"] for row in rows) / MIB
+    for name, results in samples.items():
         output = (directory / name).stat().st_size
-        yield (
-            f"| {source.stat().st_size / MIB:,.1f} | {count:,} | {name} | "
-            f"{wall:.3f} | {cpu:.3f} | {peak:,.0f} | {output:,} |"
-        )
+        yield (source.stat().st_size / MIB, count, name, output, results)
+
+
+def report(rows):
+    for key, title, aggregate in [
+        ("seconds", "Elapsed time (seconds)", statistics.median),
+        ("peak_bytes", "Peak resident memory (MiB)", max),
+        ("cpu", "CPU time (seconds)", statistics.median),
+    ]:
+        print(f"### {title}\n")
+        detail = " Events | Output (bytes) |" if key == "seconds" else ""
+        print(f"| Input (MiB) | Query |{detail} " + " | ".join(ENGINES) + " |")
+        print("|---:|:---|" + "---:|" * (len(ENGINES) + (2 if detail else 0)))
+        for size, count, name, output, results in rows:
+            cells = []
+            for engine in ENGINES:
+                samples = results[engine]
+                if samples is None:
+                    cells.append("Failed")
+                    continue
+                value = aggregate(row[key] for row in samples)
+                cells.append(f"{value / MIB:,.0f}" if key == "peak_bytes" else f"{value:.3f}")
+            if key == "seconds":
+                valid = [cell for cell in cells if cell != "Failed"]
+                if len(valid) > 1:
+                    best = min(valid, key=float)
+                    cells = [f"🟢 **{cell}**" if cell == best else cell for cell in cells]
+            extra = f" {count:,} | {output:,} |" if detail else ""
+            print(f"| {size:,.1f} | {name} |{extra} " + " | ".join(cells) + " |")
+        print()
 
 
 def main():
@@ -115,27 +172,18 @@ def main():
         help="target sizes in MiB (default: 64 256 1024)",
     )
     parser.add_argument("--rounds", type=int, default=3, help="runs per query (default: 3)")
+    parser.add_argument("--timeout", type=int, default=120, help="seconds per sample (default: 120)")
     args = parser.parse_args()
     if sys.platform not in ("linux", "darwin"):
         parser.error("peak memory measurement requires Linux or macOS")
-    if min(args.sizes) < 1 or args.rounds < 1:
-        parser.error("sizes and rounds must be positive")
-    subprocess.run(
-        [
-            "cargo", "build", "--release", "--locked", "--target-dir", "target",
-            "--features", "large", "--bin", "large",
-        ],
-        cwd=ROOT,
-        check=True,
-        stdout=sys.stderr,
-    )
+    if min(args.sizes) < 1 or args.rounds < 1 or args.timeout < 1:
+        parser.error("sizes, rounds and timeout must be positive")
+    build(large=True)
     rows = []
     for size in args.sizes:
         with tempfile.TemporaryDirectory() as tmp:
-            rows.extend(measure(Path(tmp), size, args.rounds))
-    print("| Input (MiB) | Events | Query | Wall (s) | CPU (s) | Peak RSS (MiB) | Output (bytes) |")
-    print("|---:|---:|:---|---:|---:|---:|---:|")
-    print("\n".join(rows))
+            rows.extend(measure(Path(tmp), size, args.rounds, args.timeout))
+    report(rows)
 
 
 if __name__ == "__main__":

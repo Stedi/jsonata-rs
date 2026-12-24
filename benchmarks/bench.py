@@ -21,10 +21,17 @@ ENGINES = {
 SAMPLE_NS = 50_000_000
 
 
-def build():
+def build(*, large=False):
+    cargo = ["cargo", "build", "--release", "--locked", "--target-dir", "target"]
+    go = ["go", "build", "-mod=readonly", "-o"]
+    if large:
+        cargo.extend(["--features", "large", "--bin", "large"])
+        go.extend(["../target/gnata-large", "./cmd/large"])
+    else:
+        go.extend(["../target/gnata", "."])
     for directory, command in [
-        (ROOT, ["cargo", "build", "--release", "--locked", "--target-dir", "target"]),
-        (ROOT / "gnata", ["go", "build", "-mod=readonly", "-o", "../target/gnata", "."]),
+        (ROOT, cargo),
+        (ROOT / "gnata", go),
         (ROOT / "jsonata-js", ["npm", "ci", "--ignore-scripts", "--no-fund", "--no-audit"]),
     ]:
         subprocess.run(command, cwd=directory, stdout=sys.stderr, check=True)
