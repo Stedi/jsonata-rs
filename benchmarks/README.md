@@ -2,7 +2,9 @@
 
 Compare [29 workloads](workloads/manifest.json) across jsonata-rs, jsonata-js, gnata, and jsonata-core. Inputs range from a 22-byte object to an 85 KiB catalog. The suite uses [upstream fixtures](../tests/testsuite/datasets) and [generated data](workloads/generate.py) with fixed random seeds.
 
-The suite requires Python 3.10+, Rust with Cargo, Go 1.25.6+, and Node.js with npm. Run it from the repository root.
+For inputs up to 1 GiB, see the separate [large-file benchmark for jsonata-rs](#large-files).
+
+The four-engine comparison requires Python 3.10+, Rust with Cargo, Go 1.25.6+, and Node.js with npm. Run it from the repository root.
 
 ```sh
 python3 benchmarks/bench.py
@@ -63,3 +65,35 @@ Each runner compiles the expression once per round. Each timed call starts with 
 The runners take turns, rotating the starting engine each round. For each workload, the runner doubles the batch size until a warm-up batch takes at least 50 ms. It then times one more batch of that size and divides by the call count.
 
 After each round, the script compares the last output of every measured batch with jsonata-js. Object key order can differ, array order must match, and numbers can differ by at most `1e-9` in absolute value. A missing result or mismatch stops the run before it prints the table.
+
+## Large files
+
+To see how jsonata-rs scales as the input grows, run the [large-file benchmark](large.py) separately. It requires Python 3.10+ and Rust with Cargo on macOS or Linux. The default run uses about 1.2 GiB of temporary disk space. The 1 GiB sort peaked at 4.70 GiB of RAM on the test machine.
+
+```sh
+python3 benchmarks/large.py
+```
+
+For a quick check on a smaller machine, run `python3 benchmarks/large.py --sizes 8 32 --rounds 1`.
+
+The script generates one JSON document at a time, with 64 events per batch and six nested spans per event. Each size adds more batches to the same deterministic sequence. It runs three queries on each document.
+
+- `filter` sums the duration of requests with status codes of 500 or higher. It can skip most of the nested fields.
+- `sort` sorts events by duration within each batch and sums the IDs of the slowest events. The result is a single number.
+- `project` combines the service name and message from every event into a large array of strings.
+
+| Input (MiB) | Events | Query | Wall (s) | CPU (s) | Peak RSS (MiB) | Output (bytes) |
+|---:|---:|:---|---:|---:|---:|---:|
+| 64.0 | 105,856 | filter | 0.085 | 0.076 | 83 | 9 |
+| 64.0 | 105,856 | sort | 0.135 | 0.132 | 305 | 8 |
+| 64.0 | 105,856 | project | 0.090 | 0.105 | 145 | 6,830,724 |
+| 256.0 | 422,144 | filter | 0.271 | 0.271 | 324 | 9 |
+| 256.0 | 422,144 | sort | 0.505 | 0.504 | 1,208 | 10 |
+| 256.0 | 422,144 | project | 0.337 | 0.396 | 570 | 27,571,826 |
+| 1,024.0 | 1,685,376 | filter | 1.117 | 1.111 | 1,289 | 10 |
+| 1,024.0 | 1,685,376 | sort | 2.063 | 2.042 | 4,815 | 11 |
+| 1,024.0 | 1,685,376 | project | 1.368 | 1.616 | 2,270 | 111,096,959 |
+
+These results used [the same jsonata-rs version and hardware](#results) with Python 3.15.3. Each sample ran in a fresh process. Wall time and CPU time are medians of three runs. CPU time sums user and system time across all threads. Peak RSS is the highest resident memory measured in those runs, including the input.
+
+The [runner](src/bin/large.rs) measures `Expression::evaluate_json` from in-memory JSON text through compact output serialization. It excludes file reads, expression compilation, and verification. The generator computes the expected output independently, and the runner checks every byte after each run. Temporary files are removed after each input size.
