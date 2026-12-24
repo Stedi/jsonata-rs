@@ -12,7 +12,7 @@ use crate::{Arena, Error, Result};
 
 pub mod impls;
 pub mod iterator;
-mod json;
+pub(crate) mod json;
 pub mod object;
 mod range;
 pub mod serialize;

@@ -26,6 +26,7 @@ use evaluator::{
     frame::Frame,
     functions::{lookup_builtin, UserFn},
     projection::FieldMask,
+    stream::StreamPlan,
     value::{ArrayFlags, DirectPlan, DirectResult, Value},
     Evaluator,
 };
@@ -50,6 +51,7 @@ pub struct Expression {
     ast: Ast,
     field_mask: OnceLock<Option<FieldMask>>,
     direct_plan: OnceLock<Option<DirectPlan>>,
+    stream_plan: OnceLock<Option<StreamPlan>>,
 }
 
 impl Expression {
@@ -63,6 +65,7 @@ impl Expression {
             ast: parser::parse(expr)?,
             field_mask: OnceLock::new(),
             direct_plan: OnceLock::new(),
+            stream_plan: OnceLock::new(),
         })
     }
 
@@ -93,8 +96,90 @@ impl Expression {
                 return Ok(result);
             }
         }
+        if let Some(plan) = self
+            .stream_plan
+            .get_or_init(|| StreamPlan::from_ast(&self.ast))
+        {
+            if let DirectResult::Evaluated(result) = plan.evaluate_json(input, false)? {
+                return Ok(result);
+            }
+        }
         let mut ctx = Context::new();
         ctx.evaluate_json(self, input).map(ValueRef::to_json)
+    }
+
+    /// Evaluates this expression by streaming JSON from `reader` in bounded reusable chunks
+    /// and writing compact JSON output directly to `writer`.
+    ///
+    /// Returns `Ok(true)` when a JSON value was written, or `Ok(false)` when the expression
+    /// evaluated to JSONata `undefined` (nothing written to `writer`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if reading fails, the input is invalid JSON, evaluation fails,
+    /// or writing to `writer` fails.
+    pub fn evaluate_reader<R: std::io::Read, W: std::io::Write>(
+        &self,
+        reader: R,
+        writer: W,
+    ) -> Result<bool> {
+        self.evaluate_reader_inner(reader, writer, false)
+    }
+
+    /// Evaluates this expression by streaming JSON from `reader` in bounded reusable chunks
+    /// and writing pretty-printed JSON output directly to `writer`.
+    ///
+    /// Returns `Ok(true)` when a JSON value was written, or `Ok(false)` when the expression
+    /// evaluated to JSONata `undefined` (nothing written to `writer`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`Error`] if reading fails, the input is invalid JSON, evaluation fails,
+    /// or writing to `writer` fails.
+    pub fn evaluate_reader_pretty<R: std::io::Read, W: std::io::Write>(
+        &self,
+        reader: R,
+        writer: W,
+    ) -> Result<bool> {
+        self.evaluate_reader_inner(reader, writer, true)
+    }
+
+    fn evaluate_reader_inner<R: std::io::Read, W: std::io::Write>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+        pretty: bool,
+    ) -> Result<bool> {
+        let mut buffered = Vec::new();
+        if let Some(plan) = self
+            .stream_plan
+            .get_or_init(|| StreamPlan::from_ast(&self.ast))
+        {
+            if let Some(wrote) =
+                plan.evaluate_reader(&mut reader, &mut writer, pretty, &mut buffered)?
+            {
+                return Ok(wrote);
+            }
+        }
+        reader
+            .read_to_end(&mut buffered)
+            .map_err(|e| Error::InvalidJson(format!("I/O error reading JSON: {e}")))?;
+        let input = String::from_utf8(buffered)
+            .map_err(|_| Error::InvalidJson("invalid UTF-8 in JSON input".to_string()))?;
+        let output = if pretty {
+            self.evaluate_json_pretty(&input)?
+        } else {
+            self.evaluate_json(&input)?
+        };
+        match output {
+            Some(output) => {
+                writer
+                    .write_all(output.as_bytes())
+                    .map_err(|e| Error::InvalidJson(format!("I/O error writing JSON: {e}")))?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     /// Evaluates this expression against a JSON string and serializes the result to pretty JSON.
@@ -105,6 +190,22 @@ impl Expression {
     ///
     /// Returns an [`Error`] if `input` is invalid JSON or evaluation fails.
     pub fn evaluate_json_pretty(&self, input: &str) -> Result<Option<String>> {
+        if let Some(plan) = self
+            .direct_plan
+            .get_or_init(|| DirectPlan::from_ast(&self.ast))
+        {
+            if let DirectResult::Evaluated(result) = plan.evaluate_json(input)? {
+                return Ok(result);
+            }
+        }
+        if let Some(plan) = self
+            .stream_plan
+            .get_or_init(|| StreamPlan::from_ast(&self.ast))
+        {
+            if let DirectResult::Evaluated(result) = plan.evaluate_json(input, true)? {
+                return Ok(result);
+            }
+        }
         let mut ctx = Context::new();
         ctx.evaluate_json(self, input).map(ValueRef::to_json_pretty)
     }
@@ -536,6 +637,10 @@ impl Context {
         self.evaluate_parsed(expr, input.0)
     }
 
+    fn can_stream(&self) -> bool {
+        self.bindings.is_empty() && self.max_depth.is_none() && self.time_limit.is_none()
+    }
+
     /// Parses `input` as JSON and evaluates `expr` against it.
     ///
     /// Resets the internal arena before evaluating, reusing previously allocated capacity.
@@ -545,6 +650,16 @@ impl Context {
     /// Returns an [`Error`] if `input` is invalid JSON, evaluation fails, or limits are exceeded.
     pub fn evaluate_json<'a>(&'a mut self, expr: &Expression, input: &str) -> Result<ValueRef<'a>> {
         self.arena.reset();
+        if self.can_stream() {
+            if let Some(plan) = expr
+                .stream_plan
+                .get_or_init(|| StreamPlan::from_ast(&expr.ast))
+            {
+                if let Some(val) = plan.evaluate_into_arena(&self.arena, input)? {
+                    return Ok(ValueRef(val));
+                }
+            }
+        }
         let parsed = if self.can_project() && input.len() >= PROJECTION_MIN_BYTES {
             let mask = expr
                 .field_mask
@@ -2427,6 +2542,42 @@ mod tests {
         });
         let echo_expr = Expression::parse(r#"$echo_wtf8('\uD800') & '\uDC00'"#)?;
         assert_eq!(ctx2.evaluate_empty(&echo_expr)?.as_str(), Some("\u{10000}"));
+        Ok(())
+    }
+
+    #[test]
+    fn context_can_stream_checks_all_guards() -> Result<()> {
+        let mut ctx = Context::new();
+        assert!(ctx.can_stream());
+
+        let mut with_binding = Context::new();
+        with_binding.bind_json("x", "1")?;
+        assert!(!with_binding.can_stream());
+
+        let mut with_depth = Context::new();
+        with_depth.set_max_depth(Some(32));
+        assert!(!with_depth.can_stream());
+
+        let mut with_limit = Context::new();
+        with_limit.set_time_limit(Some(std::time::Duration::from_secs(5)));
+        assert!(!with_limit.can_stream());
+
+        // Verify Context::evaluate_json respects time limits instead of bypassing via StreamPlan.
+        let mut big = String::with_capacity(300_000);
+        big.push('[');
+        for i in 0..8000 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(r#"{"v":1,"pad":"xxxxxxxxxxxxxxxxxxxx"}"#);
+        }
+        big.push(']');
+        let expr = Expression::parse("$sum(v)")?;
+        assert_eq!(ctx.evaluate_json(&expr, &big)?.as_f64(), Some(8000.0));
+
+        let mut zero_limit = Context::new();
+        zero_limit.set_time_limit(Some(std::time::Duration::ZERO));
+        assert!(zero_limit.evaluate_json(&expr, &big).is_err());
         Ok(())
     }
 }
