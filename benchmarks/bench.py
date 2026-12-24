@@ -91,7 +91,7 @@ def report(workloads, samples):
             relative[name].append(time / times["jsonata-rs"])
         cells = [f"{t:,.2f}" for t in times.values()]
         best = f"{min(times.values()):,.2f}"
-        cells = [f"**{cell}**" if cell == best else cell for cell in cells]
+        cells = [f"🟢 **{cell}**" if cell == best else cell for cell in cells]
         size = len(case["input"].encode("utf-8"))
         print(f'| `{case["id"]}` | {size:,} | ' + " | ".join(cells) + " |")
 
