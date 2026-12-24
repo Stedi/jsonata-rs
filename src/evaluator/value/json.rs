@@ -483,6 +483,23 @@ fn parse_number_bytes(input: &str, start: usize) -> Result<(f64, usize)> {
 
 #[inline]
 fn skip_value_bytes(input: &str, start: usize, base_depth: usize) -> Result<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        skip_value_bytes_inner(input, start, base_depth, PARALLEL_ARRAY_MIN_BYTES)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        skip_value_bytes_inner(input, start, base_depth)
+    }
+}
+
+#[inline]
+fn skip_value_bytes_inner(
+    input: &str,
+    start: usize,
+    base_depth: usize,
+    #[cfg(not(target_arch = "wasm32"))] parallel_min_bytes: usize,
+) -> Result<usize> {
     let bytes = input.as_bytes();
     let pos = skip_ws_bytes(bytes, start);
     let Some(&b) = bytes.get(pos) else {
@@ -512,7 +529,21 @@ fn skip_value_bytes(input: &str, start: usize, base_depth: usize) -> Result<usiz
                 Err(Error::InvalidJson("invalid literal".to_string()))
             }
         }
-        b'{' | b'[' => skip_container_bytes_fast(input, pos, base_depth),
+        b'{' => skip_container_bytes_fast(input, pos, base_depth),
+        b'[' => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(after_bracket) = input.get(pos..).and_then(|s| s.strip_prefix('[')) {
+                let ws = skip_ws_bytes(after_bracket.as_bytes(), 0);
+                if let Some(content) = after_bracket.get(ws..) {
+                    if let Some(res) =
+                        try_skip_array_parallel_str(content, base_depth, parallel_min_bytes)
+                    {
+                        return res.map(|consumed| input.len() - content.len() + consumed);
+                    }
+                }
+            }
+            skip_container_bytes_fast(input, pos, base_depth)
+        }
         _ => Err(Error::InvalidJson("unexpected token".to_string())),
     }
 }
@@ -1334,6 +1365,61 @@ fn plan_parallel_array(
     Some(ParallelArrayPlan { ranges, array_end })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn skip_array_range_bytes(chunk: &str, depth: usize) -> Result<()> {
+    let bytes = chunk.as_bytes();
+    let mut pos = skip_ws_bytes(bytes, 0);
+    loop {
+        pos = skip_value_bytes_inner(chunk, pos, depth + 1, usize::MAX)?;
+        pos = skip_ws_bytes(bytes, pos);
+        if bytes.get(pos) == Some(&b',') {
+            pos = skip_ws_bytes(bytes, pos + 1);
+        } else if pos == bytes.len() {
+            return Ok(());
+        } else {
+            return Err(Error::InvalidJson(
+                "expected ',' or ']' in array".to_string(),
+            ));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_skip_array_parallel_str(
+    rest: &str,
+    depth: usize,
+    parallel_min_bytes: usize,
+) -> Option<Result<usize>> {
+    let workers = parallel_skip_workers(depth, rest.len(), parallel_min_bytes)?;
+    let plan = plan_parallel_array(rest.as_bytes(), 0, workers, parallel_min_bytes)?;
+    let num_ranges = plan.ranges.len();
+    let ranges = &plan.ranges;
+    let result_slots: Vec<std::sync::Mutex<Option<Result<()>>>> = (0..num_ranges)
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    crate::pool::run_exact_workers(num_ranges, |id| {
+        if let (Some(&(start, end)), Some(slot)) = (ranges.get(id), result_slots.get(id)) {
+            if let Some(chunk) = rest.get(start..end) {
+                let r = skip_array_range_bytes(chunk, depth);
+                *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
+            }
+        }
+    });
+
+    for slot in result_slots {
+        let r = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)?;
+        if let Err(err) = r {
+            return Some(Err(err));
+        }
+    }
+    Some(Ok(plan.array_end + 1))
+}
+
 struct JsonParser<'a, 'src> {
     rest: &'src str,
     arena: &'a Bump,
@@ -1411,25 +1497,6 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             dedup_hasher: None,
             unescape_buf: String::new(),
             cache_eligible: input.len() >= VAL_STR_CACHE_MIN_INPUT_LEN,
-            val_str_seen: 0,
-            key_str_seen: 0,
-            val_str_cache: None,
-            key_str_cache: None,
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn new_slice(arena: &'a Bump, slice: &'src str) -> Self {
-        Self {
-            rest: slice,
-            arena,
-            parallel_min_bytes: usize::MAX,
-            scratch_vals: Vec::new(),
-            scratch_entries: Vec::new(),
-            dedup_table: HashTable::new(),
-            dedup_hasher: None,
-            unescape_buf: String::new(),
-            cache_eligible: false,
             val_str_seen: 0,
             key_str_seen: 0,
             val_str_cache: None,
@@ -1814,75 +1881,11 @@ impl<'a, 'src> JsonParser<'a, 'src> {
 
     fn skip_value(&mut self, depth: usize) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(after_bracket) = self.rest.strip_prefix('[') {
-            let saved = self.rest;
-            self.rest = after_bracket;
-            self.skip_ws();
-            if let Some(res) = self.try_skip_array_parallel(depth) {
-                return res;
-            }
-            self.rest = saved;
-        }
-        let end = skip_value_bytes(self.rest, 0, depth)?;
+        let end = skip_value_bytes_inner(self.rest, 0, depth, self.parallel_min_bytes)?;
+        #[cfg(target_arch = "wasm32")]
+        let end = skip_value_bytes_inner(self.rest, 0, depth)?;
         self.rest = self.rest.get(end..).unwrap_or("");
         Ok(())
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn skip_array_range(&mut self, depth: usize) -> Result<()> {
-        let bytes = self.rest.as_bytes();
-        let mut pos = skip_ws_bytes(bytes, 0);
-        loop {
-            pos = skip_value_bytes(self.rest, pos, depth + 1)?;
-            pos = skip_ws_bytes(bytes, pos);
-            if bytes.get(pos) == Some(&b',') {
-                pos = skip_ws_bytes(bytes, pos + 1);
-            } else if pos == bytes.len() {
-                self.rest = "";
-                return Ok(());
-            } else {
-                return Err(Error::InvalidJson(
-                    "expected ',' or ']' in array".to_string(),
-                ));
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn try_skip_array_parallel(&mut self, depth: usize) -> Option<Result<()>> {
-        let rest = self.rest;
-        let workers = parallel_skip_workers(depth, rest.len(), self.parallel_min_bytes)?;
-
-        let plan = plan_parallel_array(rest.as_bytes(), 0, workers, self.parallel_min_bytes)?;
-        let num_ranges = plan.ranges.len();
-        let ranges = &plan.ranges;
-        let result_slots: Vec<std::sync::Mutex<Option<Result<()>>>> = (0..num_ranges)
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
-
-        crate::pool::run_exact_workers(num_ranges, |id| {
-            if let (Some(&(start, end)), Some(slot)) = (ranges.get(id), result_slots.get(id)) {
-                if let Some(chunk) = rest.get(start..end) {
-                    let dummy = Bump::new();
-                    let mut worker = JsonParser::new_slice(&dummy, chunk);
-                    let r = worker.skip_array_range(depth);
-                    *slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(r);
-                }
-            }
-        });
-
-        for slot in result_slots {
-            let r = slot
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)?;
-            if let Err(err) = r {
-                return Some(Err(err));
-            }
-        }
-        self.rest = rest.get(plan.array_end + 1..).unwrap_or_default();
-        Some(Ok(()))
     }
 
     fn parse_keys_only(&mut self, depth: usize) -> Result<&'a Value<'a>> {
@@ -3898,15 +3901,11 @@ mod tests {
             assert!(exact_plan.ranges.len() >= 2);
             assert_eq!(exact_plan.array_end, arr.len() - 1);
 
-            // Direct `try_skip_array_parallel` call confirms it actually engages (returns Some)
-            let arena_direct = Bump::new();
-            let mut direct_parser = JsonParser::new(&arena_direct, &arr[1..]);
-            direct_parser.parallel_min_bytes = 256;
-            assert!(matches!(
-                direct_parser.try_skip_array_parallel(0),
-                Some(Ok(()))
-            ));
-            assert!(direct_parser.rest.is_empty());
+            // Direct `try_skip_array_parallel_str` call confirms it actually engages (returns Some)
+            assert_eq!(
+                try_skip_array_parallel_str(&arr[1..], 0, 256).map(Result::unwrap),
+                Some(arr.len() - 1)
+            );
 
             // Exhaustively verify SWAR `eq_byte_mask8` and block mask extraction against scalar reference
             for target in [b'"', b'\\', b',', 0x5B, 0x5D, 0x80, 0xFF] {
@@ -4907,6 +4906,47 @@ mod conformance_tests {
         assert!(!std::ptr::eq(key_at(14), key_at(15)));
         assert!(std::ptr::eq(key_at(15), key_at(16)));
         assert!(std::ptr::eq(key_at(20), key_at(39)));
+
+        // Direct evaluation skips large sibling arrays (>= 2 MiB) in parallel on native targets
+        // while preserving exact validation before/after the target and in boolean tries.
+        let item = r#"{"a":"a value","b":123,"c":[1,2,"tag"]}"#;
+        let count = 60_000usize;
+        let mut items = String::with_capacity(count * (item.len() + 1) + 2);
+        items.push('[');
+        for i in 0..count {
+            if i > 0 {
+                items.push(',');
+            }
+            items.push_str(item);
+        }
+        items.push(']');
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(items.len() >= super::PARALLEL_ARRAY_MIN_BYTES);
+
+        let after_doc = format!(r#"{{"id":1,"items":{items}}}"#);
+        let before_doc = format!(r#"{{"items":{items},"id":1}}"#);
+        let trie_doc = format!(r#"{{"a":1,"items":{items},"b":2}}"#);
+        let bad_items = items.replacen("123", "12x", 1);
+        let bad_after_doc = format!(r#"{{"id":1,"items":{bad_items}}}"#);
+
+        assert_eq!(
+            direct_plan("id").unwrap().evaluate_json(&after_doc)?,
+            DirectResult::Evaluated(Some("1".to_string()))
+        );
+        assert_eq!(
+            direct_plan("id").unwrap().evaluate_json(&before_doc)?,
+            DirectResult::Evaluated(Some("1".to_string()))
+        );
+        assert_eq!(
+            direct_plan("a = 1 and b = 2")
+                .unwrap()
+                .evaluate_json(&trie_doc)?,
+            DirectResult::Evaluated(Some("true".to_string()))
+        );
+        assert!(matches!(
+            direct_plan("id").unwrap().evaluate_json(&bad_after_doc),
+            Err(Error::InvalidJson(_))
+        ));
         Ok(())
     }
 }
