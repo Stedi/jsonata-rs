@@ -26,7 +26,7 @@ use evaluator::{
     frame::Frame,
     functions::{lookup_builtin, UserFn},
     projection::FieldMask,
-    value::{ArrayFlags, Value},
+    value::{ArrayFlags, DirectPlan, DirectResult, Value},
     Evaluator,
 };
 use parser::ast::Ast;
@@ -49,6 +49,7 @@ const PROJECTION_MIN_BYTES: usize = 256;
 pub struct Expression {
     ast: Ast,
     field_mask: OnceLock<Option<FieldMask>>,
+    direct_plan: OnceLock<Option<DirectPlan>>,
 }
 
 impl Expression {
@@ -61,6 +62,7 @@ impl Expression {
         Ok(Self {
             ast: parser::parse(expr)?,
             field_mask: OnceLock::new(),
+            direct_plan: OnceLock::new(),
         })
     }
 
@@ -83,6 +85,14 @@ impl Expression {
     ///
     /// Returns an [`Error`] if `input` is invalid JSON or evaluation fails.
     pub fn evaluate_json(&self, input: &str) -> Result<Option<String>> {
+        if let Some(plan) = self
+            .direct_plan
+            .get_or_init(|| DirectPlan::from_ast(&self.ast))
+        {
+            if let DirectResult::Evaluated(result) = plan.evaluate_json(input)? {
+                return Ok(result);
+            }
+        }
         let mut ctx = Context::new();
         ctx.evaluate_json(self, input).map(ValueRef::to_json)
     }

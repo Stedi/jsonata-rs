@@ -1,17 +1,24 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
 use crate::evaluator::value::Value;
 use crate::{Error, Result};
 
 use super::FunctionContext;
 
+const PICTURE_CACHE_MAX_ENTRIES: usize = 16;
+
 struct DecimalFormat {
     decimal_separator: char,
     grouping_separator: char,
     exponent_separator: char,
-    infinity: String,
-    minus_sign: String,
-    nan: String,
-    percent: String,
-    per_mille: String,
+    infinity: Cow<'static, str>,
+    minus_sign: Cow<'static, str>,
+    nan: Cow<'static, str>,
+    percent: Cow<'static, str>,
+    per_mille: Cow<'static, str>,
     zero_digit: char,
     digit: char,
     pattern_separator: char,
@@ -23,11 +30,11 @@ impl Default for DecimalFormat {
             decimal_separator: '.',
             grouping_separator: ',',
             exponent_separator: 'e',
-            infinity: "Infinity".to_string(),
-            minus_sign: "-".to_string(),
-            nan: "NaN".to_string(),
-            percent: "%".to_string(),
-            per_mille: "\u{2030}".to_string(),
+            infinity: Cow::Borrowed("Infinity"),
+            minus_sign: Cow::Borrowed("-"),
+            nan: Cow::Borrowed("NaN"),
+            percent: Cow::Borrowed("%"),
+            per_mille: Cow::Borrowed("\u{2030}"),
             zero_digit: '0',
             digit: '#',
             pattern_separator: ';',
@@ -88,137 +95,429 @@ struct AnalyzedSubPicture {
     has_per_mille: bool,
 }
 
-#[derive(Clone)]
-struct DecimalDigits {
-    digits: Vec<u8>,
+struct ParsedPicture {
+    positive: AnalyzedSubPicture,
+    negative: AnalyzedSubPicture,
+}
+
+thread_local! {
+    static DEFAULT_PICTURE_CACHE: RefCell<Vec<(String, Arc<ParsedPicture>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Fixed-size stack buffer for formatting IEEE-754 `f64` values with `{abs:e}`.
+struct SciStackBuf {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl SciStackBuf {
+    fn new() -> Self {
+        Self {
+            buf: [0; 32],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("")
+    }
+}
+
+impl std::fmt::Write for SciStackBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        let dst = self.buf.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        dst.copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Stack-allocated significant decimal digits for an `f64` (at most 17 digits in `{abs:e}`,
+/// plus 1 byte for rounding carry).
+#[derive(Clone, Copy)]
+struct StackDigits {
+    buf: [u8; 24],
+    len: usize,
     exponent: i32,
 }
 
-fn decimal_digits(value: f64) -> DecimalDigits {
+impl StackDigits {
+    fn is_zero(&self) -> bool {
+        self.len == 1 && self.buf.first() == Some(&b'0')
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or(b"0")
+    }
+}
+
+fn decimal_digits_stack(value: f64) -> StackDigits {
     let abs = value.abs();
     if abs == 0.0 {
-        return DecimalDigits {
-            digits: vec![b'0'],
+        let mut buf = [0u8; 24];
+        if let Some(first) = buf.first_mut() {
+            *first = b'0';
+        }
+        return StackDigits {
+            buf,
+            len: 1,
             exponent: 0,
         };
     }
 
-    let formatted = format!("{abs:e}");
-    let (mantissa, exp_str) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let mut formatted = SciStackBuf::new();
+    let _ = write!(formatted, "{abs:e}");
+    let s = formatted.as_str();
+    let (mantissa, exp_str) = s.split_once('e').unwrap_or((s, "0"));
     let exp: i32 = exp_str.parse().unwrap_or(0);
     let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
 
-    let mut digits = Vec::with_capacity(int_part.len() + frac_part.len());
+    let mut buf = [0u8; 24];
+    let mut len = 0usize;
     for b in int_part.bytes().chain(frac_part.bytes()) {
-        if !digits.is_empty() || b != b'0' {
-            digits.push(b);
+        if len != 0 || b != b'0' {
+            if let Some(slot) = buf.get_mut(len) {
+                *slot = b;
+                len += 1;
+            }
         }
     }
-    if digits.is_empty() {
-        return DecimalDigits {
-            digits: vec![b'0'],
+    if len == 0 {
+        if let Some(first) = buf.first_mut() {
+            *first = b'0';
+        }
+        return StackDigits {
+            buf,
+            len: 1,
             exponent: 0,
         };
     }
 
-    DecimalDigits {
-        digits,
+    StackDigits {
+        buf,
+        len,
         exponent: exp - frac_part.len() as i32,
     }
 }
 
-fn round_decimal_digits(number: &DecimalDigits, dp: i32) -> DecimalDigits {
+fn round_stack_digits(number: &mut StackDigits, dp: i32) {
     let drop_count = -number.exponent - dp;
     if drop_count <= 0 {
-        return number.clone();
+        return;
     }
     let drop_count = drop_count as usize;
+    let len = number.len;
 
-    let pad = drop_count.saturating_sub(number.digits.len());
-    let mut digits = Vec::with_capacity(pad + number.digits.len());
-    digits.resize(pad, b'0');
-    digits.extend_from_slice(&number.digits);
+    if drop_count > len {
+        // At least one implicit leading zero sits before `number.buf[0]`, so `first_dropped == b'0'`
+        // and rounding can never carry.
+        if let Some(first) = number.buf.first_mut() {
+            *first = b'0';
+        }
+        number.len = 1;
+        number.exponent = 0;
+        return;
+    }
 
-    let split_at = digits.len().saturating_sub(drop_count);
-    let (kept_slice, dropped) = digits.split_at(split_at);
-    let mut kept = kept_slice.to_vec();
-
-    let last_kept = kept.last().copied().map_or(0, |b| b - b'0');
-    let first_dropped = dropped.first().copied().unwrap_or(b'0');
-    let rest_nonzero = dropped
-        .get(1..)
+    let keep_len = len - drop_count;
+    let slice = number.buf.get(..len).unwrap_or(&[]);
+    let last_kept_odd = keep_len
+        .checked_sub(1)
+        .and_then(|idx| slice.get(idx))
+        .copied()
+        .is_some_and(|b| b & 1 == 1);
+    let first_dropped = slice.get(keep_len).copied().unwrap_or(b'0');
+    let rest_nonzero = slice
+        .get(keep_len + 1..)
         .is_some_and(|s| s.iter().any(|&b| b != b'0'));
+    let round_up =
+        first_dropped > b'5' || (first_dropped == b'5' && (rest_nonzero || last_kept_odd));
 
-    if first_dropped > b'5' || (first_dropped == b'5' && (rest_nonzero || last_kept % 2 == 1)) {
+    let mut new_len = keep_len;
+    if round_up {
         let mut carry = true;
-        for b in kept.iter_mut().rev() {
-            if *b == b'9' {
-                *b = b'0';
-            } else {
-                *b += 1;
-                carry = false;
-                break;
+        if let Some(kept) = number.buf.get_mut(..new_len) {
+            for b in kept.iter_mut().rev() {
+                if *b == b'9' {
+                    *b = b'0';
+                } else {
+                    *b += 1;
+                    carry = false;
+                    break;
+                }
             }
         }
         if carry {
-            kept.insert(0, b'1');
+            number.buf.copy_within(..new_len, 1);
+            if let Some(first) = number.buf.first_mut() {
+                *first = b'1';
+            }
+            new_len += 1;
         }
     }
 
-    let first_nonzero = kept.iter().position(|&b| b != b'0');
-    let trimmed = match first_nonzero {
-        Some(idx) => kept.get(idx..).unwrap_or(b"0").to_vec(),
-        None => vec![b'0'],
-    };
+    let kept = number.buf.get(..new_len).unwrap_or(&[]);
+    if kept.iter().all(|&b| b == b'0') {
+        if let Some(first) = number.buf.first_mut() {
+            *first = b'0';
+        }
+        number.len = 1;
+    } else {
+        number.len = new_len;
+    }
+    number.exponent = -dp;
+}
 
-    DecimalDigits {
-        digits: trimmed,
-        exponent: -dp,
+/// Small inline-first UTF-8 output buffer to avoid heap allocation for typical formatted numbers.
+struct OutputBuf {
+    stack: [u8; 128],
+    stack_len: usize,
+    heap: Vec<u8>,
+}
+
+impl OutputBuf {
+    fn new() -> Self {
+        Self {
+            stack: [0; 128],
+            stack_len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        if self.heap.is_empty() {
+            if let Some(slot) = self.stack.get_mut(self.stack_len) {
+                *slot = b;
+                self.stack_len += 1;
+                return;
+            }
+            self.spill();
+        }
+        self.heap.push(b);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.heap.is_empty() {
+            let end = self.stack_len.saturating_add(bytes.len());
+            if let Some(dst) = self.stack.get_mut(self.stack_len..end) {
+                dst.copy_from_slice(bytes);
+                self.stack_len = end;
+                return;
+            }
+            self.spill();
+        }
+        self.heap.extend_from_slice(bytes);
+    }
+
+    fn push_char(&mut self, ch: char) {
+        let mut buf = [0u8; 4];
+        self.push_bytes(ch.encode_utf8(&mut buf).as_bytes());
+    }
+
+    fn push_repeated_byte(&mut self, b: u8, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.heap.is_empty() {
+            let end = self.stack_len.saturating_add(count);
+            if let Some(dst) = self.stack.get_mut(self.stack_len..end) {
+                dst.fill(b);
+                self.stack_len = end;
+                return;
+            }
+            self.spill();
+        }
+        self.heap.resize(self.heap.len() + count, b);
+    }
+
+    fn push_repeated_char(&mut self, ch: char, count: usize) {
+        if ch.is_ascii() {
+            self.push_repeated_byte(ch as u8, count);
+        } else {
+            let mut buf = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut buf).as_bytes();
+            for _ in 0..count {
+                self.push_bytes(encoded);
+            }
+        }
+    }
+
+    fn push_mapped_digits(&mut self, digits: &[u8], zero_digit: char) {
+        if zero_digit == '0' {
+            self.push_bytes(digits);
+        } else {
+            let base = u32::from(zero_digit);
+            for &b in digits {
+                let mapped =
+                    char::from_u32(base + u32::from(b - b'0')).unwrap_or_else(|| char::from(b));
+                self.push_char(mapped);
+            }
+        }
+    }
+
+    fn push_mapped_digit(&mut self, b: u8, zero_digit: char) {
+        if zero_digit == '0' {
+            self.push_byte(b);
+        } else {
+            let mapped = char::from_u32(u32::from(zero_digit) + u32::from(b - b'0'))
+                .unwrap_or_else(|| char::from(b));
+            self.push_char(mapped);
+        }
+    }
+
+    #[cold]
+    fn spill(&mut self) {
+        if let Some(existing) = self.stack.get(..self.stack_len) {
+            self.heap.extend_from_slice(existing);
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        let bytes = if self.heap.is_empty() {
+            self.stack.get(..self.stack_len).unwrap_or(&[])
+        } else {
+            &self.heap
+        };
+        std::str::from_utf8(bytes).unwrap_or("")
     }
 }
 
-fn decimal_digits_to_string(number: &DecimalDigits, dp: usize) -> String {
-    let mut int_part = String::new();
-    let mut frac_part = String::new();
-
-    if number.exponent >= 0 {
-        for &b in &number.digits {
-            int_part.push(char::from(b));
+fn push_u32_decimal(out: &mut OutputBuf, mut value: u32, min_digits: usize, zero_digit: char) {
+    let mut digits = [0u8; 10];
+    let mut count = 0usize;
+    loop {
+        if let Some(slot) = digits.get_mut(9 - count) {
+            *slot = b'0' + (value % 10) as u8;
         }
-        for _ in 0..(number.exponent as usize) {
-            int_part.push('0');
-        }
-    } else {
-        let shift = (-number.exponent) as usize;
-        let pad = shift.saturating_sub(number.digits.len());
-        let mut padded = Vec::with_capacity(pad + number.digits.len());
-        padded.resize(pad, b'0');
-        padded.extend_from_slice(&number.digits);
-        let split_at = padded.len().saturating_sub(shift);
-        let (int_bytes, frac_bytes) = padded.split_at(split_at);
-        for &b in int_bytes {
-            int_part.push(char::from(b));
-        }
-        for &b in frac_bytes {
-            frac_part.push(char::from(b));
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
         }
     }
+    out.push_repeated_char(zero_digit, min_digits.saturating_sub(count));
+    if let Some(slice) = digits.get(digits.len() - count..) {
+        out.push_mapped_digits(slice, zero_digit);
+    }
+}
 
-    let trimmed_int = int_part.trim_start_matches('0');
-    let int_str = if trimmed_int.is_empty() {
-        "0"
+fn format_digits_into(
+    rounded: &StackDigits,
+    exponent: Option<i32>,
+    pic: &AnalyzedSubPicture,
+    props: &DecimalFormat,
+    out: &mut OutputBuf,
+) {
+    out.push_bytes(pic.prefix.as_bytes());
+
+    let digits = rounded.as_slice();
+    let (int_digits, int_trailing_zeros, frac_leading_zeros, frac_digits): (
+        &[u8],
+        usize,
+        usize,
+        &[u8],
+    ) = if rounded.is_zero() {
+        (&[], 0, 0, &[])
+    } else if rounded.exponent >= 0 {
+        (digits, rounded.exponent as usize, 0, &[])
     } else {
-        trimmed_int
+        let shift = rounded.exponent.unsigned_abs() as usize;
+        if shift >= digits.len() {
+            (&[], 0, shift - digits.len(), digits)
+        } else {
+            let split = digits.len() - shift;
+            let (i_part, f_part) = digits.split_at(split);
+            (i_part, 0, 0, f_part)
+        }
     };
-    while frac_part.len() < dp {
-        frac_part.push('0');
+
+    // Strip trailing zeros from the fractional part.
+    let frac_trimmed_len = frac_digits
+        .iter()
+        .rposition(|&b| b != b'0')
+        .map_or(0, |idx| idx + 1);
+    let frac_trimmed = frac_digits.get(..frac_trimmed_len).unwrap_or(&[]);
+    let frac_lead_zeros = if frac_trimmed.is_empty() {
+        0
+    } else {
+        frac_leading_zeros
+    };
+    let frac_raw_len = frac_lead_zeros + frac_trimmed.len();
+    let frac_pad_right = pic.min_fractional_size.saturating_sub(frac_raw_len);
+    let frac_total = frac_raw_len + frac_pad_right;
+
+    let int_raw_len = int_digits.len() + int_trailing_zeros;
+    let int_pad_left = pic.min_integer_size.saturating_sub(int_raw_len);
+    let int_total = int_pad_left + int_raw_len;
+
+    let zero = props.zero_digit;
+    if pic.integer_grouping_positions.is_empty() {
+        out.push_repeated_char(zero, int_pad_left);
+        out.push_mapped_digits(int_digits, zero);
+        out.push_repeated_char(zero, int_trailing_zeros);
+    } else {
+        let regular = pic.regular_grouping;
+        let irregular = &pic.integer_grouping_positions;
+        for pos in 0..int_total {
+            if pos > 0 {
+                let rem = int_total - pos;
+                let insert_sep = if regular != 0 {
+                    rem.is_multiple_of(regular)
+                } else {
+                    irregular.contains(&rem)
+                };
+                if insert_sep {
+                    out.push_char(props.grouping_separator);
+                }
+            }
+            let digit = if pos < int_pad_left {
+                b'0'
+            } else {
+                int_digits.get(pos - int_pad_left).copied().unwrap_or(b'0')
+            };
+            out.push_mapped_digit(digit, zero);
+        }
     }
 
-    if dp > 0 {
-        format!("{int_str}.{frac_part}")
-    } else {
-        int_str.to_string()
+    if frac_total > 0 {
+        out.push_char(props.decimal_separator);
+        if pic.fractional_grouping_positions.is_empty() {
+            out.push_repeated_char(zero, frac_lead_zeros);
+            out.push_mapped_digits(frac_trimmed, zero);
+            out.push_repeated_char(zero, frac_pad_right);
+        } else {
+            for pos in 0..frac_total {
+                if pic.fractional_grouping_positions.contains(&pos) {
+                    out.push_char(props.grouping_separator);
+                }
+                let digit = if pos < frac_lead_zeros {
+                    b'0'
+                } else {
+                    frac_trimmed
+                        .get(pos - frac_lead_zeros)
+                        .copied()
+                        .unwrap_or(b'0')
+                };
+                out.push_mapped_digit(digit, zero);
+            }
+        }
     }
+
+    if let Some(exp) = exponent {
+        out.push_char(props.exponent_separator);
+        if exp < 0 {
+            out.push_bytes(props.minus_sign.as_bytes());
+        }
+        push_u32_decimal(out, exp.unsigned_abs(), pic.min_exponent_size, zero);
+    }
+
+    out.push_bytes(pic.suffix.as_bytes());
 }
 
 fn gcd(mut a: usize, mut b: usize) -> usize {
@@ -309,7 +608,7 @@ fn validate_parts(
     let pct_count = if props.percent.is_empty() {
         0
     } else {
-        sub_str.matches(&props.percent).count()
+        sub_str.matches(props.percent.as_ref()).count()
     };
     if pct_count > 1 {
         err = Some(Error::D3082MultiplePercent(char_index));
@@ -318,7 +617,7 @@ fn validate_parts(
     let pm_count = if props.per_mille.is_empty() {
         0
     } else {
-        sub_str.matches(&props.per_mille).count()
+        sub_str.matches(props.per_mille.as_ref()).count()
     };
     if pm_count > 1 {
         err = Some(Error::D3083MultiplePerMille(char_index));
@@ -500,27 +799,74 @@ fn analyze_parts(
         max_fractional_size,
         min_exponent_size,
         suffix: parts.suffix.iter().collect(),
-        has_percent: !props.percent.is_empty() && sub_str.contains(&props.percent),
-        has_per_mille: !props.per_mille.is_empty() && sub_str.contains(&props.per_mille),
+        has_percent: !props.percent.is_empty() && sub_str.contains(props.percent.as_ref()),
+        has_per_mille: !props.per_mille.is_empty() && sub_str.contains(props.per_mille.as_ref()),
     }
 }
 
-fn map_digits(s: &str, props: &DecimalFormat, family: &[char; 10]) -> Vec<char> {
-    if props.zero_digit == '0' {
-        return s.chars().collect();
+fn parse_picture(
+    picture: &str,
+    props: &DecimalFormat,
+    family: &[char; 10],
+    char_index: usize,
+) -> Result<ParsedPicture> {
+    let subpictures: Vec<Vec<char>> = picture
+        .split(props.pattern_separator)
+        .map(|s| s.chars().collect())
+        .collect();
+
+    if subpictures.len() > 2 {
+        return Err(Error::D3080PictureTooManySubpictures(char_index));
     }
-    s.chars()
-        .map(|ch| {
-            if ch.is_ascii_digit() {
-                family
-                    .get((ch as u8 - b'0') as usize)
-                    .copied()
-                    .unwrap_or(ch)
-            } else {
-                ch
-            }
-        })
-        .collect()
+
+    let mut analyzed = Vec::with_capacity(2);
+    for sub in &subpictures {
+        let parts = split_parts(sub, props, family);
+        validate_parts(&parts, props, family, char_index)?;
+        analyzed.push(analyze_parts(&parts, props, family));
+    }
+
+    let mut iter = analyzed.into_iter();
+    let Some(positive) = iter.next() else {
+        return Err(Error::D3085NoMantissaDigits(char_index));
+    };
+    let negative = match iter.next() {
+        Some(neg) => neg,
+        None => {
+            let mut neg = positive.clone();
+            neg.prefix = format!("{}{}", props.minus_sign, neg.prefix);
+            neg
+        }
+    };
+
+    Ok(ParsedPicture { positive, negative })
+}
+
+fn get_or_parse_default_picture(
+    picture: &str,
+    props: &DecimalFormat,
+    char_index: usize,
+) -> Result<Arc<ParsedPicture>> {
+    if let Some(hit) = DEFAULT_PICTURE_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|(k, _)| k == picture)
+            .map(|(_, v)| Arc::clone(v))
+    }) {
+        return Ok(hit);
+    }
+
+    let family = props.digit_family();
+    let parsed = Arc::new(parse_picture(picture, props, &family, char_index)?);
+    DEFAULT_PICTURE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= PICTURE_CACHE_MAX_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push((picture.to_owned(), Arc::clone(&parsed)));
+    });
+    Ok(parsed)
 }
 
 fn read_option_char<'a>(val: &'a Value<'a>, context: &FunctionContext<'_, '_>) -> Result<char> {
@@ -571,6 +917,7 @@ pub fn fn_format_number<'a>(
     };
 
     let mut props = DecimalFormat::default();
+    let has_opts = opts.is_some();
     if let Some(opts) = opts {
         for (k, v) in opts.entries() {
             match k {
@@ -583,66 +930,77 @@ pub fn fn_format_number<'a>(
                 }
                 "minus-sign" => {
                     assert_arg!(v.is_string(), context, 3);
-                    props.minus_sign = v.as_str().into_owned();
+                    props.minus_sign = Cow::Owned(v.as_str().into_owned());
                 }
                 "percent" => {
                     assert_arg!(v.is_string(), context, 3);
-                    props.percent = v.as_str().into_owned();
+                    props.percent = Cow::Owned(v.as_str().into_owned());
                 }
                 "per-mille" => {
                     assert_arg!(v.is_string(), context, 3);
-                    props.per_mille = v.as_str().into_owned();
+                    props.per_mille = Cow::Owned(v.as_str().into_owned());
                 }
                 "zero-digit" => props.zero_digit = read_option_char(v, &context)?,
                 "digit" => props.digit = read_option_char(v, &context)?,
                 "pattern-separator" => props.pattern_separator = read_option_char(v, &context)?,
                 "infinity" => {
                     assert_arg!(v.is_string(), context, 3);
-                    props.infinity = v.as_str().into_owned();
+                    props.infinity = Cow::Owned(v.as_str().into_owned());
                 }
                 "NaN" => {
                     assert_arg!(v.is_string(), context, 3);
-                    props.nan = v.as_str().into_owned();
+                    props.nan = Cow::Owned(v.as_str().into_owned());
                 }
                 _ => {}
             }
         }
     }
 
-    let family = props.digit_family();
-    let subpictures: Vec<Vec<char>> = picture_str
-        .to_string_lossy()
-        .split(props.pattern_separator)
-        .map(|s| s.chars().collect())
-        .collect();
-
-    if subpictures.len() > 2 {
-        return Err(Error::D3080PictureTooManySubpictures(context.char_index));
-    }
-
-    let mut analyzed = Vec::with_capacity(2);
-    for sub in &subpictures {
-        let parts = split_parts(sub, &props, &family);
-        validate_parts(&parts, &props, &family, context.char_index)?;
-        analyzed.push(analyze_parts(&parts, &props, &family));
-    }
-
-    if analyzed.len() == 1 {
-        if let Some(first) = analyzed.first().cloned() {
-            let mut neg = first;
-            neg.prefix = format!("{}{}", props.minus_sign, neg.prefix);
-            analyzed.push(neg);
+    let cached_pic: Option<Arc<ParsedPicture>>;
+    let owned_pic: Option<ParsedPicture>;
+    let parsed: &ParsedPicture = if !has_opts {
+        if let Some(s) = picture_str.as_str() {
+            cached_pic = Some(get_or_parse_default_picture(s, &props, context.char_index)?);
+            match cached_pic.as_deref() {
+                Some(p) => p,
+                None => return Ok(Value::undefined()),
+            }
+        } else {
+            let family = props.digit_family();
+            owned_pic = Some(parse_picture(
+                &picture_str.to_string_lossy(),
+                &props,
+                &family,
+                context.char_index,
+            )?);
+            match owned_pic.as_ref() {
+                Some(p) => p,
+                None => return Ok(Value::undefined()),
+            }
         }
-    }
+    } else {
+        let family = props.digit_family();
+        owned_pic = Some(parse_picture(
+            &picture_str.to_string_lossy(),
+            &props,
+            &family,
+            context.char_index,
+        )?);
+        match owned_pic.as_ref() {
+            Some(p) => p,
+            None => return Ok(Value::undefined()),
+        }
+    };
 
     let value = value_arg.as_f64();
     if value.is_nan() {
-        return Ok(Value::string(context.arena, &props.nan));
+        return Ok(Value::string(context.arena, props.nan.as_ref()));
     }
 
-    let pic_idx = usize::from(value < 0.0);
-    let Some(pic) = analyzed.get(pic_idx) else {
-        return Ok(Value::undefined());
+    let pic = if value < 0.0 {
+        &parsed.negative
+    } else {
+        &parsed.positive
     };
 
     let adjusted = if pic.has_percent {
@@ -658,126 +1016,38 @@ pub fn fn_format_number<'a>(
         return Ok(Value::string(context.arena, &out));
     }
 
-    let mut mantissa = decimal_digits(adjusted);
+    let mut mantissa = decimal_digits_stack(adjusted);
     let mut exponent: Option<i32> = None;
     if pic.min_exponent_size != 0 {
-        let exp = if mantissa.digits == b"0" {
+        let exp = if mantissa.is_zero() {
             0
         } else {
-            mantissa.digits.len() as i32 + mantissa.exponent - pic.scaling_factor as i32
+            mantissa.len as i32 + mantissa.exponent - pic.scaling_factor as i32
         };
         mantissa.exponent -= exp;
         exponent = Some(exp);
     }
 
     let max_frac = pic.max_fractional_size as i32;
-    let mut rounded = round_decimal_digits(&mantissa, max_frac);
+    round_stack_digits(&mut mantissa, max_frac);
     if let Some(ref mut exp) = exponent {
-        if rounded.digits != b"0"
-            && rounded.digits.len() as i32 + rounded.exponent > pic.scaling_factor as i32
+        if !mantissa.is_zero()
+            && mantissa.len as i32 + mantissa.exponent > pic.scaling_factor as i32
         {
-            rounded.exponent -= 1;
-            rounded = round_decimal_digits(&rounded, max_frac);
+            mantissa.exponent -= 1;
+            round_stack_digits(&mut mantissa, max_frac);
             *exp += 1;
         }
     }
 
-    let raw_str = decimal_digits_to_string(&rounded, pic.max_fractional_size);
-    let mut chars = map_digits(&raw_str, &props, &family);
-
-    if let Some(dot) = chars.iter().position(|&c| c == '.') {
-        if let Some(slot) = chars.get_mut(dot) {
-            *slot = props.decimal_separator;
-        }
-    } else {
-        chars.push(props.decimal_separator);
-    }
-
-    while chars.first() == Some(&props.zero_digit) {
-        chars.remove(0);
-    }
-    while chars.last() == Some(&props.zero_digit) {
-        chars.pop();
-    }
-
-    let dec_pos = chars
-        .iter()
-        .position(|&c| c == props.decimal_separator)
-        .unwrap_or(chars.len());
-    let frac_len = chars.len().saturating_sub(dec_pos + 1);
-    let pad_left = pic.min_integer_size.saturating_sub(dec_pos);
-    let pad_right = pic.min_fractional_size.saturating_sub(frac_len);
-
-    if pad_left > 0 {
-        let mut padded = vec![props.zero_digit; pad_left];
-        padded.extend(chars);
-        chars = padded;
-    }
-    for _ in 0..pad_right {
-        chars.push(props.zero_digit);
-    }
-
-    let mut dec_pos = chars
-        .iter()
-        .position(|&c| c == props.decimal_separator)
-        .unwrap_or(chars.len());
-
-    if let Some(group_count) = dec_pos.saturating_sub(1).checked_div(pic.regular_grouping) {
-        for group in 1..=group_count {
-            let insert_at = dec_pos - group * pic.regular_grouping;
-            chars.insert(insert_at, props.grouping_separator);
-        }
-    } else {
-        for &pos in &pic.integer_grouping_positions {
-            if dec_pos > pos {
-                chars.insert(dec_pos - pos, props.grouping_separator);
-                dec_pos += 1;
-            }
-        }
-    }
-
-    let dec_pos = chars
-        .iter()
-        .position(|&c| c == props.decimal_separator)
-        .unwrap_or(chars.len());
-    for (idx, &pos) in pic.fractional_grouping_positions.iter().enumerate() {
-        let insert_at = dec_pos + 1 + pos + idx;
-        if insert_at < chars.len() {
-            chars.insert(insert_at, props.grouping_separator);
-        }
-    }
-
-    let dec_pos = chars
-        .iter()
-        .position(|&c| c == props.decimal_separator)
-        .unwrap_or(chars.len());
-    if dec_pos + 1 == chars.len() {
-        chars.pop();
-    }
-
-    if let Some(exp) = exponent {
-        let abs_exp = exp.unsigned_abs().to_string();
-        let mut exp_chars = map_digits(&abs_exp, &props, &family);
-        let exp_pad = pic.min_exponent_size.saturating_sub(exp_chars.len());
-        if exp_pad > 0 {
-            let mut padded = vec![props.zero_digit; exp_pad];
-            padded.extend(exp_chars);
-            exp_chars = padded;
-        }
-        chars.push(props.exponent_separator);
-        if exp < 0 {
-            chars.extend(props.minus_sign.chars());
-        }
-        chars.extend(exp_chars);
-    }
-
-    let body: String = chars.into_iter().collect();
-    let out = format!("{}{}{}", pic.prefix, body, pic.suffix);
-    Ok(Value::string(context.arena, &out))
+    let mut out = OutputBuf::new();
+    format_digits_into(&mantissa, exponent, pic, &props, &mut out);
+    Ok(Value::string(context.arena, out.as_str()))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{decimal_digits_stack, round_stack_digits, DEFAULT_PICTURE_CACHE};
     use crate::Expression;
 
     #[test]
@@ -836,5 +1106,101 @@ mod tests {
             eval_str(r#"$formatNumber(0 / 0, "0", {"NaN": "NOTNUM"})"#),
             "NOTNUM"
         );
+        // Unicode zero-digit + fractional grouping + custom separators exercise non-ASCII paths.
+        assert_eq!(
+            eval_str(r#"$formatNumber(1234.5678, "٠,٠٠٠.٠٠,٠٠", {"zero-digit": "٠"})"#),
+            "١,٢٣٤.٥٦,٧٨"
+        );
+        assert_eq!(
+            eval_str(r#"$formatNumber(0.0012, "٠.٠٠e٠٠", {"zero-digit": "٠"})"#),
+            "١.٢٠e-٠٣"
+        );
+    }
+
+    #[test]
+    fn format_number_cache_eviction_and_large_output_spill() {
+        let mut ctx = crate::Context::new();
+        // Verify default picture calls populate the thread-local cache while custom options do not.
+        DEFAULT_PICTURE_CACHE.with(|c| c.borrow_mut().clear());
+        let custom =
+            Expression::parse(r#"$formatNumber(42, "custom_uncached 0.0", {"minus-sign": "~"})"#)
+                .unwrap();
+        assert_eq!(
+            ctx.evaluate_json(&custom, "{}").unwrap().as_str(),
+            Some("custom_uncached 42.0")
+        );
+        DEFAULT_PICTURE_CACHE.with(|c| assert!(c.borrow().is_empty()));
+
+        // Exceed the 16-entry picture cache to exercise eviction.
+        for i in 0..20u8 {
+            let tag = char::from(b'a' + i);
+            let expr = Expression::parse(&format!(r#"$formatNumber(42, "p{tag} 0.00")"#)).unwrap();
+            assert_eq!(
+                ctx.evaluate_json(&expr, "{}").unwrap().as_str(),
+                Some(format!("p{tag} 42.00").as_str())
+            );
+        }
+        DEFAULT_PICTURE_CACHE
+            .with(|c| assert_eq!(c.borrow().len(), super::PICTURE_CACHE_MAX_ENTRIES));
+
+        // Trigger OutputBuf::spill with non-empty stack content (`100` bytes already buffered)
+        // via push_bytes, push_byte, and push_repeated_byte.
+        let mid_prefix = "x".repeat(100);
+        let suffix = "y".repeat(40);
+        let expr = Expression::parse(&format!(
+            r#"$formatNumber(1234567, "{mid_prefix}0,00,0000{suffix}")"#
+        ))
+        .unwrap();
+        assert_eq!(
+            ctx.evaluate_json(&expr, "{}").unwrap().as_str(),
+            Some(format!("{mid_prefix}1,23,4567{suffix}").as_str())
+        );
+        let zeros = "0".repeat(40);
+        let expr_z =
+            Expression::parse(&format!(r#"$formatNumber(1, "{mid_prefix}{zeros}")"#)).unwrap();
+        assert_eq!(
+            ctx.evaluate_json(&expr_z, "{}").unwrap().as_str(),
+            Some(format!("{mid_prefix}{}1", "0".repeat(39)).as_str())
+        );
+        let expr_grp = Expression::parse(&format!(
+            r#"$formatNumber(123456789012345, "{mid_prefix}000,000,000,000,000,000,000,000,000")"#
+        ))
+        .unwrap();
+        assert_eq!(
+            ctx.evaluate_json(&expr_grp, "{}").unwrap().as_str(),
+            Some(format!("{mid_prefix}000,000,000,000,123,456,789,012,345").as_str())
+        );
+
+        // Direct checks on `round_stack_digits`.
+        let mut d = decimal_digits_stack(1.25);
+        round_stack_digits(&mut d, 1);
+        assert_eq!(d.as_slice(), b"12");
+        assert_eq!(d.exponent, -1);
+
+        let mut d2 = decimal_digits_stack(1.35);
+        round_stack_digits(&mut d2, 1);
+        assert_eq!(d2.as_slice(), b"14");
+        assert_eq!(d2.exponent, -1);
+
+        // Rounding carry overflow in scientific notation + rounding down to zero + negative exponent.
+        for (expr_src, expected) in [
+            (r#"$formatNumber(9.99996, "0.0000e0")"#, "1.0000e1"),
+            (r#"$formatNumber(0.00001, "0.0")"#, "0.0"),
+            (r#"$formatNumber(0.05, "0.0")"#, "0.0"),
+            (r#"$formatNumber(0.051, "0.0")"#, "0.1"),
+            (r#"$formatNumber(0.0042, "0.00e00")"#, "4.20e-03"),
+            (r#"$formatNumber(0, "0.00e00")"#, "0.00e00"),
+            (r##"$formatNumber(1234567.89, "#,##0.00")"##, "1,234,567.89"),
+            (r##"$formatNumber(1234567, "#,##,####")"##, "1,23,4567"),
+            (r##"$formatNumber(0.123456, "0.00,00,00")"##, "0.12,34,56"),
+            (r##"$formatNumber(0.001234, "0.000,000")"##, "0.001,234"),
+        ] {
+            let expr = Expression::parse(expr_src).unwrap();
+            assert_eq!(
+                ctx.evaluate_json(&expr, "{}").unwrap().as_str(),
+                Some(expected),
+                "mismatch for {expr_src}"
+            );
+        }
     }
 }

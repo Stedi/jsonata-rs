@@ -5,8 +5,10 @@ use bumpalo::Bump;
 use hashbrown::{DefaultHashBuilder, HashTable};
 
 use super::object::ObjectMap;
+use super::serialize::serialize_number_json;
 use super::{ArrayFlags, Value};
 use crate::evaluator::projection::FieldMask;
+use crate::parser::ast::{Ast, AstKind, BinaryOp};
 use crate::{Error, Result};
 
 const MAX_JSON_DEPTH: usize = 128;
@@ -21,6 +23,8 @@ const VAL_STR_CACHE_MIN_INPUT_LEN: usize = 1024;
 const KEY_STR_CACHE_SIZE: usize = 512;
 const KEY_STR_CACHE_MASK: usize = KEY_STR_CACHE_SIZE - 1;
 const KEY_STR_CACHE_MAX_LEN: usize = 32;
+const LAZY_CACHE_WARMUP_COUNT: u16 = 16;
+const MAX_DIRECT_SLOTS: usize = 16;
 
 const _: () = assert!(KEY_SLOT_COUNT.is_power_of_two() && KEY_SEEN_WORDS * 64 == KEY_SLOT_COUNT);
 const _: () = assert!(VAL_STR_CACHE_SIZE.is_power_of_two());
@@ -100,19 +104,37 @@ fn try_fast_f64(
     Some(v)
 }
 
+#[inline]
+fn swar_string_special_mask(w: u64) -> u64 {
+    let has_lt_20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+    let q = w ^ 0x2222_2222_2222_2222;
+    let has_quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
+    let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
+    let has_slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & 0x8080_8080_8080_8080;
+    has_lt_20 + has_quote + has_slash
+}
+
 /// Scans `bytes` for the first byte that is `< 0x20`, `b'"'`, or `b'\\'`.
 /// Returns `bytes.len()` if none is found.
 #[inline]
 fn scan_string_special(bytes: &[u8]) -> usize {
+    if let Some(first8) = bytes.first_chunk::<8>() {
+        let m0 = swar_string_special_mask(u64::from_le_bytes(*first8));
+        if m0 != 0 {
+            return (m0.trailing_zeros() as usize) >> 3;
+        }
+        if let Some(rest) = bytes.get(8..) {
+            if let Some(second8) = rest.first_chunk::<8>() {
+                let m1 = swar_string_special_mask(u64::from_le_bytes(*second8));
+                if m1 != 0 {
+                    return 8 + ((m1.trailing_zeros() as usize) >> 3);
+                }
+            }
+        }
+    }
     let (chunks, rem) = bytes.as_chunks::<8>();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let w = u64::from_le_bytes(*chunk);
-        let has_lt_20 = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
-        let q = w ^ 0x2222_2222_2222_2222;
-        let has_quote = q.wrapping_sub(0x0101_0101_0101_0101) & !q & 0x8080_8080_8080_8080;
-        let s = w ^ 0x5c5c_5c5c_5c5c_5c5c;
-        let has_slash = s.wrapping_sub(0x0101_0101_0101_0101) & !s & 0x8080_8080_8080_8080;
-        let mask = has_lt_20 + has_quote + has_slash;
+    for (idx, chunk) in chunks.iter().enumerate().skip(2) {
+        let mask = swar_string_special_mask(u64::from_le_bytes(*chunk));
         if mask != 0 {
             return (idx << 3) + ((mask.trailing_zeros() as usize) >> 3);
         }
@@ -207,8 +229,6 @@ fn decode_escape_str(after_slash: &str) -> Result<(char, &str)> {
     }
 }
 
-/// Validates JSON number syntax at the start of `input` and returns `(remaining, maybe_overflow)`.
-#[inline]
 fn scan_number_for_skip(input: &str) -> Result<(&str, bool)> {
     let mut tail = input.as_bytes();
 
@@ -298,6 +318,351 @@ fn scan_number_for_skip(input: &str) -> Result<(&str, bool)> {
     let remaining = input.get(consumed..).unwrap_or("");
     let maybe_overflow = has_nonzero && mag.saturating_add(exp_val) >= 308;
     Ok((remaining, maybe_overflow))
+}
+
+#[inline]
+fn skip_ws_bytes(bytes: &[u8], pos: usize) -> usize {
+    if bytes.get(pos).is_none_or(|&b| b > b' ') {
+        return pos;
+    }
+    bytes
+        .get(pos..)
+        .and_then(|tail| {
+            tail.iter()
+                .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        })
+        .map_or(bytes.len(), |n| pos.wrapping_add(n))
+}
+
+#[cold]
+fn skip_string_bytes_slow(input: &str, pos: usize) -> Result<usize> {
+    let mut tail = input.get(pos..).unwrap_or("");
+    loop {
+        if let Some(after_quote) = tail.strip_prefix('"') {
+            return Ok(input.len() - after_quote.len());
+        }
+        if let Some(after_slash) = tail.strip_prefix('\\') {
+            let (_, rest) = decode_escape_str(after_slash)?;
+            let next = scan_string_special(rest.as_bytes());
+            tail = rest.get(next..).unwrap_or("");
+            continue;
+        }
+        if tail.is_empty() {
+            return Err(Error::InvalidJson("unterminated string".to_string()));
+        }
+        return Err(Error::InvalidJson(
+            "unescaped control character in string".to_string(),
+        ));
+    }
+}
+
+#[inline]
+fn skip_string_bytes_fast(input: &str, quote_pos: usize) -> Result<usize> {
+    let bytes = input.as_bytes();
+    let start = quote_pos.wrapping_add(1);
+    let tail = bytes.get(start..).unwrap_or(&[]);
+    let hit = scan_string_special(tail);
+    let end = start.wrapping_add(hit);
+    if bytes.get(end) == Some(&b'"') {
+        return Ok(end.wrapping_add(1));
+    }
+    skip_string_bytes_slow(input, end)
+}
+
+#[inline]
+fn skip_number_bytes(input: &str, start: usize) -> Result<usize> {
+    let bytes = input.as_bytes();
+    // Fast path for non-negative integers (the common case in JSON records).
+    if let Some(tail) = bytes.get(start..) {
+        if let Some((&first, rest)) = tail.split_first() {
+            if matches!(first, b'1'..=b'9') {
+                let mut extra = 0usize;
+                for &b in rest {
+                    if !b.is_ascii_digit() {
+                        break;
+                    }
+                    extra += 1;
+                }
+                if !matches!(rest.get(extra), Some(b'.' | b'e' | b'E')) && extra < 308 {
+                    return Ok(start.wrapping_add(1).wrapping_add(extra));
+                }
+            }
+        }
+    }
+    let start_str = input.get(start..).unwrap_or("");
+    let (remaining, maybe_overflow) = scan_number_for_skip(start_str)?;
+    let consumed = start_str.len() - remaining.len();
+    if maybe_overflow {
+        let num_str = start_str.get(..consumed).unwrap_or(start_str);
+        let _ = parse_number_slow(num_str)?;
+    }
+    Ok(start + consumed)
+}
+
+#[inline]
+fn parse_number_bytes(input: &str, start: usize) -> Result<(f64, usize)> {
+    let start_str = input.get(start..).unwrap_or("");
+    let mut tail = start_str.as_bytes();
+    let neg = if let Some(rest) = tail.strip_prefix(b"-") {
+        tail = rest;
+        true
+    } else {
+        false
+    };
+    let Some(&first) = tail.first() else {
+        return Err(Error::InvalidJson("unexpected EOF in number".to_string()));
+    };
+
+    let mut mantissa: u64 = 0;
+    let mut sig_digits: u32 = 0;
+
+    match first {
+        b'0' => {
+            tail = tail.get(1..).unwrap_or(&[]);
+            if tail.first().is_some_and(u8::is_ascii_digit) {
+                return Err(Error::InvalidJson("leading zero in number".to_string()));
+            }
+        }
+        b'1'..=b'9' => {
+            let mut consumed = 0usize;
+            for &b in tail {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+                sig_digits = sig_digits.saturating_add(1);
+                consumed += 1;
+            }
+            tail = tail.get(consumed..).unwrap_or(&[]);
+        }
+        _ => return Err(Error::InvalidJson("expected digit in number".to_string())),
+    }
+
+    let mut frac_digits: usize = 0;
+    if let Some(after_dot) = tail.strip_prefix(b".") {
+        for &b in after_dot {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            mantissa = mantissa.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+            sig_digits = sig_digits.saturating_add(1);
+            frac_digits += 1;
+        }
+        if frac_digits == 0 {
+            return Err(Error::InvalidJson(
+                "expected digit after decimal point".to_string(),
+            ));
+        }
+        tail = after_dot.get(frac_digits..).unwrap_or(&[]);
+    }
+
+    let has_exp = tail.first().is_some_and(|&b| matches!(b, b'e' | b'E'));
+    if has_exp {
+        tail = tail.get(1..).unwrap_or(&[]);
+        if let Some((&sign, rest)) = tail.split_first() {
+            if matches!(sign, b'+' | b'-') {
+                tail = rest;
+            }
+        }
+        let exp_digits = tail.iter().take_while(|b| b.is_ascii_digit()).count();
+        if exp_digits == 0 {
+            return Err(Error::InvalidJson("expected digit in exponent".to_string()));
+        }
+        tail = tail.get(exp_digits..).unwrap_or(&[]);
+    }
+
+    let consumed = start_str.len() - tail.len();
+    let end = start + consumed;
+    if let Some(v) = try_fast_f64(neg, mantissa, sig_digits, frac_digits, has_exp) {
+        return Ok((v, end));
+    }
+
+    let num_str = start_str.get(..consumed).unwrap_or(start_str);
+    Ok((parse_number_slow(num_str)?, end))
+}
+
+#[inline]
+fn skip_value_bytes(input: &str, start: usize, base_depth: usize) -> Result<usize> {
+    let bytes = input.as_bytes();
+    let pos = skip_ws_bytes(bytes, start);
+    let Some(&b) = bytes.get(pos) else {
+        return Err(Error::InvalidJson("unexpected EOF".to_string()));
+    };
+    match b {
+        b'"' => skip_string_bytes_fast(input, pos),
+        b'-' | b'0'..=b'9' => skip_number_bytes(input, pos),
+        b't' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"true")) {
+                Ok(pos.wrapping_add(4))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'f' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"false")) {
+                Ok(pos.wrapping_add(5))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'n' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"null")) {
+                Ok(pos.wrapping_add(4))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'{' | b'[' => skip_container_bytes_fast(input, pos, base_depth),
+        _ => Err(Error::InvalidJson("unexpected token".to_string())),
+    }
+}
+
+fn skip_container_bytes_fast(input: &str, start: usize, base_depth: usize) -> Result<usize> {
+    let bytes = input.as_bytes();
+    let mut pos = start;
+    let mut stack = [0u8; MAX_JSON_DEPTH];
+    let mut sp = 0usize;
+    let mut closer: u8 = 0;
+
+    'value: loop {
+        pos = skip_ws_bytes(bytes, pos);
+        let Some(&b) = bytes.get(pos) else {
+            return Err(Error::InvalidJson("unexpected EOF".to_string()));
+        };
+        match b {
+            b'"' => {
+                pos = skip_string_bytes_fast(input, pos)?;
+            }
+            b'{' => {
+                if base_depth + sp >= MAX_JSON_DEPTH {
+                    return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+                }
+                pos = skip_ws_bytes(bytes, pos + 1);
+                if bytes.get(pos) == Some(&b'}') {
+                    pos += 1;
+                    if sp == 0 {
+                        return Ok(pos);
+                    }
+                } else {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = b'}';
+                    }
+                    sp += 1;
+                    closer = b'}';
+                    if bytes.get(pos) != Some(&b'"') {
+                        return Err(Error::InvalidJson("expected object key string".to_string()));
+                    }
+                    pos = skip_string_bytes_fast(input, pos)?;
+                    pos = skip_ws_bytes(bytes, pos);
+                    if bytes.get(pos) != Some(&b':') {
+                        return Err(Error::InvalidJson(
+                            "expected ':' after object key".to_string(),
+                        ));
+                    }
+                    pos += 1;
+                    continue 'value;
+                }
+            }
+            b'[' => {
+                if base_depth + sp >= MAX_JSON_DEPTH {
+                    return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+                }
+                pos = skip_ws_bytes(bytes, pos + 1);
+                if bytes.get(pos) == Some(&b']') {
+                    pos += 1;
+                    if sp == 0 {
+                        return Ok(pos);
+                    }
+                } else {
+                    if let Some(slot) = stack.get_mut(sp) {
+                        *slot = b']';
+                    }
+                    sp += 1;
+                    closer = b']';
+                    continue 'value;
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                pos = skip_number_bytes(input, pos)?;
+            }
+            b't' => {
+                if bytes.get(pos..).is_some_and(|s| s.starts_with(b"true")) {
+                    pos = pos.wrapping_add(4);
+                } else {
+                    return Err(Error::InvalidJson("invalid literal".to_string()));
+                }
+            }
+            b'f' => {
+                if bytes.get(pos..).is_some_and(|s| s.starts_with(b"false")) {
+                    pos = pos.wrapping_add(5);
+                } else {
+                    return Err(Error::InvalidJson("invalid literal".to_string()));
+                }
+            }
+            b'n' => {
+                if bytes.get(pos..).is_some_and(|s| s.starts_with(b"null")) {
+                    pos = pos.wrapping_add(4);
+                } else {
+                    return Err(Error::InvalidJson("invalid literal".to_string()));
+                }
+            }
+            _ => return Err(Error::InvalidJson("unexpected token".to_string())),
+        }
+
+        loop {
+            pos = skip_ws_bytes(bytes, pos);
+            match bytes.get(pos) {
+                Some(&b',') => {
+                    pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+                    if closer == b'}' {
+                        if bytes.get(pos) != Some(&b'"') {
+                            return Err(Error::InvalidJson(
+                                "expected object key string".to_string(),
+                            ));
+                        }
+                        pos = skip_string_bytes_fast(input, pos)?;
+                        pos = skip_ws_bytes(bytes, pos);
+                        if bytes.get(pos) != Some(&b':') {
+                            return Err(Error::InvalidJson(
+                                "expected ':' after object key".to_string(),
+                            ));
+                        }
+                        pos += 1;
+                    } else if bytes.get(pos) == Some(&b'"') {
+                        // Tight loop for consecutive strings in arrays (e.g. `"tags":["a","b","c"]`).
+                        loop {
+                            pos = skip_string_bytes_fast(input, pos)?;
+                            if bytes.get(pos) == Some(&b',') {
+                                pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+                                if bytes.get(pos) == Some(&b'"') {
+                                    continue;
+                                }
+                                continue 'value;
+                            }
+                            break;
+                        }
+                        continue;
+                    }
+                    continue 'value;
+                }
+                Some(&b) if b == closer => {
+                    pos += 1;
+                    sp -= 1;
+                    if sp == 0 {
+                        return Ok(pos);
+                    }
+                    closer = stack.get(sp - 1).copied().unwrap_or(0);
+                }
+                _ => {
+                    return Err(Error::InvalidJson(if closer == b'}' {
+                        "expected ',' or '}' in object".to_string()
+                    } else {
+                        "expected ',' or ']' in array".to_string()
+                    }));
+                }
+            }
+        }
+    }
 }
 
 #[inline]
@@ -979,13 +1344,36 @@ struct JsonParser<'a, 'src> {
     dedup_table: HashTable<usize>,
     dedup_hasher: Option<DefaultHashBuilder>,
     unescape_buf: String,
+    cache_eligible: bool,
+    val_str_seen: u16,
+    key_str_seen: u16,
     val_str_cache: Option<Box<[Option<&'a Value<'a>>; VAL_STR_CACHE_SIZE]>>,
     key_str_cache: Option<Box<[Option<&'a str>; KEY_STR_CACHE_SIZE]>>,
 }
 
+#[inline]
+fn lazy_cache_mut<'c, T: Copy, const N: usize>(
+    eligible: bool,
+    seen: &mut u16,
+    cache: &'c mut Option<Box<[Option<T>; N]>>,
+) -> Option<&'c mut [Option<T>; N]> {
+    if !eligible {
+        return None;
+    }
+    if cache.is_none() {
+        *seen = seen.saturating_add(1);
+        if *seen < LAZY_CACHE_WARMUP_COUNT {
+            return None;
+        }
+        *cache = Some(Box::new([None; N]));
+    }
+    cache.as_deref_mut()
+}
+
 impl<'a, 'src> JsonParser<'a, 'src> {
     fn new(arena: &'a Bump, input: &'src str) -> Self {
-        let (val_str_cache, key_str_cache) = if input.len() >= VAL_STR_CACHE_MIN_INPUT_LEN {
+        let cache_eligible = input.len() >= VAL_STR_CACHE_MIN_INPUT_LEN;
+        let (val_str_cache, key_str_cache) = if cache_eligible {
             (
                 Some(Box::new([None; VAL_STR_CACHE_SIZE])),
                 Some(Box::new([None; KEY_STR_CACHE_SIZE])),
@@ -1003,8 +1391,30 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             dedup_table: HashTable::new(),
             dedup_hasher: None,
             unescape_buf: String::new(),
+            cache_eligible,
+            val_str_seen: 0,
+            key_str_seen: 0,
             val_str_cache,
             key_str_cache,
+        }
+    }
+
+    fn new_projected(arena: &'a Bump, input: &'src str) -> Self {
+        Self {
+            rest: input,
+            arena,
+            #[cfg(not(target_arch = "wasm32"))]
+            parallel_min_bytes: PARALLEL_ARRAY_MIN_BYTES,
+            scratch_vals: Vec::new(),
+            scratch_entries: Vec::new(),
+            dedup_table: HashTable::new(),
+            dedup_hasher: None,
+            unescape_buf: String::new(),
+            cache_eligible: input.len() >= VAL_STR_CACHE_MIN_INPUT_LEN,
+            val_str_seen: 0,
+            key_str_seen: 0,
+            val_str_cache: None,
+            key_str_cache: None,
         }
     }
 
@@ -1019,6 +1429,9 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             dedup_table: HashTable::new(),
             dedup_hasher: None,
             unescape_buf: String::new(),
+            cache_eligible: false,
+            val_str_seen: 0,
+            key_str_seen: 0,
             val_str_cache: None,
             key_str_cache: None,
         }
@@ -1040,11 +1453,12 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             let _ = self.parse_str_slow(after_open, pos)?;
             self.unescape_buf.as_str()
         };
-        Ok(intern_string_in(
-            self.arena,
-            self.val_str_cache.as_deref_mut(),
-            s,
-        ))
+        let cache = lazy_cache_mut(
+            self.cache_eligible,
+            &mut self.val_str_seen,
+            &mut self.val_str_cache,
+        );
+        Ok(intern_string_in(self.arena, cache, s))
     }
 
     #[inline]
@@ -1064,7 +1478,12 @@ impl<'a, 'src> JsonParser<'a, 'src> {
             self.unescape_buf.as_str()
         };
         let slot = fast_key_slot(key.as_bytes());
-        let interned = intern_key_in(self.arena, self.key_str_cache.as_deref_mut(), key, slot);
+        let cache = lazy_cache_mut(
+            self.cache_eligible,
+            &mut self.key_str_seen,
+            &mut self.key_str_cache,
+        );
+        let interned = intern_key_in(self.arena, cache, key, slot);
         Ok((interned, slot))
     }
 
@@ -1166,46 +1585,6 @@ impl<'a, 'src> JsonParser<'a, 'src> {
     }
 
     #[inline]
-    fn skip_string(&mut self) -> Result<()> {
-        let after_open = self.rest.strip_prefix('"').unwrap_or(self.rest);
-        let pos = scan_string_special(after_open.as_bytes());
-        if let Some(tail) = after_open.get(pos..) {
-            if let Some(after_close) = tail.strip_prefix('"') {
-                self.rest = after_close;
-                return Ok(());
-            }
-            return self.skip_string_slow(tail);
-        }
-        Err(Error::InvalidJson("unterminated string".to_string()))
-    }
-
-    #[cold]
-    fn skip_string_slow(&mut self, mut tail: &'src str) -> Result<()> {
-        loop {
-            match tail.as_bytes().first() {
-                Some(b'"') => {
-                    self.rest = tail.strip_prefix('"').unwrap_or("");
-                    return Ok(());
-                }
-                Some(b'\\') => {
-                    let after_slash = tail.strip_prefix('\\').unwrap_or("");
-                    let (_, rest) = decode_escape_str(after_slash)?;
-                    let next = scan_string_special(rest.as_bytes());
-                    tail = rest.get(next..).unwrap_or("");
-                }
-                Some(_) => {
-                    return Err(Error::InvalidJson(
-                        "unescaped control character in string".to_string(),
-                    ));
-                }
-                None => {
-                    return Err(Error::InvalidJson("unterminated string".to_string()));
-                }
-            }
-        }
-    }
-
-    #[inline]
     fn parse_number(&mut self) -> Result<f64> {
         let start_str = self.rest;
         let mut tail = start_str.as_bytes();
@@ -1290,21 +1669,6 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         }
 
         parse_number_slow(num_str)
-    }
-
-    #[inline]
-    fn skip_number(&mut self) -> Result<()> {
-        let start_str = self.rest;
-        let (remaining, maybe_overflow) = scan_number_for_skip(start_str)?;
-        self.rest = remaining;
-
-        if maybe_overflow {
-            let consumed = start_str.len() - remaining.len();
-            let num_str = start_str.get(..consumed).unwrap_or(start_str);
-            let _ = parse_number_slow(num_str)?;
-        }
-
-        Ok(())
     }
 
     #[inline]
@@ -1449,66 +1813,32 @@ impl<'a, 'src> JsonParser<'a, 'src> {
     }
 
     fn skip_value(&mut self, depth: usize) -> Result<()> {
-        let Some(b) = self.peek_byte() else {
-            return Err(Error::InvalidJson("unexpected EOF".to_string()));
-        };
-        match b {
-            b'n' => self.expect_literal("null"),
-            b't' => self.expect_literal("true"),
-            b'f' => self.expect_literal("false"),
-            b'"' => self.skip_string(),
-            b'[' => self.skip_array(depth),
-            b'{' => self.skip_object(depth),
-            b'-' | b'0'..=b'9' => self.skip_number(),
-            _ => Err(Error::InvalidJson("unexpected token".to_string())),
-        }
-    }
-
-    fn skip_array(&mut self, depth: usize) -> Result<()> {
-        if depth == MAX_JSON_DEPTH {
-            return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
-        }
-        if let Some(after) = self.rest.strip_prefix('[') {
-            self.rest = after;
-        }
-        self.skip_ws();
-        if let Some(after) = self.rest.strip_prefix(']') {
-            self.rest = after;
-            return Ok(());
-        }
-
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(res) = self.try_skip_array_parallel(depth) {
-            return res;
-        }
-
-        loop {
-            self.skip_value(depth + 1)?;
+        if let Some(after_bracket) = self.rest.strip_prefix('[') {
+            let saved = self.rest;
+            self.rest = after_bracket;
             self.skip_ws();
-            if let Some(after) = self.rest.strip_prefix(',') {
-                self.rest = after;
-                self.skip_ws();
-            } else if let Some(after) = self.rest.strip_prefix(']') {
-                self.rest = after;
-                return Ok(());
-            } else {
-                return Err(Error::InvalidJson(
-                    "expected ',' or ']' in array".to_string(),
-                ));
+            if let Some(res) = self.try_skip_array_parallel(depth) {
+                return res;
             }
+            self.rest = saved;
         }
+        let end = skip_value_bytes(self.rest, 0, depth)?;
+        self.rest = self.rest.get(end..).unwrap_or("");
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn skip_array_range(&mut self, depth: usize) -> Result<()> {
-        self.skip_ws();
+        let bytes = self.rest.as_bytes();
+        let mut pos = skip_ws_bytes(bytes, 0);
         loop {
-            self.skip_value(depth + 1)?;
-            self.skip_ws();
-            if let Some(after) = self.rest.strip_prefix(',') {
-                self.rest = after;
-                self.skip_ws();
-            } else if self.rest.is_empty() {
+            pos = skip_value_bytes(self.rest, pos, depth + 1)?;
+            pos = skip_ws_bytes(bytes, pos);
+            if bytes.get(pos) == Some(&b',') {
+                pos = skip_ws_bytes(bytes, pos + 1);
+            } else if pos == bytes.len() {
+                self.rest = "";
                 return Ok(());
             } else {
                 return Err(Error::InvalidJson(
@@ -1553,47 +1883,6 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         }
         self.rest = rest.get(plan.array_end + 1..).unwrap_or_default();
         Some(Ok(()))
-    }
-
-    fn skip_object(&mut self, depth: usize) -> Result<()> {
-        if depth == MAX_JSON_DEPTH {
-            return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
-        }
-        if let Some(after) = self.rest.strip_prefix('{') {
-            self.rest = after;
-        }
-        self.skip_ws();
-        if let Some(after) = self.rest.strip_prefix('}') {
-            self.rest = after;
-            return Ok(());
-        }
-        loop {
-            if self.peek_byte() != Some(b'"') {
-                return Err(Error::InvalidJson("expected object key string".to_string()));
-            }
-            self.skip_string()?;
-            self.skip_ws();
-            let Some(after_colon) = self.rest.strip_prefix(':') else {
-                return Err(Error::InvalidJson(
-                    "expected ':' after object key".to_string(),
-                ));
-            };
-            self.rest = after_colon;
-            self.skip_ws();
-            self.skip_value(depth + 1)?;
-            self.skip_ws();
-            if let Some(after) = self.rest.strip_prefix(',') {
-                self.rest = after;
-                self.skip_ws();
-            } else if let Some(after) = self.rest.strip_prefix('}') {
-                self.rest = after;
-                return Ok(());
-            } else {
-                return Err(Error::InvalidJson(
-                    "expected ',' or '}' in object".to_string(),
-                ));
-            }
-        }
     }
 
     fn parse_keys_only(&mut self, depth: usize) -> Result<&'a Value<'a>> {
@@ -1788,7 +2077,7 @@ impl<'a, 'src> JsonParser<'a, 'src> {
         depth: usize,
     ) -> Result<&'a Value<'a>> {
         if fields.is_empty() {
-            self.skip_object(depth)?;
+            self.skip_value(depth)?;
             return Ok(Value::object(self.arena));
         }
 
@@ -1828,8 +2117,12 @@ impl<'a, 'src> JsonParser<'a, 'src> {
                 }
                 let val = self.parse_projected(child_mask, depth + 1)?;
                 let slot = fast_key_slot(key_str.as_bytes());
-                let interned =
-                    intern_key_in(arena, self.key_str_cache.as_deref_mut(), key_str, slot);
+                let cache = lazy_cache_mut(
+                    self.cache_eligible,
+                    &mut self.key_str_seen,
+                    &mut self.key_str_cache,
+                );
+                let interned = intern_key_in(arena, cache, key_str, slot);
                 object.insert(interned, val);
             } else {
                 self.skip_value(depth + 1)?;
@@ -1874,13 +2167,646 @@ impl<'a> Value<'a> {
     ) -> Result<&'a Value<'a>> {
         match mask {
             Some(mask) => {
-                let mut parser = JsonParser::new(arena, input);
+                let mut parser = JsonParser::new_projected(arena, input);
                 parser.skip_ws();
                 let val = parser.parse_projected(mask, 0)?;
                 parser.finish()?;
                 Ok(val)
             }
             None => Self::from_json_str(arena, input),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DirectLiteral {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+}
+
+#[derive(Debug, Clone)]
+enum DirectBoolExpr {
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+    Cmp {
+        slot: usize,
+        negated: bool,
+        literal: DirectLiteral,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct DirectTrie {
+    slot: Option<usize>,
+    children: Vec<(String, Self)>,
+}
+
+impl DirectTrie {
+    fn insert_path(&mut self, steps: &[&str], next_slot: &mut usize) -> Option<usize> {
+        let Some((&first, rest)) = steps.split_first() else {
+            if let Some(existing) = self.slot {
+                return Some(existing);
+            }
+            if *next_slot >= MAX_DIRECT_SLOTS {
+                return None;
+            }
+            let assigned = *next_slot;
+            *next_slot += 1;
+            self.slot = Some(assigned);
+            return Some(assigned);
+        };
+        if let Some((_, child)) = self.children.iter_mut().find(|(k, _)| k == first) {
+            child.insert_path(rest, next_slot)
+        } else {
+            let mut child = Self::default();
+            let slot = child.insert_path(rest, next_slot)?;
+            self.children.push((first.to_owned(), child));
+            Some(slot)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DirectScalar<'src> {
+    Null,
+    Bool(bool),
+    Number(f64),
+    RawInt(&'src str),
+    Str(&'src str),
+}
+
+#[derive(Debug)]
+struct PackedPath {
+    bytes: Box<[u8]>,
+    ends: Box<[usize]>,
+}
+
+impl PackedPath {
+    fn from_steps(steps: &[&str]) -> Self {
+        let total: usize = steps.iter().map(|s| s.len()).sum();
+        let mut bytes = Vec::with_capacity(total);
+        let mut ends = Vec::with_capacity(steps.len());
+        for s in steps {
+            bytes.extend_from_slice(s.as_bytes());
+            ends.push(bytes.len());
+        }
+        Self {
+            bytes: bytes.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[inline]
+    fn step(&self, idx: usize) -> Option<&[u8]> {
+        let &end = self.ends.get(idx)?;
+        let start = idx
+            .checked_sub(1)
+            .and_then(|prev| self.ends.get(prev).copied())
+            .unwrap_or(0);
+        self.bytes.get(start..end)
+    }
+}
+
+#[derive(Debug)]
+enum DirectPlanKind {
+    PurePath(PackedPath),
+    BoolExpr {
+        trie: DirectTrie,
+        expr: DirectBoolExpr,
+    },
+}
+
+/// Outcome of evaluating a [`DirectPlan`] directly against raw JSON text.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DirectResult {
+    Evaluated(Option<String>),
+    Fallback,
+}
+
+/// Zero-allocation direct JSON evaluator for pure field paths and boolean combinations
+/// of path equality comparisons against scalar literals.
+#[derive(Debug)]
+pub(crate) struct DirectPlan(DirectPlanKind);
+
+fn is_plain_direct_ast(ast: &Ast) -> bool {
+    ast.modifiers.is_none()
+        && !ast.keep_array
+        && !ast.cons_array
+        && !ast.keep_singleton_array
+        && !ast.tuple
+}
+
+fn is_clean_json_key(s: &str) -> bool {
+    s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
+fn extract_pure_path(ast: &Ast) -> Option<Vec<&str>> {
+    if !is_plain_direct_ast(ast) {
+        return None;
+    }
+    match ast.kind {
+        AstKind::Path(ref steps) if !steps.is_empty() => {
+            let mut out = Vec::with_capacity(steps.len());
+            for step in steps {
+                if !is_plain_direct_ast(step) {
+                    return None;
+                }
+                let AstKind::Name(ref name) = step.kind else {
+                    return None;
+                };
+                if !is_clean_json_key(name) {
+                    return None;
+                }
+                out.push(name.as_str());
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn extract_direct_literal(ast: &Ast) -> Option<DirectLiteral> {
+    if !is_plain_direct_ast(ast) {
+        return None;
+    }
+    match ast.kind {
+        AstKind::Null => Some(DirectLiteral::Null),
+        AstKind::Bool(b) => Some(DirectLiteral::Bool(b)),
+        AstKind::Number(n) if n.is_finite() => Some(DirectLiteral::Number(n)),
+        AstKind::String(ref s) => s.as_str().map(|s| DirectLiteral::String(s.to_owned())),
+        _ => None,
+    }
+}
+
+fn compile_direct_bool(
+    ast: &Ast,
+    trie: &mut DirectTrie,
+    next_slot: &mut usize,
+) -> Option<DirectBoolExpr> {
+    if !is_plain_direct_ast(ast) {
+        return None;
+    }
+    match ast.kind {
+        AstKind::Binary(BinaryOp::And, ref lhs, ref rhs) => Some(DirectBoolExpr::And(
+            Box::new(compile_direct_bool(lhs, trie, next_slot)?),
+            Box::new(compile_direct_bool(rhs, trie, next_slot)?),
+        )),
+        AstKind::Binary(BinaryOp::Or, ref lhs, ref rhs) => Some(DirectBoolExpr::Or(
+            Box::new(compile_direct_bool(lhs, trie, next_slot)?),
+            Box::new(compile_direct_bool(rhs, trie, next_slot)?),
+        )),
+        AstKind::Binary(ref op @ (BinaryOp::Equal | BinaryOp::NotEqual), ref lhs, ref rhs) => {
+            let negated = *op == BinaryOp::NotEqual;
+            if let (Some(steps), Some(literal)) =
+                (extract_pure_path(lhs), extract_direct_literal(rhs))
+            {
+                let slot = trie.insert_path(&steps, next_slot)?;
+                return Some(DirectBoolExpr::Cmp {
+                    slot,
+                    negated,
+                    literal,
+                });
+            }
+            if let (Some(literal), Some(steps)) =
+                (extract_direct_literal(lhs), extract_pure_path(rhs))
+            {
+                let slot = trie.insert_path(&steps, next_slot)?;
+                return Some(DirectBoolExpr::Cmp {
+                    slot,
+                    negated,
+                    literal,
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+enum ScanOutcome {
+    Done(usize),
+    Fallback,
+}
+
+#[inline]
+fn scan_unescaped_str_fast(input: &str, quote_pos: usize) -> Result<Option<(&str, usize)>> {
+    let bytes = input.as_bytes();
+    let start = quote_pos.wrapping_add(1);
+    let tail = bytes.get(start..).unwrap_or(&[]);
+    let hit = scan_string_special(tail);
+    let end = start.wrapping_add(hit);
+    if bytes.get(end) == Some(&b'"') {
+        let s = input.get(start..end).unwrap_or("");
+        return Ok(Some((s, end.wrapping_add(1))));
+    }
+    // Validate escaped string (or reject invalid control char / unterminated string),
+    // then signal fallback so the full parser decodes escapes.
+    let _ = skip_string_bytes_slow(input, end)?;
+    Ok(None)
+}
+
+#[inline]
+fn scan_unescaped_bytes_fast(input: &str, quote_pos: usize) -> Result<Option<(&[u8], usize)>> {
+    let bytes = input.as_bytes();
+    let start = quote_pos.wrapping_add(1);
+    let tail = bytes.get(start..).unwrap_or(&[]);
+    let hit = scan_string_special(tail);
+    let end = start.wrapping_add(hit);
+    if bytes.get(end) == Some(&b'"') {
+        let s = bytes.get(start..end).unwrap_or(&[]);
+        return Ok(Some((s, end.wrapping_add(1))));
+    }
+    let _ = skip_string_bytes_slow(input, end)?;
+    Ok(None)
+}
+
+#[inline]
+fn parse_direct_scalar_fast<'src>(
+    input: &'src str,
+    pos: usize,
+    allow_raw_int: bool,
+) -> Result<Option<(DirectScalar<'src>, usize)>> {
+    let bytes = input.as_bytes();
+    let Some(&b) = bytes.get(pos) else {
+        return Err(Error::InvalidJson("unexpected EOF".to_string()));
+    };
+    match b {
+        b'"' => {
+            Ok(scan_unescaped_str_fast(input, pos)?.map(|(s, end)| (DirectScalar::Str(s), end)))
+        }
+        b'-' | b'0'..=b'9' => {
+            if allow_raw_int && matches!(b, b'1'..=b'9') {
+                let tail = bytes.get(pos..).unwrap_or(&[]);
+                let len = tail.iter().take_while(|c| c.is_ascii_digit()).count();
+                if len <= 15 && !matches!(tail.get(len), Some(b'.' | b'e' | b'E')) {
+                    let end = pos + len;
+                    return Ok(Some((
+                        DirectScalar::RawInt(input.get(pos..end).unwrap_or("")),
+                        end,
+                    )));
+                }
+            }
+            let (n, end) = parse_number_bytes(input, pos)?;
+            Ok(Some((DirectScalar::Number(n), end)))
+        }
+        b't' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"true")) {
+                Ok(Some((DirectScalar::Bool(true), pos.wrapping_add(4))))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'f' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"false")) {
+                Ok(Some((DirectScalar::Bool(false), pos.wrapping_add(5))))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'n' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"null")) {
+                Ok(Some((DirectScalar::Null, pos.wrapping_add(4))))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'{' | b'[' => Ok(None),
+        _ => Err(Error::InvalidJson("unexpected token".to_string())),
+    }
+}
+
+fn scan_pure_path_fast<'src>(
+    input: &'src str,
+    steps: &PackedPath,
+    out: &mut Option<DirectScalar<'src>>,
+) -> Result<ScanOutcome> {
+    let bytes = input.as_bytes();
+    let mut pos = skip_ws_bytes(bytes, 0);
+    let mut depth = 0usize;
+
+    // Descend through object levels matching `steps[depth]`.
+    'descend: while let Some(target_bytes) = steps.step(depth) {
+        let Some(&b) = bytes.get(pos) else {
+            return Err(Error::InvalidJson("unexpected EOF".to_string()));
+        };
+        if b == b'[' {
+            return Ok(ScanOutcome::Fallback);
+        }
+        if b != b'{' {
+            pos = skip_value_bytes(input, pos, depth)?;
+            break 'descend;
+        }
+        if depth >= MAX_JSON_DEPTH {
+            return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+        }
+        pos = skip_ws_bytes(bytes, pos + 1);
+        if bytes.get(pos) == Some(&b'}') {
+            pos += 1;
+            break 'descend;
+        }
+        loop {
+            if bytes.get(pos) != Some(&b'"') {
+                return Err(Error::InvalidJson("expected object key string".to_string()));
+            }
+            let key_start = pos + 1;
+            let expected_end = key_start + target_bytes.len();
+            if bytes.get(key_start..expected_end) == Some(target_bytes)
+                && bytes.get(expected_end) == Some(&b'"')
+            {
+                pos = skip_ws_bytes(bytes, expected_end + 1);
+                if bytes.get(pos) != Some(&b':') {
+                    return Err(Error::InvalidJson(
+                        "expected ':' after object key".to_string(),
+                    ));
+                }
+                pos = skip_ws_bytes(bytes, pos + 1);
+                depth += 1;
+                continue 'descend;
+            }
+            let Some((_, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+                return Ok(ScanOutcome::Fallback);
+            };
+            pos = skip_ws_bytes(bytes, after_key);
+            if bytes.get(pos) != Some(&b':') {
+                return Err(Error::InvalidJson(
+                    "expected ':' after object key".to_string(),
+                ));
+            }
+            pos = skip_ws_bytes(bytes, pos + 1);
+            pos = skip_value_bytes(input, pos, depth + 1)?;
+            pos = skip_ws_bytes(bytes, pos);
+            match bytes.get(pos) {
+                Some(&b',') => pos = skip_ws_bytes(bytes, pos + 1),
+                Some(&b'}') => {
+                    pos += 1;
+                    break 'descend;
+                }
+                _ => {
+                    return Err(Error::InvalidJson(
+                        "expected ',' or '}' in object".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // If we matched every step, parse the leaf scalar.
+    if depth == steps.len() {
+        let Some((scalar, end)) = parse_direct_scalar_fast(input, pos, true)? else {
+            return Ok(ScanOutcome::Fallback);
+        };
+        *out = Some(scalar);
+        pos = end;
+    }
+
+    // Unwind all open object levels, validating remaining keys/values and rejecting duplicate matched keys.
+    while depth > 0 {
+        let target = steps.step(depth - 1).unwrap_or(b"");
+        loop {
+            pos = skip_ws_bytes(bytes, pos);
+            match bytes.get(pos) {
+                Some(&b',') => {
+                    pos = skip_ws_bytes(bytes, pos + 1);
+                    if bytes.get(pos) != Some(&b'"') {
+                        return Err(Error::InvalidJson("expected object key string".to_string()));
+                    }
+                    let Some((key, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+                        return Ok(ScanOutcome::Fallback);
+                    };
+                    if key == target {
+                        return Ok(ScanOutcome::Fallback);
+                    }
+                    pos = skip_ws_bytes(bytes, after_key);
+                    if bytes.get(pos) != Some(&b':') {
+                        return Err(Error::InvalidJson(
+                            "expected ':' after object key".to_string(),
+                        ));
+                    }
+                    pos = skip_value_bytes(input, pos + 1, depth)?;
+                }
+                Some(&b'}') => {
+                    pos += 1;
+                    depth -= 1;
+                    break;
+                }
+                _ => {
+                    return Err(Error::InvalidJson(
+                        "expected ',' or '}' in object".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(ScanOutcome::Done(pos))
+}
+
+fn scan_direct_trie_fast<'src>(
+    input: &'src str,
+    start: usize,
+    node: &DirectTrie,
+    depth: usize,
+    slots: &mut [Option<DirectScalar<'src>>; MAX_DIRECT_SLOTS],
+) -> Result<ScanOutcome> {
+    let bytes = input.as_bytes();
+    let mut pos = skip_ws_bytes(bytes, start);
+    if node.children.is_empty() {
+        let Some(slot_idx) = node.slot else {
+            let end = skip_value_bytes(input, pos, depth)?;
+            return Ok(ScanOutcome::Done(end));
+        };
+        let Some((scalar, end)) = parse_direct_scalar_fast(input, pos, false)? else {
+            return Ok(ScanOutcome::Fallback);
+        };
+        if let Some(slot) = slots.get_mut(slot_idx) {
+            *slot = Some(scalar);
+        }
+        return Ok(ScanOutcome::Done(end));
+    }
+
+    // Node has child branches (and possibly its own slot).
+    if node.slot.is_some() {
+        return Ok(ScanOutcome::Fallback);
+    }
+    let Some(&b) = bytes.get(pos) else {
+        return Err(Error::InvalidJson("unexpected EOF".to_string()));
+    };
+    if b == b'[' {
+        return Ok(ScanOutcome::Fallback);
+    }
+    if b != b'{' {
+        let end = skip_value_bytes(input, pos, depth)?;
+        return Ok(ScanOutcome::Done(end));
+    }
+    if depth >= MAX_JSON_DEPTH {
+        return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+    }
+    pos = skip_ws_bytes(bytes, pos + 1);
+    if bytes.get(pos) == Some(&b'}') {
+        return Ok(ScanOutcome::Done(pos + 1));
+    }
+
+    let mut seen_mask: u32 = 0;
+    loop {
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(Error::InvalidJson("expected object key string".to_string()));
+        }
+        let Some((key, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+            return Ok(ScanOutcome::Fallback);
+        };
+        pos = skip_ws_bytes(bytes, after_key);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(Error::InvalidJson(
+                "expected ':' after object key".to_string(),
+            ));
+        }
+        pos = skip_ws_bytes(bytes, pos + 1);
+
+        if let Some((idx, (_, child))) = node
+            .children
+            .iter()
+            .enumerate()
+            .find(|(_, (k, _))| k.as_bytes() == key)
+        {
+            let bit = 1u32 << idx;
+            if (seen_mask & bit) != 0 {
+                return Ok(ScanOutcome::Fallback);
+            }
+            seen_mask |= bit;
+            match scan_direct_trie_fast(input, pos, child, depth + 1, slots)? {
+                ScanOutcome::Done(end) => pos = end,
+                ScanOutcome::Fallback => return Ok(ScanOutcome::Fallback),
+            }
+        } else {
+            pos = skip_value_bytes(input, pos, depth + 1)?;
+        }
+
+        pos = skip_ws_bytes(bytes, pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos = skip_ws_bytes(bytes, pos + 1);
+            }
+            Some(&b'}') => return Ok(ScanOutcome::Done(pos + 1)),
+            _ => {
+                return Err(Error::InvalidJson(
+                    "expected ',' or '}' in object".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+fn eval_direct_bool(
+    expr: &DirectBoolExpr,
+    slots: &[Option<DirectScalar<'_>>; MAX_DIRECT_SLOTS],
+) -> bool {
+    match expr {
+        DirectBoolExpr::And(lhs, rhs) => {
+            eval_direct_bool(lhs, slots) && eval_direct_bool(rhs, slots)
+        }
+        DirectBoolExpr::Or(lhs, rhs) => {
+            eval_direct_bool(lhs, slots) || eval_direct_bool(rhs, slots)
+        }
+        DirectBoolExpr::Cmp {
+            slot,
+            negated,
+            literal,
+        } => {
+            let Some(Some(val)) = slots.get(*slot) else {
+                // In JSONata, comparing `undefined` with `=` or `!=` yields `false`.
+                return false;
+            };
+            let is_eq = match (val, literal) {
+                (DirectScalar::Null, DirectLiteral::Null) => true,
+                (DirectScalar::Bool(a), DirectLiteral::Bool(b)) => a == b,
+                (DirectScalar::Number(a), DirectLiteral::Number(b)) => a == b,
+                (DirectScalar::Str(a), DirectLiteral::String(b)) => *a == b.as_str(),
+                _ => false,
+            };
+            if *negated {
+                !is_eq
+            } else {
+                is_eq
+            }
+        }
+    }
+}
+
+impl DirectPlan {
+    pub(crate) fn from_ast(ast: &Ast) -> Option<Self> {
+        if let Some(steps) = extract_pure_path(ast) {
+            return Some(Self(DirectPlanKind::PurePath(PackedPath::from_steps(
+                &steps,
+            ))));
+        }
+        let mut trie = DirectTrie::default();
+        let mut next_slot = 0usize;
+        let expr = compile_direct_bool(ast, &mut trie, &mut next_slot)?;
+        Some(Self(DirectPlanKind::BoolExpr { trie, expr }))
+    }
+
+    /// Evaluates directly against raw JSON text without allocating a `Context` or `Bump`.
+    ///
+    /// Returns:
+    /// - `Err(Error::InvalidJson(..))` if `input` is invalid JSON,
+    /// - `Ok(DirectResult::Fallback)` if evaluation should fall back to the full arena evaluator,
+    /// - `Ok(DirectResult::Evaluated(json_opt))` with the final JSONata result (`None` for `undefined`).
+    pub(crate) fn evaluate_json(&self, input: &str) -> Result<DirectResult> {
+        let bytes = input.as_bytes();
+        match self.0 {
+            DirectPlanKind::PurePath(ref steps) => {
+                let mut scalar = None;
+                let end = match scan_pure_path_fast(input, steps, &mut scalar)? {
+                    ScanOutcome::Done(end) => end,
+                    ScanOutcome::Fallback => return Ok(DirectResult::Fallback),
+                };
+                if skip_ws_bytes(bytes, end) != bytes.len() {
+                    return Err(Error::InvalidJson(
+                        "trailing characters after JSON value".to_string(),
+                    ));
+                }
+                let formatted = match scalar {
+                    None => None,
+                    Some(DirectScalar::Null) => Some("null".to_owned()),
+                    Some(DirectScalar::Bool(true)) => Some("true".to_owned()),
+                    Some(DirectScalar::Bool(false)) => Some("false".to_owned()),
+                    Some(DirectScalar::RawInt(s)) => Some(s.to_owned()),
+                    Some(DirectScalar::Number(n)) => Some(serialize_number_json(n)),
+                    Some(DirectScalar::Str(s)) => {
+                        let mut out = String::with_capacity(s.len() + 2);
+                        out.push('"');
+                        out.push_str(s);
+                        out.push('"');
+                        Some(out)
+                    }
+                };
+                Ok(DirectResult::Evaluated(formatted))
+            }
+            DirectPlanKind::BoolExpr { ref trie, ref expr } => {
+                let mut slots = [None; MAX_DIRECT_SLOTS];
+                let end = match scan_direct_trie_fast(input, 0, trie, 0, &mut slots)? {
+                    ScanOutcome::Done(end) => end,
+                    ScanOutcome::Fallback => return Ok(DirectResult::Fallback),
+                };
+                if skip_ws_bytes(bytes, end) != bytes.len() {
+                    return Err(Error::InvalidJson(
+                        "trailing characters after JSON value".to_string(),
+                    ));
+                }
+                let res = eval_direct_bool(expr, &slots);
+                Ok(DirectResult::Evaluated(Some(if res {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                })))
+            }
         }
     }
 }
@@ -1944,6 +2870,7 @@ mod tests {
         assert_eq!(scan_string_special(b"abcdefgh "), 9);
         assert_eq!(scan_string_special(b"abcdefgh\x1f"), 8);
         assert_eq!(scan_string_special(b"1234567890\"tail"), 10);
+        assert_eq!(scan_string_special(b"123456789012345678\"tail"), 18);
         assert_eq!(scan_string_special(b"1234567890\\tail"), 10);
         assert_eq!(scan_string_special(b"12345678\x1f0123456"), 8);
         assert_eq!(scan_string_special(b"123456789\x1f123456"), 9);
@@ -3579,5 +4506,407 @@ mod conformance_tests {
         assert!(
             Value::from_json_str_projected(&arena, &deep_obj, Some(&FieldMask::KeysOnly)).is_err()
         );
+    }
+
+    #[test]
+    fn direct_plan_covers_pure_paths_bool_predicates_fallbacks_and_errors() -> crate::Result<()> {
+        use super::{
+            extract_direct_literal, extract_pure_path, is_clean_json_key, is_plain_direct_ast,
+            parse_direct_scalar_fast, skip_number_bytes, skip_value_bytes, DirectPlan,
+            DirectResult, DirectScalar, FieldMask, MAX_JSON_DEPTH, VAL_STR_CACHE_MIN_INPUT_LEN,
+        };
+        use crate::parser::ast::{Ast, AstKind, AstModifiers};
+
+        let eval_parity = |expr_src: &str, input: &str| {
+            let expr = crate::Expression::parse(expr_src).unwrap();
+            let direct = expr.evaluate_json(input);
+            let mut ctx = crate::Context::new();
+            let full = ctx
+                .evaluate_json(&expr, input)
+                .map(crate::ValueRef::to_json);
+            match (direct, full) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "expr={expr_src} input={input}"),
+                (Err(_), Err(_)) => {}
+                (a, b) => {
+                    panic!("parity mismatch for expr={expr_src} input={input}: {a:?} vs {b:?}")
+                }
+            }
+        };
+
+        let direct_plan = |expr_src: &str| -> Option<DirectPlan> {
+            let expr = crate::Expression::parse(expr_src).unwrap();
+            DirectPlan::from_ast(expr.ast())
+        };
+
+        // Direct checks on AST predicates and boundaries so mutations that bail out cannot
+        // hide behind the full-evaluator fallback.
+        let mut ast_flag = Ast::new(AstKind::Name("a".to_string()), 0);
+        assert!(is_plain_direct_ast(&ast_flag));
+        ast_flag.modifiers = Some(Box::new(AstModifiers::default()));
+        assert!(!is_plain_direct_ast(&ast_flag));
+        let mut ast_keep = Ast::new(AstKind::Name("a".to_string()), 0);
+        ast_keep.keep_array = true;
+        assert!(!is_plain_direct_ast(&ast_keep));
+        let mut ast_cons = Ast::new(AstKind::Name("a".to_string()), 0);
+        ast_cons.cons_array = true;
+        assert!(!is_plain_direct_ast(&ast_cons));
+        let mut ast_ks = Ast::new(AstKind::Name("a".to_string()), 0);
+        ast_ks.keep_singleton_array = true;
+        assert!(!is_plain_direct_ast(&ast_ks));
+        let mut ast_tuple = Ast::new(AstKind::Name("a".to_string()), 0);
+        ast_tuple.tuple = true;
+        assert!(!is_plain_direct_ast(&ast_tuple));
+
+        assert!(is_clean_json_key("abc"));
+        assert!(is_clean_json_key(" "));
+        assert!(!is_clean_json_key("\x1f"));
+        assert!(!is_clean_json_key(r#"a"b"#));
+        assert!(!is_clean_json_key(r#"a\b"#));
+
+        assert!(extract_pure_path(&Ast::new(AstKind::Path(vec![]), 0)).is_none());
+        assert!(extract_direct_literal(&Ast::new(AstKind::Number(f64::NAN), 0)).is_none());
+        assert!(extract_direct_literal(&Ast::new(AstKind::Number(f64::INFINITY), 0)).is_none());
+        let mut modified_lit = Ast::new(AstKind::Null, 0);
+        modified_lit.keep_array = true;
+        assert!(extract_direct_literal(&modified_lit).is_none());
+        let mut modified_bool = Ast::new(
+            AstKind::Binary(
+                crate::parser::ast::BinaryOp::Equal,
+                Box::new(Ast::new(AstKind::Name("a".to_string()), 0)),
+                Box::new(Ast::new(AstKind::Null, 0)),
+            ),
+            0,
+        );
+        modified_bool.keep_array = true;
+        assert!(DirectPlan::from_ast(&modified_bool).is_none());
+
+        // `from_ast` acceptance & rejection boundaries (modifiers, keep_array, clean keys, 16 vs 17 slots).
+        for supported in [
+            "a",
+            "a.b.c",
+            "a = null",
+            "a = true",
+            "a = 1",
+            r#"a = "x""#,
+            "1 = a",
+            "a != 1",
+            "a = 1 and b = 2",
+            "a = 1 or b = 2",
+            "a0 = 0 and a1 = 1 and a2 = 2 and a3 = 3 and a4 = 4 and a5 = 5 and a6 = 6 and a7 = 7 and a8 = 8 and a9 = 9 and a10 = 10 and a11 = 11 and a12 = 12 and a13 = 13 and a14 = 14 and a15 = 15",
+        ] {
+            assert!(
+                direct_plan(supported).is_some(),
+                "expected DirectPlan for `{supported}`"
+            );
+        }
+        for unsupported in [
+            "a[]",
+            "a.b[]",
+            "a[0]",
+            "a.b[0]",
+            "a{k: v}",
+            r#"`a"b`"#,
+            r#"a.`b"c`"#,
+            r#"`a\b`"#,
+            "a0 = 0 and a1 = 1 and a2 = 2 and a3 = 3 and a4 = 4 and a5 = 5 and a6 = 6 and a7 = 7 and a8 = 8 and a9 = 9 and a10 = 10 and a11 = 11 and a12 = 12 and a13 = 13 and a14 = 14 and a15 = 15 and a16 = 16",
+        ] {
+            assert!(
+                direct_plan(unsupported).is_none(),
+                "expected None DirectPlan for `{unsupported}`"
+            );
+        }
+        eval_parity("a[]", r#"{"a":1}"#);
+        eval_parity("a.b[]", r#"{"a":{"b":1}}"#);
+
+        // Direct `parse_direct_scalar_fast` tests covering RawInt vs Number boundaries and exponents.
+        assert_eq!(
+            parse_direct_scalar_fast("123,", 0, true)?,
+            Some((DirectScalar::RawInt("123"), 3))
+        );
+        assert_eq!(
+            parse_direct_scalar_fast("123456789012345,", 0, true)?,
+            Some((DirectScalar::RawInt("123456789012345"), 15))
+        );
+        assert_eq!(
+            parse_direct_scalar_fast("1234567890123456,", 0, true)?,
+            Some((DirectScalar::Number(1_234_567_890_123_456.0), 16))
+        );
+        assert_eq!(
+            parse_direct_scalar_fast("1.5,", 0, true)?,
+            Some((DirectScalar::Number(1.5), 3))
+        );
+        assert_eq!(
+            parse_direct_scalar_fast("1e2,", 0, true)?,
+            Some((DirectScalar::Number(100.0), 3))
+        );
+        assert_eq!(
+            parse_direct_scalar_fast("1e+2,", 0, true)?,
+            Some((DirectScalar::Number(100.0), 4))
+        );
+        assert_eq!(
+            parse_direct_scalar_fast("1e-2,", 0, true)?,
+            Some((DirectScalar::Number(0.01), 4))
+        );
+        assert!(parse_direct_scalar_fast("1e,", 0, true).is_err());
+        assert_eq!(
+            parse_direct_scalar_fast("0,", 0, true)?,
+            Some((DirectScalar::Number(0.0), 1))
+        );
+        assert!(parse_direct_scalar_fast("01,", 0, true).is_err());
+        assert_eq!(
+            parse_direct_scalar_fast("123,", 0, false)?,
+            Some((DirectScalar::Number(123.0), 3))
+        );
+
+        // Direct `skip_number_bytes` and `skip_value_bytes` boundary assertions.
+        assert_eq!(skip_number_bytes(" 123,", 1)?, 4);
+        let digits_308 = format!("1{},", "0".repeat(307));
+        assert_eq!(skip_number_bytes(&digits_308, 0)?, 308);
+        let digits_309_overflow = format!("2{},", "0".repeat(308));
+        assert!(skip_number_bytes(&digits_309_overflow, 0).is_err());
+        let digits_310_overflow = format!("2{},", "0".repeat(309));
+        assert!(skip_number_bytes(&digits_310_overflow, 0).is_err());
+        assert!(skip_value_bytes(r#"{"a":1,"bad":[1,2}}"#, 0, 0).is_err());
+        let obj_err = skip_value_bytes(r#"{"k":1 "m":2}"#, 0, 0).unwrap_err();
+        assert!(obj_err
+            .to_string()
+            .contains("expected ',' or '}' in object"));
+        let arr_err = skip_value_bytes(r#"[1 2]"#, 0, 0).unwrap_err();
+        assert!(arr_err.to_string().contains("expected ',' or ']' in array"));
+
+        // Direct `DirectPlan::evaluate_json` assertions for PurePath fast hits and fallbacks.
+        let path_doc = r#"{"skip":"x","n":123,"neg":-5.5,"zero":0,"exp":1e+2,"big":1234567890123456,"t":true,"f":false,"nil":null,"s":"hello","esc":"a\nb","obj":{"k":1},"arr":[1,2],"a":{"b":{"c":42,"d":"tail","e":99,"f":true,"g":false,"h":null,"i":{"z":1},"j":["x","y",3]}}}"#;
+        for (expr_src, expected) in [
+            ("n", Some("123")),
+            ("neg", Some("-5.5")),
+            ("zero", Some("0")),
+            ("exp", Some("100")),
+            ("big", Some("1234567890123456")),
+            ("t", Some("true")),
+            ("f", Some("false")),
+            ("nil", Some("null")),
+            ("s", Some(r#""hello""#)),
+            ("missing", None),
+            ("a.b.c", Some("42")),
+            ("a.b.missing", None),
+            ("a.b.c.deeper", None),
+        ] {
+            let plan = direct_plan(expr_src).unwrap();
+            assert_eq!(
+                plan.evaluate_json(path_doc)?,
+                DirectResult::Evaluated(expected.map(str::to_owned)),
+                "direct PurePath mismatch for `{expr_src}`"
+            );
+            eval_parity(expr_src, path_doc);
+        }
+        for fallback_expr in ["esc", "obj", "arr"] {
+            let plan = direct_plan(fallback_expr).unwrap();
+            assert_eq!(plan.evaluate_json(path_doc)?, DirectResult::Fallback);
+            eval_parity(fallback_expr, path_doc);
+        }
+        let plan_a = direct_plan("a").unwrap();
+        assert_eq!(
+            plan_a.evaluate_json(r#"{"a":1}"#)?,
+            DirectResult::Evaluated(Some("1".to_owned()))
+        );
+        for fallback_input in [
+            r#"[{"a":1}]"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"\u0061":1}"#,
+            r#"{"a":1,"b\n":2}"#,
+        ] {
+            assert_eq!(
+                plan_a.evaluate_json(fallback_input)?,
+                DirectResult::Fallback,
+                "expected Fallback for `{fallback_input}`"
+            );
+        }
+        for input in [
+            "{}",
+            "42",
+            r#""plain""#,
+            "true",
+            "false",
+            "null",
+            r#"[{"a":1},{"a":2}]"#,
+            r#"{"a":[{"b":1},{"b":2}]}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"\u0061":1}"#,
+            r#"{"a":1,"b\n":2}"#,
+            r#"{"a":{"b":1},"a":{"b":2}}"#,
+            r#"{"x":1}"#,
+        ] {
+            eval_parity("a", input);
+            eval_parity("a.b", input);
+        }
+        eval_parity(r#"`a"b`"#, r#"{"a\"b":7}"#);
+
+        // Direct `DirectPlan::evaluate_json` assertions for BoolExpr (and/or/=/!=, false branches,
+        // duplicate-key fallback, and depth inside matched trie branches).
+        let bool_doc = r#"{"actor":{"email":"admin@acme.example","active":true,"deleted":null},"event":{"severity":"high","status":200,"tags":["a","b","c"],"meta":{"ok":true,"n":0,"f":false,"nil":null,"s":"v"}}}"#;
+        for (expr_src, expected) in [
+            (
+                r#"actor.email = "admin@acme.example" and event.severity = "high" and event.status = 200"#,
+                "true",
+            ),
+            (
+                r#"actor.email = "admin@acme.example" and event.status = 404"#,
+                "false",
+            ),
+            (r#"actor.email = "wrong" and event.status = 200"#, "false"),
+            (
+                r#""admin@acme.example" = actor.email and 200 = event.status"#,
+                "true",
+            ),
+            (
+                r#"actor.email != "other" and actor.active = true and actor.deleted = null"#,
+                "true",
+            ),
+            (r#"actor.email = "wrong" or event.status != 404"#, "true"),
+            (r#"actor.email = "wrong" or event.status = 404"#, "false"),
+            (r#"actor.email = 200 or actor.email != 200"#, "true"),
+            (r#"missing.field = "x" or missing.field != "x""#, "false"),
+            (
+                r#"actor.email = "admin@acme.example" and actor.email != "other""#,
+                "true",
+            ),
+        ] {
+            let plan = direct_plan(expr_src).unwrap();
+            assert_eq!(
+                plan.evaluate_json(bool_doc)?,
+                DirectResult::Evaluated(Some(expected.to_owned())),
+                "direct BoolExpr mismatch for `{expr_src}`"
+            );
+            eval_parity(expr_src, bool_doc);
+        }
+        for expr_src in [
+            r#"actor = 1 and actor.email = "admin@acme.example""#,
+            r#"event.tags = "a""#,
+            r#"event = "x""#,
+        ] {
+            let plan = direct_plan(expr_src).unwrap();
+            assert_eq!(plan.evaluate_json(bool_doc)?, DirectResult::Fallback);
+            eval_parity(expr_src, bool_doc);
+        }
+        let plan_actor_active = direct_plan("actor.active = true").unwrap();
+        let dup_actor_doc =
+            r#"{"actor":{"email":"admin@acme.example","active":true},"actor":{"email":"other"}}"#;
+        assert_eq!(
+            plan_actor_active.evaluate_json(dup_actor_doc)?,
+            DirectResult::Fallback
+        );
+        eval_parity("actor.active = true", dup_actor_doc);
+        // Duplicate key on a non-zero child index (`idx == 1`) must also trigger Fallback.
+        let plan_two_keys = direct_plan("a = 1 and b = 2").unwrap();
+        assert_eq!(
+            plan_two_keys.evaluate_json(r#"{"a":1,"b":2,"b":3}"#)?,
+            DirectResult::Fallback
+        );
+
+        for input in [
+            "{}",
+            "42",
+            r#"[{"actor":{"email":"admin@acme.example"}}]"#,
+            r#"{"actor":{"email":"admin@acme.example"},"actor":{"email":"other"}}"#,
+            r#"{"actor":{"email":"admin\n"}}"#,
+            r#"{"\u0061ctor":{"email":"admin@acme.example"}}"#,
+        ] {
+            eval_parity(r#"actor.email = "admin@acme.example""#, input);
+        }
+
+        // Invalid JSON MUST still be rejected on both PurePath and BoolExpr even after all
+        // target fields have already matched.
+        for bad in [
+            "",
+            "{",
+            r#"{"a":01}"#,
+            r#"{"a":1e}"#,
+            r#"{"a":1} trailing"#,
+            r#"{"a":1,"bad":INVALID}"#,
+            r#"{"a":1,"bad":tru}"#,
+            r#"{"a":1,"bad":fals}"#,
+            r#"{"a":1,"bad":nul}"#,
+            r#"{"a":1,"bad":"unterminated"#,
+            "{\"a\":1,\"bad\":\"ctrl\x01\"}",
+            r#"{"a":1,"bad":01}"#,
+            r#"{"a":1,"bad":1.}"#,
+            r#"{"a":1,"bad":1e}"#,
+            r#"{"a":1,"bad":1e500}"#,
+            r#"{"a":1,"bad":[1,2}}"#,
+            r#"{"a":1,"bad":{"k" 1}}"#,
+            r#"{"a":1,"bad":{1:2}}"#,
+            r#"{"a":1,"bad":{"k":1 "m":2}}"#,
+            r#"{"a":1,"bad":{"k":true,"m":fals}}"#,
+            r#"{"a":1,"bad":{"k":false,"m":tru}}"#,
+            r#"{"a":1,"bad":{"k":null,"m":nul}}"#,
+            r#"{"a":1,"bad":["ok",tru]}"#,
+            r#"{"a":1"b":2}"#,
+            r#"{"a" 1}"#,
+            r#"{1:2}"#,
+            r#"{"a":1,2:3}"#,
+            r#"{"a":1,"b" 2}"#,
+        ] {
+            eval_parity("a", bad);
+            eval_parity(r#"a = 1"#, bad);
+        }
+
+        // Depth limit enforcement inside DirectPlan descend, matched trie branches, and skipped containers.
+        let deep_valid = format!(
+            r#"{{"a":1,"d":{}{}}}"#,
+            "[".repeat(MAX_JSON_DEPTH - 1),
+            "]".repeat(MAX_JSON_DEPTH - 1)
+        );
+        let deep_invalid = format!(
+            r#"{{"a":1,"d":{}{}}}"#,
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        let deep_before_target_invalid = format!(
+            r#"{{"d":{}{},"a":1}}"#,
+            "[".repeat(MAX_JSON_DEPTH),
+            "]".repeat(MAX_JSON_DEPTH)
+        );
+        let deep_in_trie_branch_invalid = format!(
+            r#"{{"a":{{"b":1,"d":{}{}}}}}"#,
+            "[".repeat(MAX_JSON_DEPTH - 1),
+            "]".repeat(MAX_JSON_DEPTH - 1)
+        );
+        eval_parity("a", &deep_valid);
+        eval_parity("a", &deep_invalid);
+        eval_parity("a", &deep_before_target_invalid);
+        eval_parity("a = 1", &deep_valid);
+        eval_parity("a = 1", &deep_invalid);
+        assert!(direct_plan("a.b = 1")
+            .unwrap()
+            .evaluate_json(&deep_in_trie_branch_invalid)
+            .is_err());
+
+        // Projected parser lazy cache warms up at exact LAZY_CACHE_WARMUP_COUNT (16) on >=1024 B input.
+        let mut big_arr = String::from("[");
+        for i in 0..40 {
+            if i > 0 {
+                big_arr.push(',');
+            }
+            big_arr.push_str(r#"{"keep":"shared","drop":"xxxxxxxxxxxxxxxxxxxxxxxxxxxx"}"#);
+        }
+        big_arr.push(']');
+        assert!(big_arr.len() >= VAL_STR_CACHE_MIN_INPUT_LEN);
+        let arena = Bump::new();
+        let mask = FieldMask::Fields(vec![("keep".to_string(), FieldMask::Full)]);
+        let parsed = Value::from_json_str_projected(&arena, &big_arr, Some(&mask))?;
+        assert_eq!(parsed.len(), 40);
+        let key_at = |idx: usize| {
+            parsed
+                .get_member(idx)
+                .entries()
+                .next()
+                .map(|(k, _)| k)
+                .unwrap()
+        };
+        assert!(!std::ptr::eq(key_at(0), key_at(1)));
+        assert!(!std::ptr::eq(key_at(14), key_at(15)));
+        assert!(std::ptr::eq(key_at(15), key_at(16)));
+        assert!(std::ptr::eq(key_at(20), key_at(39)));
+        Ok(())
     }
 }
