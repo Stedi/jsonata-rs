@@ -90,6 +90,8 @@ On large inputs, `evaluate_json` can [skip allocating values for unused fields](
 
 `jsonata-rs` runs on a single core. On native targets, it can [use multiple cores](https://github.com/Stedi/jsonata-rs/pull/349) to filter large arrays, find nested fields, and write compact JSON.
 
+The [benchmarks](https://github.com/Stedi/jsonata-rs/tree/main/benchmarks) compare jsonata-rs, jsonata-js, gnata, and jsonata-core on the same workloads.
+
 ## Contributing
 
 - Run `cargo test --all-features` to test the library and CLI.
