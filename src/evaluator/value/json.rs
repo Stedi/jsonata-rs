@@ -117,7 +117,7 @@ fn swar_string_special_mask(w: u64) -> u64 {
 /// Scans `bytes` for the first byte that is `< 0x20`, `b'"'`, or `b'\\'`.
 /// Returns `bytes.len()` if none is found.
 #[inline]
-fn scan_string_special(bytes: &[u8]) -> usize {
+pub(crate) fn scan_string_special(bytes: &[u8]) -> usize {
     if let Some(first8) = bytes.first_chunk::<8>() {
         let m0 = swar_string_special_mask(u64::from_le_bytes(*first8));
         if m0 != 0 {
@@ -208,7 +208,7 @@ fn parse_unicode_escape_str(tail: &str) -> Result<(char, &str)> {
     }
 }
 
-fn decode_escape_str(after_slash: &str) -> Result<(char, &str)> {
+pub(crate) fn decode_escape_str(after_slash: &str) -> Result<(char, &str)> {
     let Some(&esc) = after_slash.as_bytes().first() else {
         return Err(Error::InvalidJson(
             "unterminated escape sequence".to_string(),
@@ -395,7 +395,7 @@ pub(crate) fn skip_ws_bytes(bytes: &[u8], pos: usize) -> usize {
 }
 
 #[cold]
-fn skip_string_bytes_slow(input: &str, pos: usize) -> Result<usize> {
+pub(crate) fn skip_string_bytes_slow(input: &str, pos: usize) -> Result<usize> {
     let mut tail = input.get(pos..).unwrap_or("");
     loop {
         if let Some(after_quote) = tail.strip_prefix('"') {
@@ -417,7 +417,7 @@ fn skip_string_bytes_slow(input: &str, pos: usize) -> Result<usize> {
 }
 
 #[inline]
-fn skip_string_bytes_fast(input: &str, quote_pos: usize) -> Result<usize> {
+pub(crate) fn skip_string_bytes_fast(input: &str, quote_pos: usize) -> Result<usize> {
     let bytes = input.as_bytes();
     let start = quote_pos.wrapping_add(1);
     let tail = bytes.get(start..).unwrap_or(&[]);
@@ -430,7 +430,7 @@ fn skip_string_bytes_fast(input: &str, quote_pos: usize) -> Result<usize> {
 }
 
 #[inline]
-fn skip_number_bytes(input: &str, start: usize) -> Result<usize> {
+pub(crate) fn skip_number_bytes(input: &str, start: usize) -> Result<usize> {
     let bytes = input.as_bytes();
     // Fast path for non-negative integers (the common case in JSON records).
     if let Some(tail) = bytes.get(start..) {
@@ -460,7 +460,7 @@ fn skip_number_bytes(input: &str, start: usize) -> Result<usize> {
 }
 
 #[inline]
-fn parse_number_bytes(input: &str, start: usize) -> Result<(f64, usize)> {
+pub(crate) fn parse_number_bytes(input: &str, start: usize) -> Result<(f64, usize)> {
     let start_str = input.get(start..).unwrap_or("");
     let mut tail = start_str.as_bytes();
     let neg = if let Some(rest) = tail.strip_prefix(b"-") {
@@ -2687,7 +2687,10 @@ enum ScanOutcome {
 }
 
 #[inline]
-fn scan_unescaped_str_fast(input: &str, quote_pos: usize) -> Result<Option<(&str, usize)>> {
+pub(crate) fn scan_unescaped_str_fast(
+    input: &str,
+    quote_pos: usize,
+) -> Result<Option<(&str, usize)>> {
     let bytes = input.as_bytes();
     let start = quote_pos.wrapping_add(1);
     let tail = bytes.get(start..).unwrap_or(&[]);
