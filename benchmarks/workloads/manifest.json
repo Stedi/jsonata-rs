@@ -1,0 +1,208 @@
+{
+  "version": 1,
+  "workloads": [
+    {
+      "id": "fixed-overhead",
+      "category": "micro",
+      "description": "Arithmetic on a tiny 3-field object to isolate fixed per-call overhead.",
+      "expr": "a + b * c",
+      "dataset": "generated/tiny.json"
+    },
+    {
+      "id": "simple-path",
+      "category": "path",
+      "description": "Extract nested product prices across all orders.",
+      "expr": "Account.Order.Product.Price",
+      "dataset": "../../tests/testsuite/datasets/dataset5.json"
+    },
+    {
+      "id": "predicate-filter",
+      "category": "filter",
+      "description": "Filter products above price 30 and project quoted field names.",
+      "expr": "Account.Order.Product[Price > 30].`Product Name`",
+      "dataset": "../../tests/testsuite/datasets/dataset5.json"
+    },
+    {
+      "id": "aggregation",
+      "category": "aggregate",
+      "description": "Compute total order value across nested line items.",
+      "expr": "$sum(Account.Order.Product.(Price * Quantity))",
+      "dataset": "../../tests/testsuite/datasets/dataset5.json"
+    },
+    {
+      "id": "object-transform",
+      "category": "transform",
+      "description": "Project each order into a summary object with totals and item counts.",
+      "expr": "Account.Order.{\"id\": OrderID, \"total\": $sum(Product.(Price * Quantity)), \"items\": $count(Product)}",
+      "dataset": "../../tests/testsuite/datasets/dataset5.json"
+    },
+    {
+      "id": "sort-transform",
+      "category": "sort",
+      "description": "Sort products descending by price and reshape with rounded line totals.",
+      "expr": "Account.Order.Product^(>Price).{\"sku\": SKU, \"name\": `Product Name`, \"total\": $round(Price * Quantity, 2)}",
+      "dataset": "../../tests/testsuite/datasets/dataset5.json"
+    },
+    {
+      "id": "hof-map-reduce",
+      "category": "hof",
+      "description": "Compose $filter, $map, and $reduce with lambda functions.",
+      "expr": "$reduce($map($filter(Account.Order.Product, function($p) { $p.Price > 25 }), function($p) { $p.Price * $p.Quantity }), function($acc, $v) { $acc + $v }, 0)",
+      "dataset": "../../tests/testsuite/datasets/dataset5.json"
+    },
+    {
+      "id": "string-ops",
+      "category": "string",
+      "description": "Format library book titles with uppercased author lists.",
+      "expr": "$join(library.books.(title & \" [\" & $uppercase($join(authors, \", \")) & \"]\"), \"; \")",
+      "dataset": "../../tests/testsuite/datasets/library.json"
+    },
+    {
+      "id": "perf-items-count",
+      "category": "official-perf",
+      "description": "Official JSONata performance query counting non-empty items per row.",
+      "expr": "{\"items\": items.{\"foo\": \"bar\",\"count\": $count($$.items[text!=\"\" and text!=\"foo\"].row)}}",
+      "dataset": "../../tests/testsuite/datasets/items.json"
+    },
+    {
+      "id": "perf-items-join",
+      "category": "official-perf",
+      "description": "Official JSONata performance query joining indexed labels and filtered text.",
+      "expr": "{\"items\": items#$i.{\"foo\": \"bar\",\"label\": $$.items[$i].label & \" \" & $$.items[text!=\"\" and text!=\"test\"][$i].text}}",
+      "dataset": "../../tests/testsuite/datasets/items.json"
+    },
+    {
+      "id": "deep-nesting",
+      "category": "path",
+      "description": "Traverse a 12-level nested object path to a leaf value.",
+      "expr": "l1.l2.l3.l4.l5.l6.l7.l8.l9.l10.l11.l12.value",
+      "dataset": "generated/deep_nested.json"
+    },
+    {
+      "id": "catalog-filter-100",
+      "category": "large",
+      "description": "Filter a 100-product catalog by stock, price, and rating and compute net prices.",
+      "expr": "products[inStock = true and price >= 50 and rating >= 4.0].{\"sku\": sku, \"name\": name, \"netPrice\": $round(price * (1 - discount), 2)}",
+      "dataset": "generated/catalog_100.json"
+    },
+    {
+      "id": "catalog-group-by-100",
+      "category": "group",
+      "description": "Group 100 products by category and aggregate count, inventory value, and max price.",
+      "expr": "products{category: {\"count\": $count(price), \"totalValue\": $round($sum($.(price * stock)), 2), \"maxPrice\": $max(price)}}",
+      "dataset": "generated/catalog_100.json"
+    },
+    {
+      "id": "catalog-aggregate-500",
+      "category": "large",
+      "description": "Aggregate stock count, inventory value, average rating, and max price over 500 products.",
+      "expr": "{\"count\": $count(products[inStock = true]), \"totalInventoryValue\": $round($sum(products[inStock = true].(price * stock)), 2), \"avgRating\": $round($sum(products.rating) / $count(products.rating), 3), \"maxPrice\": $max(products.price)}",
+      "dataset": "generated/catalog_500.json"
+    },
+    {
+      "id": "events-fastpath-match",
+      "category": "streaming",
+      "description": "Match three equality predicates near the start of a telemetry event.",
+      "expr": "actor.email = \"admin@acme.example\" and event.severity = \"high\" and event.status = 200",
+      "dataset": "generated/event_security.json"
+    },
+    {
+      "id": "sift-object-fields",
+      "category": "object",
+      "description": "Filter object entries with $sift and inspect value types with $type.",
+      "expr": "Account.Order.Product.$sift($, function($v, $k) { $type($v) = \"number\" and $v > 10 })",
+      "dataset": "../../tests/testsuite/datasets/dataset5.json"
+    },
+    {
+      "id": "format-and-average",
+      "category": "numeric",
+      "description": "Compute $average and format totals with $formatNumber and $formatInteger.",
+      "expr": "{\"avg\": $formatNumber($average(products.price), \"#,##0.00\"), \"count\": $formatInteger($count(products), \"0000\")}",
+      "dataset": "generated/catalog_100.json"
+    },
+    {
+      "id": "url-and-coalesce",
+      "category": "string",
+      "description": "Build query parameters using $encodeUrlComponent and null-coalescing ??.",
+      "expr": "$join(products[inStock = true].(\"sku=\" & $encodeUrlComponent(sku) & \"&tag=\" & $encodeUrlComponent(tags[0] ?? \"none\")), \"&\")",
+      "dataset": "generated/catalog_100.json"
+    },
+    {
+      "id": "regex-replace-books",
+      "category": "regex",
+      "description": "Create slugs and count words in book titles using $replace and $match.",
+      "expr": "library.books.{\"slug\": $lowercase($replace(title, /[^A-Za-z0-9]+/, \"-\")), \"words\": $count($match(title, /[A-Za-z]+/))}",
+      "dataset": "../../tests/testsuite/datasets/library.json"
+    },
+    {
+      "id": "transform-update-100",
+      "category": "transform",
+      "description": "Apply transform operator ~> |...| to reprice in-stock products and delete discount field.",
+      "expr": "$ ~> |products[inStock = true]|{\"price\": $round(price * (1 - discount), 2)}, [\"discount\"]|",
+      "dataset": "generated/catalog_100.json"
+    },
+    {
+      "id": "descendant-wildcard",
+      "category": "path",
+      "description": "Sum all prices via descendant ** and count fields via wildcard * (full-document traversal).",
+      "expr": "{\"totalPrice\": $round($sum(**.price), 2), \"fieldCount\": $count(products[0].*)}",
+      "dataset": "generated/catalog_100.json"
+    },
+    {
+      "id": "large-output-500",
+      "category": "large",
+      "description": "Reshape all 500 catalog products into 500 output objects to stress object construction and serialization.",
+      "expr": "products.{\"sku\": sku, \"label\": name & \" (\" & category & \")\", \"net\": $round(price * (1 - discount), 2), \"value\": $round(price * stock, 2), \"tagCount\": $count(tags), \"primaryTag\": tags[0]}",
+      "dataset": "generated/catalog_500.json"
+    },
+    {
+      "id": "datetime-parse-format",
+      "category": "datetime",
+      "description": "Parse 100 ISO timestamps with $toMillis and reformat via $fromMillis picture strings.",
+      "expr": "events.{\"id\": id, \"ms\": $toMillis(ts), \"formatted\": $fromMillis($toMillis(ts), \"[Y0001]-[M01]-[D01] [H01]:[m01]\")}",
+      "dataset": "generated/timestamps_100.json"
+    },
+    {
+      "id": "distinct-and-merge",
+      "category": "aggregate",
+      "description": "Deduplicate categories and tags with $distinct and merge per-SKU objects with $merge and $keys.",
+      "expr": "{\"categories\": $count($distinct(products.category)), \"tags\": $count($distinct(products.tags)), \"mergedKeys\": $count($keys($merge(products[price > 400].{sku: price})))}",
+      "dataset": "generated/catalog_500.json"
+    },
+    {
+      "id": "string-parse-pipeline",
+      "category": "string",
+      "description": "Chain $trim, $split, $map, $substringAfter, $join, and $base64encode with ~> over filtered records.",
+      "expr": "events[$contains(meta, \"region=us\")].(meta ~> $trim() ~> $split(\"|\") ~> $map(function($p) { $substringAfter($p, \"=\") }) ~> $join(\":\") ~> $base64encode())",
+      "dataset": "generated/timestamps_100.json"
+    },
+    {
+      "id": "recursion-tco-and-bindings",
+      "category": "hof",
+      "description": "Evaluate local := bindings, recursive binary tree summation, and 200-step tail-recursive accumulation.",
+      "expr": "($sumTree := function($n) { $n.val + ($count($n.children) > 0 ? $sum($map($n.children, $sumTree)) : 0) }; $tri := function($n, $acc) { $n <= 1 ? $acc + $n : $tri($n - 1, $acc + $n) }; {\"treeSum\": $sumTree($), \"triSum\": $tri(200, 0)})",
+      "dataset": "generated/tree_depth_6.json"
+    },
+    {
+      "id": "large-event-tail-match",
+      "category": "streaming",
+      "description": "Match the same predicates near the end of a larger telemetry event.",
+      "expr": "actor.email = \"admin@acme.example\" and event.severity = \"high\" and event.status = 200",
+      "dataset": "generated/event_tail_64k.json"
+    },
+    {
+      "id": "format-number-exponents",
+      "category": "formatting",
+      "description": "Format 100 catalog prices and stock counts using scientific-notation $formatNumber pictures.",
+      "expr": "products.($formatNumber(price, \"0.0000e0\") & \"|\" & $formatNumber(stock, \"00e0\"))",
+      "dataset": "generated/catalog_100.json"
+    },
+    {
+      "id": "boolean-coercion-chains",
+      "category": "boolean",
+      "description": "Filter 500 catalog items with compound boolean coercions and Elvis fallback expressions.",
+      "expr": "products[(inStock and price >= 50 and stock) or (discount >= 0.2 and rating >= 4.0)].(sku ?: \"unknown\")",
+      "dataset": "generated/catalog_500.json"
+    }
+  ]
+}

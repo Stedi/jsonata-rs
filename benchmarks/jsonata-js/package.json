@@ -1,0 +1,9 @@
+{
+  "name": "bench-js-jsonata",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "jsonata": "2.3.3"
+  }
+}
