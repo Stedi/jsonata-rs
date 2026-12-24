@@ -86,7 +86,7 @@ If you omit the input, `jsonata` uses `{}`.
 
 Considerable effort has been made to reduce the time and memory needed to evaluate JSONata expressions.
 
-On large inputs, `evaluate_json` can [skip allocating values for unused fields](https://github.com/Stedi/jsonata-rs/pull/260) while still validating the entire document.
+On large inputs, `evaluate_json` can skip allocating values for unused fields while still validating the entire document.
 
 `jsonata-rs` runs on a single core. On native targets, it can [use multiple cores](https://github.com/Stedi/jsonata-rs/pull/349) to filter large arrays, find nested fields, and write compact JSON.
 
