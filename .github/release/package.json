@@ -6,7 +6,7 @@
   },
   "devDependencies": {
     "@semantic-release/exec": "8.0.1",
-    "semantic-release": "26.0.2"
+    "semantic-release": "26.0.3"
   },
   "release": {
     "branches": [
