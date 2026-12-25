@@ -848,7 +848,7 @@ pub(super) fn prefix_xor(x: u64) -> u64 {
     x
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, not(target_arch = "aarch64"))))]
 #[inline]
 fn eq_byte_mask8(word: u64, byte: u8) -> u64 {
     let x = word ^ (0x0101_0101_0101_0101u64 * u64::from(byte));
@@ -858,9 +858,9 @@ fn eq_byte_mask8(word: u64, byte: u8) -> u64 {
     (zero_hi >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, not(target_arch = "aarch64"))))]
 #[inline]
-fn extract_block_masks(block: &[u8; 64]) -> BlockMasks {
+fn extract_block_masks_swar(block: &[u8; 64]) -> BlockMasks {
     let mut quote = 0u64;
     let mut backslash = 0u64;
     let mut open = 0u64;
@@ -883,9 +883,9 @@ fn extract_block_masks(block: &[u8; 64]) -> BlockMasks {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, not(target_arch = "aarch64"))))]
 #[inline]
-pub(super) fn extract_block_masks_with_comma(block: &[u8; 64]) -> BlockMasksWithComma {
+fn extract_block_masks_with_comma_swar(block: &[u8; 64]) -> BlockMasksWithComma {
     let mut quote = 0u64;
     let mut backslash = 0u64;
     let mut open = 0u64;
@@ -911,6 +911,175 @@ pub(super) fn extract_block_masks_with_comma(block: &[u8; 64]) -> BlockMasksWith
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn extract_block_masks(block: &[u8; 64]) -> BlockMasks {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8,
+            vreinterpretq_u64_u8,
+        };
+        const BITS: [u8; 16] = [
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
+            0x40, 0x80,
+        ];
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "NEON intrinsics require unsafe without a separate #[target_feature] function"
+        )]
+        // SAFETY: NEON is baseline on all `aarch64` targets; `BITS` is 16 bytes and `block` is
+        // `&[u8; 64]`, so unaligned 16-byte loads at offsets 0, 16, 32, and 48 are in bounds.
+        unsafe {
+            let bit_mask = vld1q_u8(BITS.as_ptr());
+            let movemask =
+                |c0: uint8x16_t, c1: uint8x16_t, c2: uint8x16_t, c3: uint8x16_t| -> u64 {
+                    let sum0 = vpaddq_u8(vandq_u8(c0, bit_mask), vandq_u8(c1, bit_mask));
+                    let sum1 = vpaddq_u8(vandq_u8(c2, bit_mask), vandq_u8(c3, bit_mask));
+                    let sum01 = vpaddq_u8(sum0, sum1);
+                    let packed = vpaddq_u8(sum01, sum01);
+                    vgetq_lane_u64::<0>(vreinterpretq_u64_u8(packed))
+                };
+
+            let ptr = block.as_ptr();
+            let v0 = vld1q_u8(ptr);
+            let v1 = vld1q_u8(ptr.wrapping_add(16));
+            let v2 = vld1q_u8(ptr.wrapping_add(32));
+            let v3 = vld1q_u8(ptr.wrapping_add(48));
+
+            let v_quote = vdupq_n_u8(b'"');
+            let v_slash = vdupq_n_u8(b'\\');
+            let v_df = vdupq_n_u8(0xDF);
+            let v_open = vdupq_n_u8(0x5B);
+            let v_close = vdupq_n_u8(0x5D);
+
+            let m0 = vandq_u8(v0, v_df);
+            let m1 = vandq_u8(v1, v_df);
+            let m2 = vandq_u8(v2, v_df);
+            let m3 = vandq_u8(v3, v_df);
+
+            BlockMasks {
+                quote: movemask(
+                    vceqq_u8(v0, v_quote),
+                    vceqq_u8(v1, v_quote),
+                    vceqq_u8(v2, v_quote),
+                    vceqq_u8(v3, v_quote),
+                ),
+                backslash: movemask(
+                    vceqq_u8(v0, v_slash),
+                    vceqq_u8(v1, v_slash),
+                    vceqq_u8(v2, v_slash),
+                    vceqq_u8(v3, v_slash),
+                ),
+                open: movemask(
+                    vceqq_u8(m0, v_open),
+                    vceqq_u8(m1, v_open),
+                    vceqq_u8(m2, v_open),
+                    vceqq_u8(m3, v_open),
+                ),
+                close: movemask(
+                    vceqq_u8(m0, v_close),
+                    vceqq_u8(m1, v_close),
+                    vceqq_u8(m2, v_close),
+                    vceqq_u8(m3, v_close),
+                ),
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        extract_block_masks_swar(block)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn extract_block_masks_with_comma(block: &[u8; 64]) -> BlockMasksWithComma {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            uint8x16_t, vandq_u8, vceqq_u8, vdupq_n_u8, vgetq_lane_u64, vld1q_u8, vpaddq_u8,
+            vreinterpretq_u64_u8,
+        };
+        const BITS: [u8; 16] = [
+            0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20,
+            0x40, 0x80,
+        ];
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "NEON intrinsics require unsafe without a separate #[target_feature] function"
+        )]
+        // SAFETY: NEON is baseline on all `aarch64` targets; `BITS` is 16 bytes and `block` is
+        // `&[u8; 64]`, so unaligned 16-byte loads at offsets 0, 16, 32, and 48 are in bounds.
+        unsafe {
+            let bit_mask = vld1q_u8(BITS.as_ptr());
+            let movemask =
+                |c0: uint8x16_t, c1: uint8x16_t, c2: uint8x16_t, c3: uint8x16_t| -> u64 {
+                    let sum0 = vpaddq_u8(vandq_u8(c0, bit_mask), vandq_u8(c1, bit_mask));
+                    let sum1 = vpaddq_u8(vandq_u8(c2, bit_mask), vandq_u8(c3, bit_mask));
+                    let sum01 = vpaddq_u8(sum0, sum1);
+                    let packed = vpaddq_u8(sum01, sum01);
+                    vgetq_lane_u64::<0>(vreinterpretq_u64_u8(packed))
+                };
+
+            let ptr = block.as_ptr();
+            let v0 = vld1q_u8(ptr);
+            let v1 = vld1q_u8(ptr.wrapping_add(16));
+            let v2 = vld1q_u8(ptr.wrapping_add(32));
+            let v3 = vld1q_u8(ptr.wrapping_add(48));
+
+            let v_quote = vdupq_n_u8(b'"');
+            let v_slash = vdupq_n_u8(b'\\');
+            let v_comma = vdupq_n_u8(b',');
+            let v_df = vdupq_n_u8(0xDF);
+            let v_open = vdupq_n_u8(0x5B);
+            let v_close = vdupq_n_u8(0x5D);
+
+            let m0 = vandq_u8(v0, v_df);
+            let m1 = vandq_u8(v1, v_df);
+            let m2 = vandq_u8(v2, v_df);
+            let m3 = vandq_u8(v3, v_df);
+
+            BlockMasksWithComma {
+                quote: movemask(
+                    vceqq_u8(v0, v_quote),
+                    vceqq_u8(v1, v_quote),
+                    vceqq_u8(v2, v_quote),
+                    vceqq_u8(v3, v_quote),
+                ),
+                backslash: movemask(
+                    vceqq_u8(v0, v_slash),
+                    vceqq_u8(v1, v_slash),
+                    vceqq_u8(v2, v_slash),
+                    vceqq_u8(v3, v_slash),
+                ),
+                open: movemask(
+                    vceqq_u8(m0, v_open),
+                    vceqq_u8(m1, v_open),
+                    vceqq_u8(m2, v_open),
+                    vceqq_u8(m3, v_open),
+                ),
+                close: movemask(
+                    vceqq_u8(m0, v_close),
+                    vceqq_u8(m1, v_close),
+                    vceqq_u8(m2, v_close),
+                    vceqq_u8(m3, v_close),
+                ),
+                comma: movemask(
+                    vceqq_u8(v0, v_comma),
+                    vceqq_u8(v1, v_comma),
+                    vceqq_u8(v2, v_comma),
+                    vceqq_u8(v3, v_comma),
+                ),
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        extract_block_masks_with_comma_swar(block)
+    }
+}
+
 /// Exact 3-state transition summary over a byte slice for parallel JSON array scanning:
 /// - state 0: outside string
 /// - state 1: inside string, unescaped
@@ -918,9 +1087,9 @@ pub(super) fn extract_block_masks_with_comma(block: &[u8; 64]) -> BlockMasksWith
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChunkSummary {
-    pub(super) exit_state: [u8; 3],
-    pub(super) depth_delta: [i64; 3],
-    pub(super) min_depth: [i64; 3],
+    pub(crate) exit_state: [u8; 3],
+    pub(crate) depth_delta: [i64; 3],
+    pub(crate) min_depth: [i64; 3],
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1055,8 +1224,8 @@ pub(super) fn scan_chunk_summary(chunk: &[u8]) -> ChunkSummary {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ChunkSplit {
-    pub(super) first_comma: Option<usize>,
-    pub(super) array_close: Option<(usize, u8)>,
+    pub(crate) first_comma: Option<usize>,
+    pub(crate) array_close: Option<(usize, u8)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1255,6 +1424,15 @@ struct ParallelArrayPlan {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[inline]
+fn sub_reaches_depth_zero(entry_depth: i64, summary: &ChunkSummary, entry_state: u8) -> bool {
+    summary
+        .min_depth
+        .get(usize::from(entry_state))
+        .is_none_or(|&min_d| entry_depth + min_d <= 0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn plan_parallel_array(
     bytes: &[u8],
     array_content_start: usize,
@@ -1262,51 +1440,65 @@ fn plan_parallel_array(
     parallel_min_bytes: usize,
 ) -> Option<ParallelArrayPlan> {
     let rem_len = bytes.len().checked_sub(array_content_start)?;
-    if rem_len < parallel_min_bytes || workers < 2 {
+    if rem_len < parallel_min_bytes.max(1) || workers < 2 {
         return None;
     }
 
-    let chunk_size = rem_len.div_ceil(workers);
-    let mut chunks = Vec::with_capacity(workers);
-    for idx in 0..workers {
-        let start = array_content_start + idx * chunk_size;
+    // Subdivide each worker's region into up to 8 sub-chunks so Stage 1c only scans a tiny
+    // tail slice when locating the matching closing `]`.
+    const SUB_PER_WORKER: usize = 8;
+    let total_subs = workers * SUB_PER_WORKER;
+    let sub_size = rem_len.div_ceil(total_subs);
+    let mut subs = Vec::with_capacity(total_subs);
+    for idx in 0..total_subs {
+        let start = array_content_start + idx * sub_size;
         if start >= bytes.len() {
             break;
         }
-        let end = (start + chunk_size).min(bytes.len());
-        chunks.push((start, end));
+        let end = (start + sub_size).min(bytes.len());
+        subs.push((start, end));
     }
-    if chunks.len() < 2 {
+
+    let active_workers = workers.min(subs.len());
+    let subs_per_w = subs.len().div_ceil(active_workers);
+
+    // Stage 1a: exact 3-state structural scan of each sub-chunk in parallel.
+    let summary_slots: Vec<std::sync::Mutex<Vec<ChunkSummary>>> = (0..active_workers)
+        .map(|_| std::sync::Mutex::new(Vec::new()))
+        .collect();
+    crate::pool::run_exact_workers(active_workers, |id| {
+        let first = id * subs_per_w;
+        let last = ((id + 1) * subs_per_w).min(subs.len());
+        let mut local = Vec::with_capacity(last.saturating_sub(first));
+        for &(start, end) in subs.get(first..last).unwrap_or_default() {
+            local.push(scan_chunk_summary(
+                bytes.get(start..end).unwrap_or_default(),
+            ));
+        }
+        if let Some(slot) = summary_slots.get(id) {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = local;
+        }
+    });
+    let mut summaries = Vec::with_capacity(subs.len());
+    for slot in summary_slots {
+        summaries.extend(
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+    if summaries.len() != subs.len() {
         return None;
     }
 
-    // Stage 1a: exact 3-state structural scan of each byte chunk in parallel.
-    let summary_slots: Vec<std::sync::Mutex<Option<ChunkSummary>>> = (0..chunks.len())
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
-    crate::pool::run_exact_workers(chunks.len(), |id| {
-        if let (Some(&(start, end)), Some(slot)) = (chunks.get(id), summary_slots.get(id)) {
-            let summary = scan_chunk_summary(bytes.get(start..end).unwrap_or_default());
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary);
-        }
-    });
-    let mut summaries = Vec::with_capacity(chunks.len());
-    for slot in summary_slots {
-        let summary = slot
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)?;
-        summaries.push(summary);
-    }
-
-    // Stage 1b: sequential prefix combine to obtain exact entry (state, depth) per chunk
-    // and identify the chunk containing the matching closing delimiter.
-    let mut entry_states = Vec::with_capacity(chunks.len());
-    let mut entry_depths = Vec::with_capacity(chunks.len());
+    // Stage 1b: sequential prefix combine to obtain exact entry (state, depth) per sub-chunk
+    // and pinpoint the exact sub-chunk containing the matching closing delimiter.
+    let mut entry_states = Vec::with_capacity(subs.len());
+    let mut entry_depths = Vec::with_capacity(subs.len());
     let mut cur_state: u8 = 0;
     let mut cur_depth: i64 = 0;
-    let mut end_chunk = None;
+    let mut end_sub = None;
 
     for (c, summary) in summaries.iter().enumerate() {
         entry_states.push(cur_state);
@@ -1314,40 +1506,58 @@ fn plan_parallel_array(
         let s = usize::from(cur_state);
         let &min_d = summary.min_depth.get(s)?;
         if cur_depth + min_d < 0 {
-            end_chunk = Some(c);
+            end_sub = Some(c);
             break;
         }
         cur_depth += *summary.depth_delta.get(s)?;
         cur_state = *summary.exit_state.get(s)?;
     }
 
-    let end_chunk = end_chunk?;
-    if end_chunk == 0 {
+    let end_sub = end_sub?;
+    if end_sub == 0 {
         return None;
     }
 
-    // Stage 1c: locate the first depth-0 comma in each chunk 1..=end_chunk and the
-    // exact closing `]` in end_chunk. Non-terminal chunks stop at their first depth-0
-    // comma (typically a few hundred bytes), so running sequentially avoids spawning a
-    // dedicated thread team just to scan `end_chunk`.
-    let mut splits = Vec::with_capacity(end_chunk);
-    for c in 1..=end_chunk {
-        let &(start, end) = chunks.get(c)?;
-        let &es = entry_states.get(c)?;
-        let &ed = entry_depths.get(c)?;
-        splits.push(find_chunk_split(bytes, start, end, es, ed, c == end_chunk));
-    }
-
-    // Only accept a matching `]`; if the first depth-0 closer is `}`, fall back to
-    // the sequential parser so it emits the exact syntax error.
-    let (array_end, b']') = splits.last()?.array_close? else {
+    // Stage 1c: locate the exact closing `]` in the small `end_sub` slice, and find
+    // ~`workers - 1` evenly spaced depth-0 split commas across `0..=end_sub`.
+    let &(end_start, end_end) = subs.get(end_sub)?;
+    let close_split = find_chunk_split(
+        bytes,
+        end_start,
+        end_end,
+        *entry_states.get(end_sub)?,
+        *entry_depths.get(end_sub)?,
+        true,
+    );
+    let (array_end, b']') = close_split.array_close? else {
         return None;
     };
 
-    let mut split_commas = Vec::with_capacity(splits.len());
-    for split in &splits {
-        if let Some(comma_pos) = split.first_comma {
-            split_commas.push(comma_pos);
+    let sub_count = end_sub + 1;
+    let target_ranges = workers.min(sub_count);
+    let mut split_commas = Vec::with_capacity(target_ranges);
+    for r in 1..target_ranges {
+        let sub_idx = (r * sub_count) / target_ranges;
+        let next_sub_idx = ((r + 1) * sub_count) / target_ranges;
+        for c in sub_idx..next_sub_idx {
+            let &(start, end) = subs.get(c)?;
+            let bounded_end = end.min(array_end);
+            if start >= bounded_end {
+                break;
+            }
+            let &entry_state = entry_states.get(c)?;
+            let &entry_depth = entry_depths.get(c)?;
+            if let Some(summary) = summaries.get(c) {
+                if !sub_reaches_depth_zero(entry_depth, summary, entry_state) {
+                    continue;
+                }
+            }
+            let split =
+                find_chunk_split(bytes, start, bounded_end, entry_state, entry_depth, false);
+            if let Some(comma_pos) = split.first_comma {
+                split_commas.push(comma_pos);
+                break;
+            }
         }
     }
     if split_commas.is_empty() {
@@ -3907,6 +4117,54 @@ mod tests {
                 Some(arr.len() - 1)
             );
 
+            // `sub_reaches_depth_zero` boundary checks
+            let mk_summary = |min0: i64| ChunkSummary {
+                exit_state: [0, 1, 2],
+                depth_delta: [0, 0, 0],
+                min_depth: [min0, 0, 0],
+            };
+            assert!(!sub_reaches_depth_zero(1, &mk_summary(0), 0));
+            assert!(sub_reaches_depth_zero(1, &mk_summary(-1), 0));
+            assert!(!sub_reaches_depth_zero(2, &mk_summary(-1), 0));
+            assert!(sub_reaches_depth_zero(0, &mk_summary(0), 0));
+            assert!(sub_reaches_depth_zero(0, &mk_summary(-1), 0));
+            assert!(sub_reaches_depth_zero(2, &mk_summary(-2), 0));
+
+            // Batched equal-sized inner arrays where target sub-chunks start inside a batch
+            // (depth > 0) must still find the batch comma later in the worker's window.
+            let batch_item = r#"{"a":"a value","b":123,"c":[1,2,"tag"]}"#;
+            let mut single_batch = String::from("[");
+            for i in 0..20 {
+                if i > 0 {
+                    single_batch.push(',');
+                }
+                single_batch.push_str(batch_item);
+            }
+            single_batch.push(']');
+            let batches_32 = format!(
+                "[{}]",
+                std::iter::repeat_n(single_batch.as_str(), 32)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let plan_32 = plan_parallel_array(batches_32.as_bytes(), 1, 16, 256)
+                .expect("32 equal-sized batches must split across 16 workers");
+            assert_eq!(plan_32.ranges.len(), 16);
+            assert_eq!(plan_32.array_end, batches_32.len() - 1);
+
+            // Fewer batches than workers: some worker windows have no depth-0 comma and must
+            // stop at `next_sub_idx` without failing the whole plan.
+            let batches_8 = format!(
+                "[{}]",
+                std::iter::repeat_n(single_batch.as_str(), 8)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let plan_8 = plan_parallel_array(batches_8.as_bytes(), 1, 16, 256)
+                .expect("8 batches with 16 workers must still split cleanly");
+            assert!(plan_8.ranges.len() >= 2 && plan_8.ranges.len() <= 8);
+            assert_eq!(plan_8.array_end, batches_8.len() - 1);
+
             // Exhaustively verify SWAR `eq_byte_mask8` and block mask extraction against scalar reference
             for target in [b'"', b'\\', b',', 0x5B, 0x5D, 0x80, 0xFF] {
                 for pattern in 0u16..256 {
@@ -4948,5 +5206,59 @@ mod conformance_tests {
             Err(Error::InvalidJson(_))
         ));
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plan_parallel_array_subdivision_edges() {
+        // plan_parallel_array: exact subdivision granularity check (kills SUB_PER_WORKER * -> +
+        // and sub_count end_sub + 1 -> - / *).
+        let mut padded = String::from("[1,2,3]");
+        padded.push_str(&" ".repeat(33));
+        assert_eq!(padded.len() - 1, 39);
+        let plan =
+            super::plan_parallel_array(padded.as_bytes(), 1, 2, 1).expect("plan with 2 workers");
+        assert_eq!(plan.array_end, 6);
+        assert_eq!(plan.ranges, vec![(1, 4), (5, 6)]);
+
+        let plan4 =
+            super::plan_parallel_array(padded.as_bytes(), 1, 4, 1).expect("plan with 4 workers");
+        assert_eq!(plan4.array_end, 6);
+        assert_eq!(plan4.ranges, vec![(1, 4), (5, 6)]);
+
+        // Verify extract_block_masks and extract_block_masks_with_comma match SWAR across
+        // all 256 byte values and every lane position 0..64.
+        for base in (0usize..256).step_by(64) {
+            let mut block = [0u8; 64];
+            for (i, slot) in block.iter_mut().enumerate() {
+                *slot = (base + i) as u8;
+            }
+            let m = super::extract_block_masks(&block);
+            let s = super::extract_block_masks_swar(&block);
+            assert_eq!(
+                (m.quote, m.backslash, m.open, m.close),
+                (s.quote, s.backslash, s.open, s.close)
+            );
+            let mc = super::extract_block_masks_with_comma(&block);
+            let sc = super::extract_block_masks_with_comma_swar(&block);
+            assert_eq!(
+                (mc.quote, mc.backslash, mc.open, mc.close, mc.comma),
+                (sc.quote, sc.backslash, sc.open, sc.close, sc.comma)
+            );
+        }
+        // Dense structural block with every token in multiple 8-byte words.
+        let dense = *br#"{"a":[1,2],"b":"x\"y\\z"},[{"c":[3,4,5]}],"d":[6,7],"e":"\"[],{}"#;
+        let m = super::extract_block_masks(&dense);
+        let s = super::extract_block_masks_swar(&dense);
+        assert_eq!(
+            (m.quote, m.backslash, m.open, m.close),
+            (s.quote, s.backslash, s.open, s.close)
+        );
+        let mc = super::extract_block_masks_with_comma(&dense);
+        let sc = super::extract_block_masks_with_comma_swar(&dense);
+        assert_eq!(
+            (mc.quote, mc.backslash, mc.open, mc.close, mc.comma),
+            (sc.quote, sc.backslash, sc.open, sc.close, sc.comma)
+        );
     }
 }
