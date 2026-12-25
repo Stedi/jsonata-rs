@@ -4,15 +4,17 @@ use std::sync::{Arc, Barrier, Mutex, RwLock};
 
 use super::frame::Frame;
 use super::projection::FieldMask;
+use super::value::json::{
+    decode_escape_str, parse_number_bytes, scan_string_decoded, scan_string_special,
+    scan_unescaped_bytes_fast, skip_string_bytes_slow, skip_value_bytes, skip_ws_bytes,
+    DirectResult, MAX_JSON_DEPTH,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use super::value::json::{
     find_chunk_split, find_last_comma_or_close, plan_parallel_array, scan_chunk_summary,
     ChunkSummary,
 };
-use super::value::json::{
-    scan_string_decoded, scan_unescaped_bytes_fast, skip_value_bytes, skip_ws_bytes, DirectResult,
-};
-use super::value::serialize::serialize_number_json;
+use super::value::serialize::{append_escaped_str_contents, serialize_number_json};
 use super::value::{ArrayFlags, Value};
 use super::Evaluator;
 use crate::parser::ast::{Ast, AstKind, BinaryOp};
@@ -56,10 +58,57 @@ impl ScalarAgg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Debug, Clone)]
+enum CmpLiteral {
+    Number(f64),
+    String(String),
+    Bool(bool),
+    Null,
+}
+
+#[derive(Debug, Clone)]
+enum ConcatPart {
+    Literal(Vec<u8>),
+    Field(Vec<String>),
+}
+
 #[derive(Debug, Clone)]
 enum StreamReducer {
     Agg(ScalarAgg),
     Sequence { keep_array: bool },
+}
+
+#[derive(Debug, Clone)]
+enum FusedOp {
+    FilterAgg {
+        inner_array: Option<String>,
+        pred_field: Vec<String>,
+        pred_op: CmpOp,
+        pred_val: CmpLiteral,
+        value_field: Option<Vec<String>>,
+        agg: ScalarAgg,
+    },
+    Top1Agg {
+        inner_array: Option<String>,
+        sort_field: Vec<String>,
+        descending: bool,
+        value_field: Vec<String>,
+        agg: ScalarAgg,
+    },
+    ConcatProject {
+        inner_array: Option<String>,
+        parts: Vec<ConcatPart>,
+    },
 }
 
 /// Compiled streaming execution plan over a top-level (or nested) JSON array.
@@ -70,6 +119,7 @@ pub(crate) struct StreamPlan {
     field_mask: Option<FieldMask>,
     reducer: StreamReducer,
     agg_char_index: usize,
+    fused: Option<FusedOp>,
 }
 
 #[derive(Debug)]
@@ -338,6 +388,340 @@ fn step_operates_on_whole_sequence(step: &Ast) -> bool {
     })
 }
 
+fn extract_clean_field_path(ast: &Ast) -> Option<Vec<String>> {
+    if !is_plain_ast(ast) {
+        return None;
+    }
+    let AstKind::Path(ref steps) = ast.kind else {
+        return None;
+    };
+    if steps.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(steps.len());
+    for step in steps {
+        if !is_plain_ast(step) {
+            return None;
+        }
+        let AstKind::Name(ref name) = step.kind else {
+            return None;
+        };
+        if !is_clean_key(name) {
+            return None;
+        }
+        out.push(name.clone());
+    }
+    Some(out)
+}
+
+fn extract_cmp_literal(ast: &Ast) -> Option<CmpLiteral> {
+    if !is_plain_ast(ast) {
+        return None;
+    }
+    match ast.kind {
+        AstKind::Number(n) if n.is_finite() => Some(CmpLiteral::Number(n)),
+        AstKind::String(ref s) => s.as_str().map(|s| CmpLiteral::String(s.to_owned())),
+        AstKind::Bool(b) => Some(CmpLiteral::Bool(b)),
+        AstKind::Null => Some(CmpLiteral::Null),
+        _ => None,
+    }
+}
+
+fn flip_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+fn is_ordering_compatible_literal(op: CmpOp, lit: &CmpLiteral) -> bool {
+    match op {
+        CmpOp::Eq | CmpOp::Ne => true,
+        CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
+            matches!(lit, CmpLiteral::Number(_) | CmpLiteral::String(_))
+        }
+    }
+}
+
+fn parse_simple_filter(pred: &Ast) -> Option<(Vec<String>, CmpOp, CmpLiteral)> {
+    let pred = unwrap_single_block(pred)?;
+    if !is_plain_ast(pred) {
+        return None;
+    }
+    let AstKind::Binary(ref bin_op, ref lhs, ref rhs) = pred.kind else {
+        return None;
+    };
+    let op = match bin_op {
+        BinaryOp::Equal => CmpOp::Eq,
+        BinaryOp::NotEqual => CmpOp::Ne,
+        BinaryOp::LessThan => CmpOp::Lt,
+        BinaryOp::LessThanEqual => CmpOp::Le,
+        BinaryOp::GreaterThan => CmpOp::Gt,
+        BinaryOp::GreaterThanEqual => CmpOp::Ge,
+        _ => return None,
+    };
+    if let (Some(field), Some(lit)) = (extract_clean_field_path(lhs), extract_cmp_literal(rhs)) {
+        if !is_ordering_compatible_literal(op, &lit) {
+            return None;
+        }
+        return Some((field, op, lit));
+    }
+    if let (Some(lit), Some(field)) = (extract_cmp_literal(lhs), extract_clean_field_path(rhs)) {
+        let flipped = flip_cmp(op);
+        if !is_ordering_compatible_literal(flipped, &lit) {
+            return None;
+        }
+        return Some((field, flipped, lit));
+    }
+    None
+}
+
+fn unwrap_single_block(mut ast: &Ast) -> Option<&Ast> {
+    loop {
+        if let AstKind::Block(ref exprs) = ast.kind {
+            if !is_plain_ast(ast) {
+                return Some(ast);
+            }
+            let [only] = exprs.as_slice() else {
+                return None;
+            };
+            ast = only;
+        } else {
+            return Some(ast);
+        }
+    }
+}
+
+fn extract_concat_parts(ast: &Ast, out: &mut Vec<ConcatPart>) -> bool {
+    let Some(ast) = unwrap_single_block(ast) else {
+        return false;
+    };
+    if !is_plain_ast(ast) {
+        return false;
+    }
+    match ast.kind {
+        AstKind::Binary(BinaryOp::Concat, ref lhs, ref rhs) => {
+            extract_concat_parts(lhs, out) && extract_concat_parts(rhs, out)
+        }
+        AstKind::String(ref s) => {
+            let Some(s) = s.as_str() else {
+                return false;
+            };
+            let mut escaped = Vec::with_capacity(s.len());
+            append_escaped_str_contents(&mut escaped, s);
+            out.push(ConcatPart::Literal(escaped));
+            true
+        }
+        AstKind::Path(_) => {
+            let Some(path) = extract_clean_field_path(ast) else {
+                return false;
+            };
+            out.push(ConcatPart::Field(path));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_zero_filter(stage: &Ast) -> bool {
+    let AstKind::Filter(ref pred) = stage.kind else {
+        return false;
+    };
+    is_plain_ast(pred) && matches!(pred.kind, AstKind::Number(n) if (0.0..1.0).contains(&n))
+}
+
+fn try_compile_fused_top1(steps: &[Ast], agg: ScalarAgg) -> Option<FusedOp> {
+    // Matches `((events^(>duration))[0].id)` or `(events^(>duration)[0].id)` as a single step
+    // after `batches`, or directly as steps `[Block([Path([Block([Path([events, Sort])])[0], id])])]`.
+    let [step] = steps else {
+        return None;
+    };
+    let inner = unwrap_single_block(step)?;
+    if !is_plain_ast(inner) {
+        return None;
+    }
+    let AstKind::Path(ref inner_steps) = inner.kind else {
+        return None;
+    };
+    let (first_inner, val_steps) = inner_steps.split_first()?;
+    if val_steps.is_empty() {
+        return None;
+    }
+    let mut value_field = Vec::with_capacity(val_steps.len());
+    for s in val_steps {
+        if !is_plain_ast(s) {
+            return None;
+        }
+        let AstKind::Name(ref name) = s.kind else {
+            return None;
+        };
+        if !is_clean_key(name) {
+            return None;
+        }
+        value_field.push(name.clone());
+    }
+
+    // Form A: `Block([Path([Name(events), Sort([(key, desc)])])])` with `predicates: [Filter(0.0)]`
+    if let (AstKind::Block(ref exprs), Some(mods)) =
+        (&first_inner.kind, first_inner.modifiers.as_deref())
+    {
+        if mods.group_by.is_some()
+            || mods.stages.is_some()
+            || mods.index.is_some()
+            || mods.focus.is_some()
+            || first_inner.keep_array
+            || first_inner.cons_array
+            || first_inner.tuple
+        {
+            return None;
+        }
+        let [pred] = mods.predicates.as_deref()? else {
+            return None;
+        };
+        if !is_zero_filter(pred) {
+            return None;
+        }
+        let [only_expr] = exprs.as_slice() else {
+            return None;
+        };
+        if !is_plain_ast(only_expr) {
+            return None;
+        }
+        let AstKind::Path(ref sort_path) = only_expr.kind else {
+            return None;
+        };
+        let [arr_step, sort_step] = sort_path.as_slice() else {
+            return None;
+        };
+        if !is_plain_ast(arr_step) || !is_plain_ast(sort_step) {
+            return None;
+        }
+        let AstKind::Name(ref arr_name) = arr_step.kind else {
+            return None;
+        };
+        if !is_clean_key(arr_name) {
+            return None;
+        }
+        let AstKind::Sort(ref terms) = sort_step.kind else {
+            return None;
+        };
+        let [(sort_expr, descending)] = terms.as_slice() else {
+            return None;
+        };
+        let sort_field = extract_clean_field_path(sort_expr)?;
+        return Some(FusedOp::Top1Agg {
+            inner_array: Some(arr_name.clone()),
+            sort_field,
+            descending: *descending,
+            value_field,
+            agg,
+        });
+    }
+
+    None
+}
+
+fn try_compile_fused_filter(steps: &[Ast], agg: ScalarAgg) -> Option<FusedOp> {
+    // Matches `[Name("events") with stages=[Filter(pred)], Name("duration")...]`
+    let (first, rest) = steps.split_first()?;
+    let AstKind::Name(ref arr_name) = first.kind else {
+        return None;
+    };
+    if !is_clean_key(arr_name)
+        || first.keep_array
+        || first.cons_array
+        || first.keep_singleton_array
+        || first.tuple
+    {
+        return None;
+    }
+    let mods = first.modifiers.as_deref()?;
+    if mods.group_by.is_some()
+        || mods.predicates.is_some()
+        || mods.index.is_some()
+        || mods.focus.is_some()
+    {
+        return None;
+    }
+    let [stage] = mods.stages.as_deref()? else {
+        return None;
+    };
+    let AstKind::Filter(ref pred) = stage.kind else {
+        return None;
+    };
+    let (pred_field, pred_op, pred_val) = parse_simple_filter(pred)?;
+
+    let value_field = if rest.is_empty() {
+        if agg != ScalarAgg::Count {
+            return None;
+        }
+        None
+    } else {
+        let mut vf = Vec::with_capacity(rest.len());
+        for s in rest {
+            if !is_plain_ast(s) {
+                return None;
+            }
+            let AstKind::Name(ref name) = s.kind else {
+                return None;
+            };
+            if !is_clean_key(name) {
+                return None;
+            }
+            vf.push(name.clone());
+        }
+        Some(vf)
+    };
+
+    Some(FusedOp::FilterAgg {
+        inner_array: Some(arr_name.clone()),
+        pred_field,
+        pred_op,
+        pred_val,
+        value_field,
+        agg,
+    })
+}
+
+fn try_compile_fused_concat(steps: &[Ast]) -> Option<FusedOp> {
+    // Matches `[Name("events"), Block([concat...])]` or `[Block([concat...])]`
+    match steps {
+        [arr_step, proj_step] => {
+            if !is_plain_ast(arr_step) {
+                return None;
+            }
+            let AstKind::Name(ref arr_name) = arr_step.kind else {
+                return None;
+            };
+            if !is_clean_key(arr_name) {
+                return None;
+            }
+            let mut parts = Vec::new();
+            if extract_concat_parts(proj_step, &mut parts) && parts.len() >= 2 {
+                return Some(FusedOp::ConcatProject {
+                    inner_array: Some(arr_name.clone()),
+                    parts,
+                });
+            }
+            None
+        }
+        [proj_step] => {
+            let mut parts = Vec::new();
+            if extract_concat_parts(proj_step, &mut parts) && parts.len() >= 2 {
+                return Some(FusedOp::ConcatProject {
+                    inner_array: None,
+                    parts,
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
 fn ast_references_root_or_unsafe(ast: &Ast) -> bool {
     let kind_unsafe = match ast.kind {
         AstKind::Var(ref name) => name == "$",
@@ -468,6 +852,11 @@ impl StreamPlan {
         }) {
             return None;
         }
+        let fused = match reducer {
+            StreamReducer::Agg(agg) => try_compile_fused_filter(rest_steps, agg)
+                .or_else(|| try_compile_fused_top1(rest_steps, agg)),
+            StreamReducer::Sequence { .. } => try_compile_fused_concat(rest_steps),
+        };
         let per_element_ast = Ast::new(AstKind::Path(rest_steps.to_vec()), inner_path.char_index);
         let field_mask = FieldMask::from_ast(&per_element_ast);
         Some(Self {
@@ -476,6 +865,7 @@ impl StreamPlan {
             field_mask,
             reducer,
             agg_char_index,
+            fused,
         })
     }
 
@@ -490,7 +880,7 @@ impl StreamPlan {
         arena: &'a bumpalo::Bump,
         input: &str,
     ) -> Result<Option<&'a Value<'a>>> {
-        let Some(outputs) = self.eval_all_chunks(input, true)? else {
+        let Some(outputs) = self.eval_all_chunks(input, false, true)? else {
             return Ok(None);
         };
         match self.reducer {
@@ -499,7 +889,7 @@ impl StreamPlan {
                 ScalarReduceResult::Undefined => Ok(Some(Value::undefined())),
                 ScalarReduceResult::Number(n) => Ok(Some(Value::number(arena, n))),
             },
-            StreamReducer::Sequence { .. } => match self.combine_outputs(&outputs)? {
+            StreamReducer::Sequence { .. } => match self.combine_outputs(&outputs, false)? {
                 DirectResult::Fallback => Ok(None),
                 DirectResult::Evaluated(None) => Ok(Some(Value::undefined())),
                 DirectResult::Evaluated(Some(json)) => {
@@ -515,25 +905,28 @@ impl StreamPlan {
         if pretty && !self.supports_pretty() {
             return Ok(DirectResult::Fallback);
         }
-        let Some(outputs) = self.eval_all_chunks(input, false)? else {
+        let Some(outputs) = self.eval_all_chunks(input, pretty, false)? else {
             return Ok(DirectResult::Fallback);
         };
-        self.combine_outputs(&outputs)
+        self.combine_outputs(&outputs, pretty)
     }
 
     fn supports_pretty(&self) -> bool {
         matches!(self.reducer, StreamReducer::Agg(_))
+            || matches!(self.fused, Some(FusedOp::ConcatProject { .. }))
     }
 
     fn eval_all_chunks(
         &self,
         input: &str,
+        pretty: bool,
         preserve_non_json_fallback: bool,
     ) -> Result<Option<Vec<ChunkOutput>>> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.eval_all_chunks_with_config(
                 input,
+                pretty,
                 preserve_non_json_fallback,
                 STREAM_MIN_BYTES,
                 PARALLEL_SLAB_MIN_BYTES,
@@ -544,6 +937,7 @@ impl StreamPlan {
         {
             self.eval_all_chunks_with_config(
                 input,
+                pretty,
                 preserve_non_json_fallback,
                 STREAM_MIN_BYTES,
                 0,
@@ -555,6 +949,7 @@ impl StreamPlan {
     fn eval_all_chunks_with_config(
         &self,
         input: &str,
+        pretty: bool,
         preserve_non_json_fallback: bool,
         min_bytes: usize,
         #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] parallel_min_bytes: usize,
@@ -619,7 +1014,7 @@ impl StreamPlan {
                     if let (Some(&(start, end)), Some(slot)) = (ranges.get(id), slots.get(id)) {
                         let mut out = ChunkOutput::default();
                         if let Some(slice) = input.get(start..end) {
-                            self.eval_chunk(slice, &mut out, preserve_non_json_fallback);
+                            self.eval_chunk(slice, pretty, preserve_non_json_fallback, &mut out);
                         } else {
                             out.fallback = true;
                         }
@@ -642,7 +1037,7 @@ impl StreamPlan {
                 for &(start, end) in &ranges {
                     let mut out = ChunkOutput::default();
                     if let Some(slice) = input.get(start..end) {
-                        self.eval_chunk(slice, &mut out, preserve_non_json_fallback);
+                        self.eval_chunk(slice, pretty, preserve_non_json_fallback, &mut out);
                     } else {
                         out.fallback = true;
                     }
@@ -808,7 +1203,7 @@ impl StreamPlan {
             };
         }
 
-        let mut acc = StreamWriterAcc::new(self.reducer.clone());
+        let mut acc = StreamWriterAcc::new(self.reducer.clone(), pretty);
 
         #[cfg(not(target_arch = "wasm32"))]
         let after_close = self.stream_slabs_parallel(
@@ -816,6 +1211,7 @@ impl StreamPlan {
             &mut writer,
             &mut slab,
             &mut eof,
+            pretty,
             &mut acc,
             slab_bytes,
             carry_headroom,
@@ -828,6 +1224,7 @@ impl StreamPlan {
             &mut writer,
             &mut slab,
             &mut eof,
+            pretty,
             &mut acc,
             slab_bytes,
         )?;
@@ -864,6 +1261,7 @@ impl StreamPlan {
         writer: &mut W,
         slab: &mut Vec<u8>,
         eof: &mut bool,
+        pretty: bool,
         acc: &mut StreamWriterAcc,
         slab_bytes: usize,
         carry_headroom: usize,
@@ -871,7 +1269,8 @@ impl StreamPlan {
     ) -> Result<usize> {
         let total_workers = crate::pool::worker_count(max_workers);
         if total_workers <= 1 {
-            return self.stream_slabs_sequential(reader, writer, slab, eof, acc, slab_bytes);
+            return self
+                .stream_slabs_sequential(reader, writer, slab, eof, pretty, acc, slab_bytes);
         }
         // Dedicate the caller thread to overlapping `reader.read()` into the next slab while
         // `compute_workers` (= `total_workers - 1`) run Stage 1a + Stage 1b/1c + Stage 2 in parallel.
@@ -1041,7 +1440,7 @@ impl StreamPlan {
                                 if let Some((s, e)) = range {
                                     match view.get(s..e).and_then(|b| std::str::from_utf8(b).ok()) {
                                         Some(chunk_str) => {
-                                            self.eval_chunk(chunk_str, &mut out, false);
+                                            self.eval_chunk(chunk_str, pretty, false, &mut out);
                                         }
                                         None => {
                                             out.error = Some(Error::InvalidJson(
@@ -1266,7 +1665,7 @@ impl StreamPlan {
                                     sum: acc.sum,
                                     ..Default::default()
                                 };
-                                self.eval_chunk(slab_str, &mut seq_out, false);
+                                self.eval_chunk(slab_str, pretty, false, &mut seq_out);
                                 if let Some(err) = seq_out.error.take() {
                                     return Err(err);
                                 }
@@ -1319,17 +1718,22 @@ impl StreamPlan {
             Some(pos) => Ok(pos),
             None => {
                 *slab = cur_buf.get(cur_start..cur_end).unwrap_or(&[]).to_vec();
-                self.stream_slabs_sequential(reader, writer, slab, eof, acc, slab_bytes)
+                self.stream_slabs_sequential(reader, writer, slab, eof, pretty, acc, slab_bytes)
             }
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal sequential slab driver takes reader, writer, state, and slab size"
+    )]
     fn stream_slabs_sequential<R: Read, W: Write>(
         &self,
         reader: &mut R,
         writer: &mut W,
         slab: &mut Vec<u8>,
         eof: &mut bool,
+        pretty: bool,
         acc: &mut StreamWriterAcc,
         slab_bytes: usize,
     ) -> Result<usize> {
@@ -1376,7 +1780,7 @@ impl StreamPlan {
                 out.sum = acc.sum;
                 out.exact_int = false;
             }
-            self.eval_chunk(chunk_str, &mut out, false);
+            self.eval_chunk(chunk_str, pretty, false, &mut out);
             if let Some(err) = out.error.take() {
                 return Err(err);
             }
@@ -1402,7 +1806,7 @@ impl StreamPlan {
         }
     }
 
-    fn combine_outputs(&self, outputs: &[ChunkOutput]) -> Result<DirectResult> {
+    fn combine_outputs(&self, outputs: &[ChunkOutput], pretty: bool) -> Result<DirectResult> {
         match self.reducer {
             StreamReducer::Agg(agg) => match reduce_scalar_outputs(outputs, agg) {
                 ScalarReduceResult::Fallback => Ok(DirectResult::Fallback),
@@ -1425,10 +1829,16 @@ impl StreamPlan {
                 }
                 let total_bytes: usize = outputs.iter().map(|o| o.seq_bytes.len()).sum();
                 let wrap = total_count > 1 || keep_array || preserve_single_array;
-                let mut buf =
-                    Vec::with_capacity(total_bytes + outputs.len() + if wrap { 2 } else { 0 });
+                let sep: &[u8] = if pretty { b",\n  " } else { b"," };
+                let open: &[u8] = if pretty { b"[\n  " } else { b"[" };
+                let close: &[u8] = if pretty { b"\n]" } else { b"]" };
+                let mut buf = Vec::with_capacity(
+                    total_bytes
+                        + outputs.len() * sep.len()
+                        + if wrap { open.len() + close.len() } else { 0 },
+                );
                 if wrap {
-                    buf.push(b'[');
+                    buf.extend_from_slice(open);
                 }
                 let mut wrote_any = false;
                 for out in outputs {
@@ -1436,13 +1846,13 @@ impl StreamPlan {
                         continue;
                     }
                     if wrote_any {
-                        buf.push(b',');
+                        buf.extend_from_slice(sep);
                     }
                     buf.extend_from_slice(&out.seq_bytes);
                     wrote_any = true;
                 }
                 if wrap {
-                    buf.push(b']');
+                    buf.extend_from_slice(close);
                 }
                 let s = String::from_utf8(buf)
                     .map_err(|_| Error::InvalidJson("invalid UTF-8 output".to_string()))?;
@@ -1451,14 +1861,85 @@ impl StreamPlan {
         }
     }
 
-    fn eval_chunk(&self, chunk: &str, out: &mut ChunkOutput, preserve_non_json_fallback: bool) {
+    fn eval_chunk(
+        &self,
+        chunk: &str,
+        pretty: bool,
+        preserve_non_json_fallback: bool,
+        out: &mut ChunkOutput,
+    ) {
+        let base_depth = self.elem_base_depth();
+        if let Some(ref fused) = self.fused {
+            let saved_sum = out.sum;
+            let saved_exact_int = out.exact_int;
+            let res = match *fused {
+                FusedOp::FilterAgg {
+                    ref inner_array,
+                    ref pred_field,
+                    pred_op,
+                    ref pred_val,
+                    ref value_field,
+                    agg,
+                } => eval_chunk_fused_filter(
+                    chunk,
+                    inner_array.as_deref(),
+                    pred_field,
+                    pred_op,
+                    pred_val,
+                    value_field.as_deref(),
+                    agg,
+                    base_depth,
+                    out,
+                ),
+                FusedOp::Top1Agg {
+                    ref inner_array,
+                    ref sort_field,
+                    descending,
+                    ref value_field,
+                    agg,
+                } => eval_chunk_fused_top1(
+                    chunk,
+                    inner_array.as_deref(),
+                    sort_field,
+                    descending,
+                    value_field,
+                    agg,
+                    base_depth,
+                    out,
+                ),
+                FusedOp::ConcatProject {
+                    ref inner_array,
+                    ref parts,
+                } => eval_chunk_fused_concat(
+                    chunk,
+                    inner_array.as_deref(),
+                    parts,
+                    base_depth,
+                    pretty,
+                    out,
+                ),
+            };
+            if let Err(err) = res {
+                out.error = Some(err);
+                return;
+            }
+            if !out.fallback {
+                return;
+            }
+            // Retry this exact chunk with the general per-element evaluator while it is still
+            // in memory so fused fallbacks never escape to a partially flushed reader.
+            out.clear();
+            out.sum = saved_sum;
+            out.exact_int = saved_exact_int;
+        }
         let res = eval_chunk_general(
             chunk,
             &self.per_element_ast,
             self.field_mask.as_ref(),
             &self.reducer,
             self.agg_char_index,
-            self.elem_base_depth(),
+            base_depth,
+            pretty,
             preserve_non_json_fallback,
             out,
         );
@@ -1544,6 +2025,7 @@ fn reduce_scalar_outputs(outputs: &[ChunkOutput], agg: ScalarAgg) -> ScalarReduc
 
 struct StreamWriterAcc {
     reducer: StreamReducer,
+    pretty: bool,
     sum: f64,
     #[cfg(not(target_arch = "wasm32"))]
     exact_int: bool,
@@ -1562,9 +2044,10 @@ struct StreamWriterAcc {
 }
 
 impl StreamWriterAcc {
-    fn new(reducer: StreamReducer) -> Self {
+    fn new(reducer: StreamReducer, pretty: bool) -> Self {
         Self {
             reducer,
+            pretty,
             sum: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             exact_int: true,
@@ -1631,20 +2114,22 @@ impl StreamWriterAcc {
                 }
                 let prev = self.seq_count;
                 self.seq_count += chunk.seq_count;
+                let sep: &[u8] = if self.pretty { b",\n  " } else { b"," };
+                let open: &[u8] = if self.pretty { b"[\n  " } else { b"[" };
                 if !self.flushed_to_writer {
                     if self.seq_count == 1 && !keep_array {
                         self.first_item_buf.extend_from_slice(&chunk.seq_bytes);
                         return Ok(());
                     }
                     writer
-                        .write_all(b"[")
+                        .write_all(open)
                         .map_err(|e| Error::InvalidJson(format!("I/O error writing JSON: {e}")))?;
                     if prev == 1 {
                         writer.write_all(&self.first_item_buf).map_err(|e| {
                             Error::InvalidJson(format!("I/O error writing JSON: {e}"))
                         })?;
                         self.first_item_buf.clear();
-                        writer.write_all(b",").map_err(|e| {
+                        writer.write_all(sep).map_err(|e| {
                             Error::InvalidJson(format!("I/O error writing JSON: {e}"))
                         })?;
                     }
@@ -1654,7 +2139,7 @@ impl StreamWriterAcc {
                     self.flushed_to_writer = true;
                 } else {
                     writer
-                        .write_all(b",")
+                        .write_all(sep)
                         .map_err(|e| Error::InvalidJson(format!("I/O error writing JSON: {e}")))?;
                     writer
                         .write_all(&chunk.seq_bytes)
@@ -1706,8 +2191,9 @@ impl StreamWriterAcc {
                     return Ok(false);
                 }
                 if self.flushed_to_writer {
+                    let close: &[u8] = if self.pretty { b"\n]" } else { b"]" };
                     writer
-                        .write_all(b"]")
+                        .write_all(close)
                         .map_err(|e| Error::InvalidJson(format!("I/O error writing JSON: {e}")))?;
                     Ok(true)
                 } else if preserve_single_array {
@@ -2079,12 +2565,853 @@ where
     }
 }
 
+/// Scans an enclosing batch object `{"events": [...]}` and invokes `visit_item(input, item_pos, item_depth)`
+/// on each item inside the `inner_array` field (at `depth + 2`: batch `{` + inner `[`), or directly
+/// on the element itself (at `depth`) if `inner_array` is `None`.
+fn visit_element_items<'src, F>(
+    input: &'src str,
+    pos: usize,
+    inner_array: Option<&str>,
+    depth: usize,
+    mut visit_item: F,
+) -> Result<ScanStatus>
+where
+    F: FnMut(&'src str, usize, usize) -> Result<ScanStatus>,
+{
+    let Some(arr_key) = inner_array else {
+        return visit_item(input, pos, depth);
+    };
+    let bytes = input.as_bytes();
+    let mut pos = skip_ws_bytes(bytes, pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return Ok(ScanStatus::Fallback);
+    }
+    if depth >= MAX_JSON_DEPTH {
+        return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+    }
+    pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+    if bytes.get(pos) == Some(&b'}') {
+        return Ok(ScanStatus::Ok(pos.wrapping_add(1)));
+    }
+    let arr_key_bytes = arr_key.as_bytes();
+    let mut seen_arr = false;
+    loop {
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(Error::InvalidJson("expected object key string".to_string()));
+        }
+        let Some((key, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+            return Ok(ScanStatus::Fallback);
+        };
+        pos = skip_ws_bytes(bytes, after_key);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(Error::InvalidJson(
+                "expected ':' after object key".to_string(),
+            ));
+        }
+        pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+
+        if key == arr_key_bytes {
+            if seen_arr {
+                return Ok(ScanStatus::Fallback);
+            }
+            seen_arr = true;
+            if bytes.get(pos) != Some(&b'[') {
+                return Ok(ScanStatus::Fallback);
+            }
+            if depth + 1 >= MAX_JSON_DEPTH {
+                return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+            }
+            pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+            if bytes.get(pos) == Some(&b']') {
+                pos = pos.wrapping_add(1);
+            } else {
+                loop {
+                    match visit_item(input, pos, depth + 2)? {
+                        ScanStatus::Ok(next) => pos = skip_ws_bytes(bytes, next),
+                        ScanStatus::Fallback => return Ok(ScanStatus::Fallback),
+                    }
+                    match bytes.get(pos) {
+                        Some(&b',') => pos = skip_ws_bytes(bytes, pos.wrapping_add(1)),
+                        Some(&b']') => {
+                            pos = pos.wrapping_add(1);
+                            break;
+                        }
+                        _ => {
+                            return Err(Error::InvalidJson(
+                                "expected ',' or ']' in array".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            pos = skip_value_bytes(input, pos, depth + 1)?;
+        }
+
+        pos = skip_ws_bytes(bytes, pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos = skip_ws_bytes(bytes, pos.wrapping_add(1)),
+            Some(&b'}') => return Ok(ScanStatus::Ok(pos.wrapping_add(1))),
+            _ => {
+                return Err(Error::InvalidJson(
+                    "expected ',' or '}' in object".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FastScalar<'src> {
+    Missing,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(&'src str),
+    NonScalar,
+}
+
+fn scan_fast_scalar<'src>(
+    input: &'src str,
+    pos: usize,
+    depth: usize,
+) -> Result<Option<(FastScalar<'src>, usize)>> {
+    let bytes = input.as_bytes();
+    let Some(&b) = bytes.get(pos) else {
+        return Err(Error::InvalidJson("unexpected EOF".to_string()));
+    };
+    match b {
+        b'-' | b'0'..=b'9' => {
+            let (n, end) = parse_number_bytes(input, pos)?;
+            Ok(Some((FastScalar::Number(n), end)))
+        }
+        b'"' => {
+            let Some((s, end)) = super::value::json::scan_unescaped_str_fast(input, pos)? else {
+                return Ok(None);
+            };
+            Ok(Some((FastScalar::Str(s), end)))
+        }
+        b't' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"true")) {
+                Ok(Some((FastScalar::Bool(true), pos.wrapping_add(4))))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'f' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"false")) {
+                Ok(Some((FastScalar::Bool(false), pos.wrapping_add(5))))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'n' => {
+            if bytes.get(pos..).is_some_and(|s| s.starts_with(b"null")) {
+                Ok(Some((FastScalar::Null, pos.wrapping_add(4))))
+            } else {
+                Err(Error::InvalidJson("invalid literal".to_string()))
+            }
+        }
+        b'{' | b'[' => {
+            let end = skip_value_bytes(input, pos, depth)?;
+            Ok(Some((FastScalar::NonScalar, end)))
+        }
+        _ => Err(Error::InvalidJson("unexpected token".to_string())),
+    }
+}
+
+fn eval_cmp_fast(val: FastScalar<'_>, op: CmpOp, lit: &CmpLiteral) -> Option<bool> {
+    match (val, lit) {
+        (FastScalar::Missing, _) => Some(false),
+        (FastScalar::Null, CmpLiteral::Null) => Some(match op {
+            CmpOp::Eq => true,
+            CmpOp::Ne => false,
+            _ => return None,
+        }),
+        (FastScalar::Number(a), CmpLiteral::Number(b)) => Some(match op {
+            CmpOp::Eq => a == *b,
+            CmpOp::Ne => a != *b,
+            CmpOp::Lt => a < *b,
+            CmpOp::Le => a <= *b,
+            CmpOp::Gt => a > *b,
+            CmpOp::Ge => a >= *b,
+        }),
+        (FastScalar::Str(a), CmpLiteral::String(b)) => Some(match op {
+            CmpOp::Eq => a == b.as_str(),
+            CmpOp::Ne => a != b.as_str(),
+            CmpOp::Lt => a < b.as_str(),
+            CmpOp::Le => a <= b.as_str(),
+            CmpOp::Gt => a > b.as_str(),
+            CmpOp::Ge => a >= b.as_str(),
+        }),
+        (FastScalar::Bool(a), CmpLiteral::Bool(b)) => match op {
+            CmpOp::Eq => Some(a == *b),
+            CmpOp::Ne => Some(a != *b),
+            _ => None,
+        },
+        (_, _) => match op {
+            CmpOp::Eq => Some(false),
+            CmpOp::Ne => Some(true),
+            _ => None,
+        },
+    }
+}
+
+fn extract_nested_scalar<'src>(
+    input: &'src str,
+    pos: usize,
+    path: &[String],
+    depth: usize,
+) -> Result<Option<(FastScalar<'src>, usize)>> {
+    let Some((head, tail)) = path.split_first() else {
+        return scan_fast_scalar(input, pos, depth);
+    };
+    let bytes = input.as_bytes();
+    let mut pos = skip_ws_bytes(bytes, pos);
+    if bytes.get(pos) == Some(&b'[') {
+        return Ok(None);
+    }
+    if bytes.get(pos) != Some(&b'{') {
+        let end = skip_value_bytes(input, pos, depth)?;
+        return Ok(Some((FastScalar::Missing, end)));
+    }
+    if depth >= MAX_JSON_DEPTH {
+        return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+    }
+    pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+    if bytes.get(pos) == Some(&b'}') {
+        return Ok(Some((FastScalar::Missing, pos.wrapping_add(1))));
+    }
+    let head_bytes = head.as_bytes();
+    let mut result = FastScalar::Missing;
+    loop {
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(Error::InvalidJson("expected object key string".to_string()));
+        }
+        let Some((key, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+            return Ok(None);
+        };
+        pos = skip_ws_bytes(bytes, after_key);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(Error::InvalidJson(
+                "expected ':' after object key".to_string(),
+            ));
+        }
+        pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+        if key == head_bytes {
+            let Some((v, next)) = extract_nested_scalar(input, pos, tail, depth + 1)? else {
+                return Ok(None);
+            };
+            result = v;
+            pos = next;
+        } else {
+            pos = skip_value_bytes(input, pos, depth + 1)?;
+        }
+        pos = skip_ws_bytes(bytes, pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos = skip_ws_bytes(bytes, pos.wrapping_add(1)),
+            Some(&b'}') => return Ok(Some((result, pos.wrapping_add(1)))),
+            _ => {
+                return Err(Error::InvalidJson(
+                    "expected ',' or '}' in object".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+/// Scans a JSON object starting at `item_pos` (at opening `{`), extracting up to two
+/// nested scalar fields (`field1` and optional `field2`) while strictly skipping all other keys.
+fn scan_two_fields_in_object<'src>(
+    input: &'src str,
+    item_pos: usize,
+    base_depth: usize,
+    f1_head: &[u8],
+    f1_tail: &[String],
+    f2: Option<(&[u8], &[String])>,
+) -> Result<Option<(FastScalar<'src>, FastScalar<'src>, usize)>> {
+    let bytes = input.as_bytes();
+    let mut pos = skip_ws_bytes(bytes, item_pos.wrapping_add(1));
+    if bytes.get(pos) == Some(&b'}') {
+        return Ok(Some((
+            FastScalar::Missing,
+            FastScalar::Missing,
+            pos.wrapping_add(1),
+        )));
+    }
+
+    let same_head = f2.is_some_and(|(h2, _)| h2 == f1_head);
+    let mut s1 = FastScalar::Missing;
+    let mut s2 = FastScalar::Missing;
+    loop {
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(Error::InvalidJson("expected object key string".to_string()));
+        }
+        let Some((key, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+            return Ok(None);
+        };
+        pos = skip_ws_bytes(bytes, after_key);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(Error::InvalidJson(
+                "expected ':' after object key".to_string(),
+            ));
+        }
+        pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+
+        if key == f1_head {
+            if same_head {
+                if let Some((_, t2)) = f2 {
+                    if f1_tail != t2 {
+                        return Ok(None);
+                    }
+                    let Some((v, next)) =
+                        extract_nested_scalar(input, pos, f1_tail, base_depth + 1)?
+                    else {
+                        return Ok(None);
+                    };
+                    s1 = v;
+                    s2 = v;
+                    pos = next;
+                }
+            } else {
+                let Some((v, next)) = extract_nested_scalar(input, pos, f1_tail, base_depth + 1)?
+                else {
+                    return Ok(None);
+                };
+                s1 = v;
+                pos = next;
+            }
+        } else if let Some((h2, t2)) = f2 {
+            if key == h2 {
+                let Some((v, next)) = extract_nested_scalar(input, pos, t2, base_depth + 1)? else {
+                    return Ok(None);
+                };
+                s2 = v;
+                pos = next;
+            } else {
+                pos = skip_value_bytes(input, pos, base_depth + 1)?;
+            }
+        } else {
+            pos = skip_value_bytes(input, pos, base_depth + 1)?;
+        }
+
+        pos = skip_ws_bytes(bytes, pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos = skip_ws_bytes(bytes, pos.wrapping_add(1)),
+            Some(&b'}') => return Ok(Some((s1, s2, pos.wrapping_add(1)))),
+            _ => {
+                return Err(Error::InvalidJson(
+                    "expected ',' or '}' in object".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fused chunk evaluator passes compiled plan fields directly"
+)]
+fn eval_chunk_fused_filter(
+    chunk: &str,
+    inner_array: Option<&str>,
+    pred_field: &[String],
+    pred_op: CmpOp,
+    pred_val: &CmpLiteral,
+    value_field: Option<&[String]>,
+    agg: ScalarAgg,
+    elem_depth: usize,
+    out: &mut ChunkOutput,
+) -> Result<()> {
+    let Some((pred_head, pred_tail)) = pred_field.split_first() else {
+        out.fallback = true;
+        return Ok(());
+    };
+    let pred_head_bytes = pred_head.as_bytes();
+    let val_pair = value_field
+        .and_then(|vf| vf.split_first())
+        .map(|(h, t)| (h.as_bytes(), t));
+
+    let ok = for_each_chunk_element(chunk, |input, elem_pos| {
+        visit_element_items(
+            input,
+            elem_pos,
+            inner_array,
+            elem_depth,
+            |input, item_pos, item_depth| {
+                let bytes = input.as_bytes();
+                let pos = skip_ws_bytes(bytes, item_pos);
+                if bytes.get(pos) == Some(&b'[') {
+                    return Ok(ScanStatus::Fallback);
+                }
+                if bytes.get(pos) != Some(&b'{') {
+                    let end = skip_value_bytes(input, pos, item_depth)?;
+                    return Ok(ScanStatus::Ok(end));
+                }
+                let Some((pred_scalar, val_scalar, end)) = scan_two_fields_in_object(
+                    input,
+                    pos,
+                    item_depth,
+                    pred_head_bytes,
+                    pred_tail,
+                    val_pair,
+                )?
+                else {
+                    return Ok(ScanStatus::Fallback);
+                };
+                let Some(matched) = eval_cmp_fast(pred_scalar, pred_op, pred_val) else {
+                    return Ok(ScanStatus::Fallback);
+                };
+                if matched {
+                    if agg == ScalarAgg::Count && value_field.is_none() {
+                        out.count += 1;
+                    } else {
+                        match val_scalar {
+                            FastScalar::Number(n) => out.push_number(agg, n),
+                            FastScalar::Missing => {}
+                            _ => return Ok(ScanStatus::Fallback),
+                        }
+                    }
+                }
+                Ok(ScanStatus::Ok(end))
+            },
+        )
+    })?;
+    if !ok {
+        out.fallback = true;
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fused chunk evaluator passes compiled plan fields directly"
+)]
+fn eval_chunk_fused_top1(
+    chunk: &str,
+    inner_array: Option<&str>,
+    sort_field: &[String],
+    descending: bool,
+    value_field: &[String],
+    agg: ScalarAgg,
+    elem_depth: usize,
+    out: &mut ChunkOutput,
+) -> Result<()> {
+    let (Some((sort_head, sort_tail)), Some((val_head, val_tail))) =
+        (sort_field.split_first(), value_field.split_first())
+    else {
+        out.fallback = true;
+        return Ok(());
+    };
+    let sort_head_bytes = sort_head.as_bytes();
+    let val_pair = Some((val_head.as_bytes(), val_tail));
+
+    let ok = for_each_chunk_element(chunk, |input, elem_pos| {
+        let mut elem_count = 0usize;
+        let mut best_key: Option<f64> = None;
+        let mut best_val = FastScalar::Missing;
+
+        let status = visit_element_items(
+            input,
+            elem_pos,
+            inner_array,
+            elem_depth,
+            |input, item_pos, item_depth| {
+                let bytes = input.as_bytes();
+                let pos = skip_ws_bytes(bytes, item_pos);
+                if bytes.get(pos) != Some(&b'{') {
+                    return Ok(ScanStatus::Fallback);
+                }
+                let Some((key_scalar, val_scalar, end)) = scan_two_fields_in_object(
+                    input,
+                    pos,
+                    item_depth,
+                    sort_head_bytes,
+                    sort_tail,
+                    val_pair,
+                )?
+                else {
+                    return Ok(ScanStatus::Fallback);
+                };
+                let key_num = match key_scalar {
+                    FastScalar::Number(n) => Some(n),
+                    FastScalar::Missing => None,
+                    _ => return Ok(ScanStatus::Fallback),
+                };
+                if elem_count == 0 {
+                    best_key = key_num;
+                    best_val = val_scalar;
+                } else if let Some(k) = key_num {
+                    let is_better = match best_key {
+                        None => true,
+                        Some(bk) => {
+                            if descending {
+                                k > bk
+                            } else {
+                                k < bk
+                            }
+                        }
+                    };
+                    if is_better {
+                        best_key = Some(k);
+                        best_val = val_scalar;
+                    }
+                }
+                elem_count += 1;
+                Ok(ScanStatus::Ok(end))
+            },
+        )?;
+
+        match status {
+            ScanStatus::Fallback => Ok(ScanStatus::Fallback),
+            ScanStatus::Ok(next) => {
+                match best_val {
+                    FastScalar::Number(n) => out.push_number(agg, n),
+                    FastScalar::Missing => {}
+                    _ => return Ok(ScanStatus::Fallback),
+                }
+                Ok(ScanStatus::Ok(next))
+            }
+        }
+    })?;
+    if !ok {
+        out.fallback = true;
+    }
+    Ok(())
+}
+
+/// Scans a JSON string starting at `quote_pos` and validates all escapes.
+/// Returns `Ok(Some((raw_body_bytes, next_pos)))` when the string's raw JSON bytes between
+/// quotes are already in canonical JSON serialized form (contains no `\/` or `\uXXXX`),
+/// or `Ok(None)` when it contains `\/` or `\u` and needs decoding/re-escaping.
+#[inline]
+fn scan_canonical_json_str(input: &str, quote_pos: usize) -> Result<Option<(&[u8], usize)>> {
+    let bytes = input.as_bytes();
+    let start = quote_pos.wrapping_add(1);
+    let mut scan = start;
+    loop {
+        let tail = bytes.get(scan..).unwrap_or(&[]);
+        let hit = scan_string_special(tail);
+        let pos = scan.wrapping_add(hit);
+        match bytes.get(pos) {
+            Some(&b'"') => {
+                let body = bytes.get(start..pos).unwrap_or(&[]);
+                return Ok(Some((body, pos.wrapping_add(1))));
+            }
+            Some(&b'\\') => match bytes.get(pos.wrapping_add(1)) {
+                Some(b'"' | b'\\' | b'b' | b'f' | b'n' | b'r' | b't') => {
+                    scan = pos.wrapping_add(2);
+                }
+                Some(b'/' | b'u') => {
+                    let _ = skip_string_bytes_slow(input, pos)?;
+                    return Ok(None);
+                }
+                Some(_) => {
+                    return Err(Error::InvalidJson("invalid escape sequence".to_string()));
+                }
+                None => {
+                    return Err(Error::InvalidJson(
+                        "unterminated escape sequence".to_string(),
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(Error::InvalidJson(
+                    "unescaped control character in string".to_string(),
+                ));
+            }
+            None => return Err(Error::InvalidJson("unterminated string".to_string())),
+        }
+    }
+}
+
+/// Decodes a JSON string (which may contain `\/` or `\uXXXX`) into `decoded`, then appends
+/// its canonical JSON-escaped bytes into `escaped`. Returns the byte offset after closing `"`.
+#[cold]
+fn decode_and_reencode_json_str(
+    input: &str,
+    quote_pos: usize,
+    decoded: &mut String,
+    escaped: &mut Vec<u8>,
+) -> Result<usize> {
+    decoded.clear();
+    let mut tail = input.get(quote_pos.wrapping_add(1)..).unwrap_or("");
+    loop {
+        let hit = scan_string_special(tail.as_bytes());
+        let Some((plain, rest)) = tail.split_at_checked(hit) else {
+            return Err(Error::InvalidJson("unterminated string".to_string()));
+        };
+        decoded.push_str(plain);
+        if let Some(after_quote) = rest.strip_prefix('"') {
+            append_escaped_str_contents(escaped, decoded);
+            return Ok(input.len() - after_quote.len());
+        }
+        if let Some(after_slash) = rest.strip_prefix('\\') {
+            let (ch, next_rest) = decode_escape_str(after_slash)?;
+            decoded.push(ch);
+            tail = next_rest;
+            continue;
+        }
+        if rest.is_empty() {
+            return Err(Error::InvalidJson("unterminated string".to_string()));
+        }
+        return Err(Error::InvalidJson(
+            "unescaped control character in string".to_string(),
+        ));
+    }
+}
+
+enum CapturedStr<'src> {
+    Missing,
+    Raw(&'src [u8]),
+    Owned(usize, usize),
+}
+
+fn extract_nested_canonical_str<'src>(
+    input: &'src str,
+    pos: usize,
+    path: &[String],
+    depth: usize,
+    decoded_scratch: &mut String,
+    owned_buf: &mut Vec<u8>,
+) -> Result<Option<(CapturedStr<'src>, usize)>> {
+    let Some((head, tail)) = path.split_first() else {
+        let bytes = input.as_bytes();
+        let Some(&b) = bytes.get(pos) else {
+            return Err(Error::InvalidJson("unexpected EOF".to_string()));
+        };
+        if b == b'"' {
+            if let Some((raw, next)) = scan_canonical_json_str(input, pos)? {
+                return Ok(Some((CapturedStr::Raw(raw), next)));
+            }
+            let start_off = owned_buf.len();
+            let next = decode_and_reencode_json_str(input, pos, decoded_scratch, owned_buf)?;
+            return Ok(Some((CapturedStr::Owned(start_off, owned_buf.len()), next)));
+        }
+        // Non-string operand in `&`: fall back to general evaluator for exact `$string()` coercion.
+        return Ok(None);
+    };
+
+    let bytes = input.as_bytes();
+    let mut pos = skip_ws_bytes(bytes, pos);
+    if bytes.get(pos) == Some(&b'[') {
+        return Ok(None);
+    }
+    if bytes.get(pos) != Some(&b'{') {
+        let end = skip_value_bytes(input, pos, depth)?;
+        return Ok(Some((CapturedStr::Missing, end)));
+    }
+    if depth >= MAX_JSON_DEPTH {
+        return Err(Error::InvalidJson("recursion limit exceeded".to_string()));
+    }
+    pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+    if bytes.get(pos) == Some(&b'}') {
+        return Ok(Some((CapturedStr::Missing, pos.wrapping_add(1))));
+    }
+    let head_bytes = head.as_bytes();
+    let mut captured = CapturedStr::Missing;
+    loop {
+        if bytes.get(pos) != Some(&b'"') {
+            return Err(Error::InvalidJson("expected object key string".to_string()));
+        }
+        let Some((key, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+            return Ok(None);
+        };
+        pos = skip_ws_bytes(bytes, after_key);
+        if bytes.get(pos) != Some(&b':') {
+            return Err(Error::InvalidJson(
+                "expected ':' after object key".to_string(),
+            ));
+        }
+        pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+        if key == head_bytes {
+            let Some((cap, next)) = extract_nested_canonical_str(
+                input,
+                pos,
+                tail,
+                depth + 1,
+                decoded_scratch,
+                owned_buf,
+            )?
+            else {
+                return Ok(None);
+            };
+            captured = cap;
+            pos = next;
+        } else {
+            pos = skip_value_bytes(input, pos, depth + 1)?;
+        }
+        pos = skip_ws_bytes(bytes, pos);
+        match bytes.get(pos) {
+            Some(&b',') => pos = skip_ws_bytes(bytes, pos.wrapping_add(1)),
+            Some(&b'}') => return Ok(Some((captured, pos.wrapping_add(1)))),
+            _ => {
+                return Err(Error::InvalidJson(
+                    "expected ',' or '}' in object".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+fn eval_chunk_fused_concat(
+    chunk: &str,
+    inner_array: Option<&str>,
+    parts: &[ConcatPart],
+    elem_depth: usize,
+    pretty: bool,
+    out: &mut ChunkOutput,
+) -> Result<()> {
+    // Collect distinct field slots referenced by `parts`.
+    let mut field_paths: Vec<&[String]> = Vec::new();
+    let mut part_slot: Vec<Option<usize>> = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ConcatPart::Literal(_) => part_slot.push(None),
+            ConcatPart::Field(path) => {
+                let idx = field_paths.len();
+                field_paths.push(path.as_slice());
+                part_slot.push(Some(idx));
+            }
+        }
+    }
+    // Check that all field paths have distinct top-level keys (otherwise fall back to General).
+    for i in 0..field_paths.len() {
+        let Some(p_i) = field_paths.get(i).and_then(|p| p.first()) else {
+            out.fallback = true;
+            return Ok(());
+        };
+        for j in (i + 1)..field_paths.len() {
+            if field_paths.get(j).and_then(|p| p.first()) == Some(p_i) {
+                out.fallback = true;
+                return Ok(());
+            }
+        }
+    }
+
+    let mut decoded_scratch = String::new();
+    let mut owned_buf = Vec::new();
+
+    let ok = for_each_chunk_element(chunk, |input, elem_pos| {
+        visit_element_items(
+            input,
+            elem_pos,
+            inner_array,
+            elem_depth,
+            |input, item_pos, item_depth| {
+                let bytes = input.as_bytes();
+                let mut pos = skip_ws_bytes(bytes, item_pos);
+                if bytes.get(pos) != Some(&b'{') {
+                    return Ok(ScanStatus::Fallback);
+                }
+                pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+                owned_buf.clear();
+                let mut slots: Vec<CapturedStr<'_>> = (0..field_paths.len())
+                    .map(|_| CapturedStr::Missing)
+                    .collect();
+
+                if bytes.get(pos) == Some(&b'}') {
+                    pos = pos.wrapping_add(1);
+                } else {
+                    loop {
+                        if bytes.get(pos) != Some(&b'"') {
+                            return Err(Error::InvalidJson(
+                                "expected object key string".to_string(),
+                            ));
+                        }
+                        let Some((key, after_key)) = scan_unescaped_bytes_fast(input, pos)? else {
+                            return Ok(ScanStatus::Fallback);
+                        };
+                        pos = skip_ws_bytes(bytes, after_key);
+                        if bytes.get(pos) != Some(&b':') {
+                            return Err(Error::InvalidJson(
+                                "expected ':' after object key".to_string(),
+                            ));
+                        }
+                        pos = skip_ws_bytes(bytes, pos.wrapping_add(1));
+
+                        let matched_slot = field_paths
+                            .iter()
+                            .position(|p| p.first().is_some_and(|head| head.as_bytes() == key));
+                        if let Some(slot_idx) = matched_slot {
+                            let tail = field_paths
+                                .get(slot_idx)
+                                .and_then(|p| p.get(1..))
+                                .unwrap_or(&[]);
+                            let Some((cap, next)) = extract_nested_canonical_str(
+                                input,
+                                pos,
+                                tail,
+                                item_depth + 1,
+                                &mut decoded_scratch,
+                                &mut owned_buf,
+                            )?
+                            else {
+                                return Ok(ScanStatus::Fallback);
+                            };
+                            if let Some(slot) = slots.get_mut(slot_idx) {
+                                *slot = cap;
+                            }
+                            pos = next;
+                        } else {
+                            pos = skip_value_bytes(input, pos, item_depth + 1)?;
+                        }
+
+                        pos = skip_ws_bytes(bytes, pos);
+                        match bytes.get(pos) {
+                            Some(&b',') => pos = skip_ws_bytes(bytes, pos.wrapping_add(1)),
+                            Some(&b'}') => {
+                                pos = pos.wrapping_add(1);
+                                break;
+                            }
+                            _ => {
+                                return Err(Error::InvalidJson(
+                                    "expected ',' or '}' in object".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if out.seq_count > 0 {
+                    out.seq_bytes
+                        .extend_from_slice(if pretty { b",\n  " } else { b"," });
+                }
+                out.seq_bytes.push(b'"');
+                for (part, slot_opt) in parts.iter().zip(part_slot.iter()) {
+                    match (part, slot_opt) {
+                        (ConcatPart::Literal(lit), _) => out.seq_bytes.extend_from_slice(lit),
+                        (_, Some(slot_idx)) => match slots.get(*slot_idx) {
+                            Some(CapturedStr::Raw(raw)) => out.seq_bytes.extend_from_slice(raw),
+                            Some(CapturedStr::Owned(s, e)) => {
+                                if let Some(slice) = owned_buf.get(*s..*e) {
+                                    out.seq_bytes.extend_from_slice(slice);
+                                }
+                            }
+                            Some(CapturedStr::Missing) | None => {}
+                        },
+                        _ => {}
+                    }
+                }
+                out.seq_bytes.push(b'"');
+                out.seq_count += 1;
+                out.non_undef_rows += 1;
+                Ok(ScanStatus::Ok(pos))
+            },
+        )
+    })?;
+    if !ok {
+        out.fallback = true;
+    }
+    Ok(())
+}
+
 /// General reusable-arena element-by-element evaluator: parses ONLY one array element at a time
 /// into a worker-local `Bump` arena, evaluates `per_element_ast`, absorbs the result into `out`,
 /// and immediately resets the arena so peak memory stays bounded to a single element.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal chunk evaluator receives plan parts, depth, fallback mode, and output accumulator"
+    reason = "internal chunk evaluator receives plan parts, depth, formatting, and output accumulator"
 )]
 fn eval_chunk_general(
     chunk: &str,
@@ -2093,6 +3420,7 @@ fn eval_chunk_general(
     reducer: &StreamReducer,
     agg_char_index: usize,
     base_depth: usize,
+    pretty: bool,
     preserve_non_json_fallback: bool,
     out: &mut ChunkOutput,
 ) -> Result<()> {
@@ -2110,6 +3438,7 @@ fn eval_chunk_general(
             res,
             reducer,
             agg_char_index,
+            pretty,
             preserve_non_json_fallback,
             out,
         )? {
@@ -2127,6 +3456,7 @@ fn absorb_general_item<'a>(
     item: &'a Value<'a>,
     reducer: &StreamReducer,
     agg_char_index: usize,
+    pretty: bool,
     preserve_non_json_fallback: bool,
     out: &mut ChunkOutput,
 ) -> Result<bool> {
@@ -2156,7 +3486,8 @@ fn absorb_general_item<'a>(
                 return Ok(false);
             }
             if out.seq_count > 0 {
-                out.seq_bytes.push(b',');
+                out.seq_bytes
+                    .extend_from_slice(if pretty { b",\n  " } else { b"," });
             }
             out.seq_bytes
                 .extend_from_slice(item.serialize(false).as_bytes());
@@ -2170,6 +3501,7 @@ fn absorb_general_value<'a>(
     val: &'a Value<'a>,
     reducer: &StreamReducer,
     agg_char_index: usize,
+    pretty: bool,
     preserve_non_json_fallback: bool,
     out: &mut ChunkOutput,
 ) -> Result<bool> {
@@ -2196,6 +3528,7 @@ fn absorb_general_value<'a>(
                     item,
                     reducer,
                     agg_char_index,
+                    pretty,
                     preserve_non_json_fallback,
                     out,
                 )? {
@@ -2210,6 +3543,7 @@ fn absorb_general_value<'a>(
                     item,
                     reducer,
                     agg_char_index,
+                    pretty,
                     preserve_non_json_fallback,
                     out,
                 )?;
@@ -2220,6 +3554,7 @@ fn absorb_general_value<'a>(
             val,
             reducer,
             agg_char_index,
+            pretty,
             preserve_non_json_fallback,
             out,
         ),
@@ -2476,6 +3811,150 @@ mod tests {
             modifiers: Some(Box::default()),
             ..Ast::default()
         }));
+
+        // extract_clean_field_path
+        let p_ok = crate::parser::parse("a.b").unwrap();
+        assert_eq!(
+            extract_clean_field_path(&p_ok),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(
+            extract_clean_field_path(&Ast {
+                keep_array: true,
+                ..p_ok
+            }),
+            None
+        );
+        assert_eq!(
+            extract_clean_field_path(&crate::parser::parse("a.b[]").unwrap()),
+            None
+        );
+        assert_eq!(
+            extract_clean_field_path(&crate::parser::parse("a.*").unwrap()),
+            None
+        );
+        assert_eq!(
+            extract_clean_field_path(&Ast::new(
+                AstKind::Path(vec![Ast::new(AstKind::Name("a\"b".to_string()), 0)]),
+                0
+            )),
+            None
+        );
+        assert_eq!(
+            extract_clean_field_path(&Ast::new(AstKind::Path(vec![]), 0)),
+            None
+        );
+
+        // extract_cmp_literal
+        assert!(matches!(
+            extract_cmp_literal(&Ast::new(AstKind::Number(3.5), 0)),
+            Some(CmpLiteral::Number(n)) if (n - 3.5).abs() < f64::EPSILON
+        ));
+        assert!(extract_cmp_literal(&Ast::new(AstKind::Number(f64::NAN), 0)).is_none());
+        assert!(extract_cmp_literal(&Ast::new(AstKind::Number(f64::INFINITY), 0)).is_none());
+        assert!(matches!(
+            extract_cmp_literal(&crate::parser::parse(r#""hi""#).unwrap()),
+            Some(CmpLiteral::String(ref s)) if s == "hi"
+        ));
+        assert!(matches!(
+            extract_cmp_literal(&Ast::new(AstKind::Bool(true), 0)),
+            Some(CmpLiteral::Bool(true))
+        ));
+        assert!(matches!(
+            extract_cmp_literal(&Ast::new(AstKind::Null, 0)),
+            Some(CmpLiteral::Null)
+        ));
+        assert!(extract_cmp_literal(&Ast {
+            keep_array: true,
+            ..Ast::new(AstKind::Null, 0)
+        })
+        .is_none());
+
+        // parse_simple_filter across all 6 operators in forward and flipped forms.
+        for (src, exp_op) in [
+            ("x = 1", CmpOp::Eq),
+            ("x != 1", CmpOp::Ne),
+            ("x < 1", CmpOp::Lt),
+            ("x <= 1", CmpOp::Le),
+            ("x > 1", CmpOp::Gt),
+            ("x >= 1", CmpOp::Ge),
+            ("1 = x", CmpOp::Eq),
+            ("1 != x", CmpOp::Ne),
+            ("1 < x", CmpOp::Gt),
+            ("1 <= x", CmpOp::Ge),
+            ("1 > x", CmpOp::Lt),
+            ("1 >= x", CmpOp::Le),
+            ("(x = 1)", CmpOp::Eq),
+        ] {
+            let ast = crate::parser::parse(src).unwrap();
+            let (f, op, _) = parse_simple_filter(&ast).expect(src);
+            assert_eq!(f, vec!["x".to_string()]);
+            assert_eq!(op, exp_op, "mismatch for {src}");
+        }
+        assert!(parse_simple_filter(&crate::parser::parse("x + 1").unwrap()).is_none());
+        assert!(parse_simple_filter(&Ast {
+            keep_array: true,
+            ..crate::parser::parse("x = 1").unwrap()
+        })
+        .is_none());
+
+        // unwrap_single_block
+        let nested_block = crate::parser::parse("((a))").unwrap();
+        assert!(matches!(
+            unwrap_single_block(&nested_block).map(|a| &a.kind),
+            Some(AstKind::Path(_))
+        ));
+        let non_plain_block = Ast {
+            keep_array: true,
+            ..crate::parser::parse("(a)").unwrap()
+        };
+        assert!(std::ptr::eq(
+            unwrap_single_block(&non_plain_block).unwrap(),
+            &non_plain_block
+        ));
+        assert!(unwrap_single_block(&crate::parser::parse("(a; b)").unwrap()).is_none());
+
+        // extract_concat_parts
+        let mut parts = Vec::new();
+        assert!(extract_concat_parts(
+            &crate::parser::parse(r#"a & ":" & b.c"#).unwrap(),
+            &mut parts
+        ));
+        assert_eq!(parts.len(), 3);
+        parts.clear();
+        assert!(!extract_concat_parts(
+            &crate::parser::parse("a & 1").unwrap(),
+            &mut parts
+        ));
+        assert!(!extract_concat_parts(
+            &crate::parser::parse("1 & a").unwrap(),
+            &mut parts
+        ));
+        assert!(!extract_concat_parts(
+            &Ast {
+                keep_array: true,
+                ..crate::parser::parse(r#""x""#).unwrap()
+            },
+            &mut parts
+        ));
+
+        // is_zero_filter
+        assert!(is_zero_filter(&Ast::new(
+            AstKind::Filter(Box::new(Ast::new(AstKind::Number(0.0), 0))),
+            0
+        )));
+        assert!(!is_zero_filter(&Ast::new(
+            AstKind::Filter(Box::new(Ast::new(AstKind::Number(1.0), 0))),
+            0
+        )));
+        assert!(!is_zero_filter(&Ast::new(
+            AstKind::Filter(Box::new(Ast {
+                keep_array: true,
+                ..Ast::new(AstKind::Number(0.0), 0)
+            })),
+            0
+        )));
+        assert!(!is_zero_filter(&Ast::new(AstKind::Number(0.0), 0)));
     }
 
     #[test]
@@ -2483,15 +3962,142 @@ mod tests {
         let plan_of = |s: &str| StreamPlan::from_ast(Expression::parse(s).unwrap().ast());
 
         assert!(matches!(
-            plan_of("items.x[]").unwrap().reducer,
-            StreamReducer::Sequence { keep_array: true }
-        ));
-        assert!(matches!(
             plan_of("$sum(batches.events[status >= 500].duration)")
                 .unwrap()
-                .reducer,
-            StreamReducer::Agg(ScalarAgg::Sum)
+                .fused,
+            Some(FusedOp::FilterAgg { .. })
         ));
+        assert!(matches!(
+            plan_of("$count(batches.events[status = 500])")
+                .unwrap()
+                .fused,
+            Some(FusedOp::FilterAgg {
+                value_field: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            plan_of("$sum(batches.((events^(>duration))[0].id))")
+                .unwrap()
+                .fused,
+            Some(FusedOp::Top1Agg {
+                descending: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            plan_of(r#"batches.events.(service & ":" & detail.message)"#)
+                .unwrap()
+                .fused,
+            Some(FusedOp::ConcatProject {
+                inner_array: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            plan_of(r#"items.(a & ":" & b)"#).unwrap().fused,
+            Some(FusedOp::ConcatProject {
+                inner_array: None,
+                ..
+            })
+        ));
+        let keep_arr_plan = plan_of("items.x[]").unwrap();
+        assert!(keep_arr_plan.fused.is_none());
+        assert!(matches!(
+            keep_arr_plan.reducer,
+            StreamReducer::Sequence { keep_array: true }
+        ));
+
+        // Expressions that must NOT compile to Fused* (fall back to General instead).
+        for general_src in [
+            "$sum(batches.events[status >= 500])",
+            "$sum(batches.events[status >= 500][0].duration)",
+            "$sum(batches.events#$i[status >= 500].duration)",
+            "$sum(batches.events[status >= 500].*)",
+            "$sum(batches.events[][status >= 500].duration)",
+            "$sum(batches.events[status >= 500].duration[])",
+            "$count(batches.events[k > true])",
+            "$count(batches.events[true < k])",
+            "$count(batches.events[k < null])",
+            "$sum(batches.((events^(>duration))[1].id))",
+            "$sum(batches.((events^(>duration))[0][0].id))",
+            "$sum(batches.((events^(>duration))[0]))",
+            "$sum(batches.((events^(>duration))[0].*))",
+            "$sum(batches.((events^(>duration))[0].id[]))",
+            "$sum(batches.((events^(>duration, <id))[0].id))",
+            "$sum(batches.((events[]^(>duration))[0].id))",
+            "$sum(batches.((events^(>duration)[0])[0].id))",
+            "batches.events.(service)",
+            "items.(a)",
+            r#"batches.events[].(a & b)"#,
+            r#"batches."a\"b".(a & b)"#,
+            r#"$sum(batches."a\"b"[x = 1].y)"#,
+            r#"$sum(batches.events[x = 1]."a\"b")"#,
+            r#"$sum(batches.(("a\"b"^(>k))[0].id))"#,
+            r#"$sum(batches.((events^(>k))[0]."a\"b"))"#,
+        ] {
+            let plan = plan_of(general_src);
+            assert!(
+                matches!(plan, Some(StreamPlan { fused: None, .. }) | None),
+                "expected non-fused General or None for `{general_src}`, got {plan:?}"
+            );
+        }
+
+        // Direct modifier checks on try_compile_fused_top1 & try_compile_fused_filter.
+        let top1_ast = Expression::parse("$sum(batches.((events^(>k))[0].id))").unwrap();
+        if let AstKind::Function(ref f) = top1_ast.ast().kind {
+            if let AstKind::Path(ref steps) = f.args[0].kind {
+                let base_step = &steps[1];
+                for flag in 0..7 {
+                    let mut s = base_step.clone();
+                    if let AstKind::Block(ref mut es) = s.kind {
+                        if let AstKind::Path(ref mut is) = es[0].kind {
+                            match flag {
+                                0 => is[0].keep_array = true,
+                                1 => is[0].cons_array = true,
+                                2 => is[0].tuple = true,
+                                3 => {
+                                    is[0].modifiers.as_mut().unwrap().group_by =
+                                        Some((0, Vec::new()));
+                                }
+                                4 => is[0].modifiers.as_mut().unwrap().stages = Some(vec![]),
+                                5 => {
+                                    is[0].modifiers.as_mut().unwrap().index = Some("i".to_string());
+                                }
+                                _ => {
+                                    is[0].modifiers.as_mut().unwrap().focus = Some("f".to_string());
+                                }
+                            }
+                        }
+                    }
+                    assert!(try_compile_fused_top1(&[s], ScalarAgg::Sum).is_none());
+                }
+            }
+        }
+        let filt_ast = Expression::parse("$sum(batches.events[k = 1].v)").unwrap();
+        if let AstKind::Function(ref f) = filt_ast.ast().kind {
+            if let AstKind::Path(ref steps) = f.args[0].kind {
+                for flag in 0..7 {
+                    let mut rest = steps[1..].to_vec();
+                    match flag {
+                        0 => rest[0].keep_array = true,
+                        1 => rest[0].cons_array = true,
+                        2 => rest[0].keep_singleton_array = true,
+                        3 => rest[0].tuple = true,
+                        4 => {
+                            rest[0].modifiers.as_mut().unwrap().group_by = Some((0, Vec::new()));
+                        }
+                        5 => {
+                            rest[0].modifiers.as_mut().unwrap().predicates = Some(vec![]);
+                        }
+                        _ => {
+                            rest[0].modifiers.as_mut().unwrap().focus = Some("f".to_string());
+                        }
+                    }
+                    assert!(try_compile_fused_filter(&rest, ScalarAgg::Sum).is_none());
+                }
+            }
+        }
 
         // StreamPlan::from_ast rejections.
         for none_src in [
@@ -2602,9 +4208,191 @@ mod tests {
     }
 
     #[test]
-    fn streaming_exact_depth_limits_and_general_edge_cases() {
+    fn scalar_scanner_cmp_and_canonical_str_edges() {
+        // scan_fast_scalar
+        assert!(matches!(
+            scan_fast_scalar("42", 0, 1).unwrap(),
+            Some((FastScalar::Number(n), 2)) if (n - 42.0).abs() < f64::EPSILON
+        ));
+        assert!(matches!(
+            scan_fast_scalar(r#""hi""#, 0, 1).unwrap(),
+            Some((FastScalar::Str("hi"), 4))
+        ));
+        assert!(scan_fast_scalar(r#""a\nb""#, 0, 1).unwrap().is_none());
+        assert!(matches!(
+            scan_fast_scalar("true", 0, 1).unwrap(),
+            Some((FastScalar::Bool(true), 4))
+        ));
+        assert!(matches!(
+            scan_fast_scalar("false", 0, 1).unwrap(),
+            Some((FastScalar::Bool(false), 5))
+        ));
+        assert!(matches!(
+            scan_fast_scalar("null", 0, 1).unwrap(),
+            Some((FastScalar::Null, 4))
+        ));
+        assert!(matches!(
+            scan_fast_scalar("{}", 0, 1).unwrap(),
+            Some((FastScalar::NonScalar, 2))
+        ));
+        assert!(matches!(
+            scan_fast_scalar("[]", 0, 1).unwrap(),
+            Some((FastScalar::NonScalar, 2))
+        ));
+        assert!(scan_fast_scalar("trux", 0, 1).is_err());
+        assert!(scan_fast_scalar("falsx", 0, 1).is_err());
+        assert!(scan_fast_scalar("nulx", 0, 1).is_err());
+        assert!(scan_fast_scalar("?", 0, 1).is_err());
+
+        // eval_cmp_fast across all ops and types.
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Missing, CmpOp::Eq, &CmpLiteral::Number(1.0)),
+            Some(false)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Null, CmpOp::Eq, &CmpLiteral::Null),
+            Some(true)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Null, CmpOp::Ne, &CmpLiteral::Null),
+            Some(false)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Null, CmpOp::Lt, &CmpLiteral::Null),
+            None
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Null, CmpOp::Eq, &CmpLiteral::Number(1.0)),
+            Some(false)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Null, CmpOp::Ne, &CmpLiteral::Number(1.0)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Null, CmpOp::Lt, &CmpLiteral::Number(1.0)),
+            None
+        );
+        let n2 = CmpLiteral::Number(2.0);
+        for (v, op, exp) in [
+            (2.0, CmpOp::Eq, true),
+            (1.0, CmpOp::Eq, false),
+            (1.0, CmpOp::Ne, true),
+            (2.0, CmpOp::Ne, false),
+            (1.0, CmpOp::Lt, true),
+            (2.0, CmpOp::Lt, false),
+            (3.0, CmpOp::Lt, false),
+            (1.0, CmpOp::Le, true),
+            (2.0, CmpOp::Le, true),
+            (3.0, CmpOp::Le, false),
+            (3.0, CmpOp::Gt, true),
+            (2.0, CmpOp::Gt, false),
+            (1.0, CmpOp::Gt, false),
+            (3.0, CmpOp::Ge, true),
+            (2.0, CmpOp::Ge, true),
+            (1.0, CmpOp::Ge, false),
+        ] {
+            assert_eq!(eval_cmp_fast(FastScalar::Number(v), op, &n2), Some(exp));
+        }
+        let sb = CmpLiteral::String("b".to_string());
+        for (v, op, exp) in [
+            ("b", CmpOp::Eq, true),
+            ("a", CmpOp::Eq, false),
+            ("a", CmpOp::Ne, true),
+            ("b", CmpOp::Ne, false),
+            ("a", CmpOp::Lt, true),
+            ("b", CmpOp::Lt, false),
+            ("c", CmpOp::Lt, false),
+            ("a", CmpOp::Le, true),
+            ("b", CmpOp::Le, true),
+            ("c", CmpOp::Le, false),
+            ("c", CmpOp::Gt, true),
+            ("b", CmpOp::Gt, false),
+            ("a", CmpOp::Gt, false),
+            ("c", CmpOp::Ge, true),
+            ("b", CmpOp::Ge, true),
+            ("a", CmpOp::Ge, false),
+        ] {
+            assert_eq!(eval_cmp_fast(FastScalar::Str(v), op, &sb), Some(exp));
+        }
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Bool(true), CmpOp::Eq, &CmpLiteral::Bool(true)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Bool(true), CmpOp::Ne, &CmpLiteral::Bool(false)),
+            Some(true)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Bool(true), CmpOp::Lt, &CmpLiteral::Bool(false)),
+            None
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Number(1.0), CmpOp::Eq, &sb),
+            Some(false)
+        );
+        assert_eq!(
+            eval_cmp_fast(FastScalar::Number(1.0), CmpOp::Ne, &sb),
+            Some(true)
+        );
+        assert_eq!(eval_cmp_fast(FastScalar::Number(1.0), CmpOp::Lt, &sb), None);
+
+        // extract_nested_scalar & scan_two_fields_in_object
+        let path_ab = vec!["a".to_string(), "b".to_string()];
+        assert!(matches!(
+            extract_nested_scalar(r#"{"x":1,"a":{"y":2,"b":9}}"#, 0, &path_ab, 1).unwrap(),
+            Some((FastScalar::Number(n), _)) if (n - 9.0).abs() < f64::EPSILON
+        ));
+        assert!(extract_nested_scalar("[1,2]", 0, &path_ab, 1)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            extract_nested_scalar("123", 0, &path_ab, 1).unwrap(),
+            Some((FastScalar::Missing, 3))
+        ));
+        assert!(matches!(
+            extract_nested_scalar("{}", 0, &path_ab, 1).unwrap(),
+            Some((FastScalar::Missing, 2))
+        ));
+        assert!(extract_nested_scalar(r#"{"a":1"b":2}"#, 0, &path_ab, 1).is_err());
+        assert!(extract_nested_scalar(r#"{1:2}"#, 0, &path_ab, 1).is_err());
+        assert!(extract_nested_scalar(r#"{"a" 1}"#, 0, &path_ab, 1).is_err());
+
+        // same_head matching vs differing tails in scan_two_fields_in_object
+        let t1 = vec!["x".to_string()];
+        let t2 = vec!["y".to_string()];
+        assert!(scan_two_fields_in_object(
+            r#"{"a":{"x":1,"y":2}}"#,
+            0,
+            2,
+            b"a",
+            &t1,
+            Some((b"a", &t2)),
+        )
+        .unwrap()
+        .is_none());
+        assert!(matches!(
+            scan_two_fields_in_object(r#"{"a":{"x":7}}"#, 0, 2, b"a", &t1, Some((b"a", &t1)))
+                .unwrap(),
+            Some((FastScalar::Number(a), FastScalar::Number(b), _))
+                if (a - 7.0).abs() < f64::EPSILON && (b - 7.0).abs() < f64::EPSILON
+        ));
+
+        // scan_canonical_json_str
+        assert_eq!(
+            scan_canonical_json_str(r#""hello\n\"world\"""#, 0).unwrap(),
+            Some((br#"hello\n\"world\""#.as_slice(), 18))
+        );
+        assert_eq!(scan_canonical_json_str(r#""a\/b""#, 0).unwrap(), None);
+        assert_eq!(scan_canonical_json_str(r#""\u0041""#, 0).unwrap(), None);
+        assert!(scan_canonical_json_str(r#""\x""#, 0).is_err());
+        assert!(scan_canonical_json_str("\"a\x01b\"", 0).is_err());
+        assert!(scan_canonical_json_str("\"unterminated", 0).is_err());
+    }
+
+    #[test]
+    fn streaming_exact_depth_limits_and_fused_edge_cases() {
         let wrap_arr = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
-        let max_depth = super::super::value::json::MAX_JSON_DEPTH;
 
         // 1. Prefix skipped sibling depth (depth = 0 -> skip_value_bytes at depth + 1 = 1).
         let plan_filter = StreamPlan::from_ast(
@@ -2613,26 +4401,242 @@ mod tests {
                 .ast(),
         )
         .unwrap();
-        let ok_pref = format!(r#"{{"skip":{},"batches":[]}}"#, wrap_arr(max_depth - 1));
-        let bad_pref = format!(r#"{{"skip":{},"batches":[]}}"#, wrap_arr(max_depth));
+        let ok_pref = format!(
+            r#"{{"skip":{},"batches":[]}}"#,
+            wrap_arr(MAX_JSON_DEPTH - 1)
+        );
+        let bad_pref = format!(r#"{{"skip":{},"batches":[]}}"#, wrap_arr(MAX_JSON_DEPTH));
         assert!(find_stream_array_prefix(&ok_pref, &plan_filter.array_path)
             .unwrap()
             .is_some());
         assert!(find_stream_array_prefix(&bad_pref, &plan_filter.array_path).is_err());
 
         // 2. Suffix skipped sibling depth (depth = 1, plus 2-level path depth = len - depth_rev).
-        let ok_suf = format!(r#","skip":{}}}"#, wrap_arr(max_depth - 1));
-        let bad_suf = format!(r#","skip":{}}}"#, wrap_arr(max_depth));
+        let ok_suf = format!(r#","skip":{}}}"#, wrap_arr(MAX_JSON_DEPTH - 1));
+        let bad_suf = format!(r#","skip":{}}}"#, wrap_arr(MAX_JSON_DEPTH));
         assert!(validate_stream_suffix(&ok_suf, 0, &plan_filter.array_path).unwrap());
         assert!(validate_stream_suffix(&bad_suf, 0, &plan_filter.array_path).is_err());
         let two_level = vec!["a".to_string(), "b".to_string()];
-        let ok_two_suf = format!(r#"}},"skip":{}}}"#, wrap_arr(max_depth - 1));
-        let bad_two_suf = format!(r#"}},"skip":{}}}"#, wrap_arr(max_depth));
+        let ok_two_suf = format!(r#"}},"skip":{}}}"#, wrap_arr(MAX_JSON_DEPTH - 1));
+        let bad_two_suf = format!(r#"}},"skip":{}}}"#, wrap_arr(MAX_JSON_DEPTH));
         assert!(validate_stream_suffix(&ok_two_suf, 0, &two_level).unwrap());
         assert!(validate_stream_suffix(&bad_two_suf, 0, &two_level).is_err());
 
-        // 3. absorb_general_value & reduce_scalar_outputs edges.
+        // 3. visit_element_items skipped sibling depth (depth = 2 -> skip at depth + 1 = 3).
+        let ok_batch = format!(r#"{{"skip":{},"events":[]}}"#, wrap_arr(MAX_JSON_DEPTH - 3));
+        let bad_batch = format!(r#"{{"skip":{},"events":[]}}"#, wrap_arr(MAX_JSON_DEPTH - 2));
         let mut out = ChunkOutput::default();
+        plan_filter.eval_chunk(&ok_batch, false, false, &mut out);
+        assert!(out.error.is_none());
+        out.clear();
+        plan_filter.eval_chunk(&bad_batch, false, false, &mut out);
+        assert!(out.error.is_some());
+
+        // 4. visit_element_items depth + 1 >= MAX_JSON_DEPTH boundary and item_depth == depth + 2.
+        assert!(visit_element_items(
+            r#"{"events":[]}"#,
+            0,
+            Some("events"),
+            MAX_JSON_DEPTH - 1,
+            |_, _, _| { Ok(ScanStatus::Ok(0)) }
+        )
+        .is_err());
+        let mut seen_item_depth = 0usize;
+        assert!(matches!(
+            visit_element_items(r#"{"events":[{}]}"#, 0, Some("events"), 3, |_, p, d| {
+                seen_item_depth = d;
+                Ok(ScanStatus::Ok(p + 2))
+            })
+            .unwrap(),
+            ScanStatus::Ok(_)
+        ));
+        assert_eq!(seen_item_depth, 5);
+
+        // 5. extract_nested_scalar & scan_two_fields_in_object exact MAX_JSON_DEPTH boundaries
+        // (same_head, f1, f2, skipped sibling with and without f2).
+        let deep_ok = wrap_arr(MAX_JSON_DEPTH - 3);
+        let deep_bad = wrap_arr(MAX_JSON_DEPTH - 2);
+        let path_a = vec!["a".to_string()];
+        assert!(extract_nested_scalar(&format!(r#"{{"a":{deep_ok}}}"#), 0, &path_a, 2).is_ok());
+        assert!(extract_nested_scalar(&format!(r#"{{"a":{deep_bad}}}"#), 0, &path_a, 2).is_err());
+        assert!(
+            extract_nested_scalar(&format!(r#"{{"skip":{deep_ok},"a":1}}"#), 0, &path_a, 2).is_ok()
+        );
+        assert!(
+            extract_nested_scalar(&format!(r#"{{"skip":{deep_bad},"a":1}}"#), 0, &path_a, 2)
+                .is_err()
+        );
+        assert!(extract_nested_scalar("{}", 0, &path_a, MAX_JSON_DEPTH).is_err());
+
+        for (doc_ok, doc_bad, f2) in [
+            (
+                format!(r#"{{"a":{deep_ok}}}"#),
+                format!(r#"{{"a":{deep_bad}}}"#),
+                Some((b"a".as_slice(), &[][..])),
+            ),
+            (
+                format!(r#"{{"a":{deep_ok}}}"#),
+                format!(r#"{{"a":{deep_bad}}}"#),
+                Some((b"b".as_slice(), &[][..])),
+            ),
+            (
+                format!(r#"{{"b":{deep_ok}}}"#),
+                format!(r#"{{"b":{deep_bad}}}"#),
+                Some((b"b".as_slice(), &[][..])),
+            ),
+            (
+                format!(r#"{{"skip":{deep_ok}}}"#),
+                format!(r#"{{"skip":{deep_bad}}}"#),
+                Some((b"b".as_slice(), &[][..])),
+            ),
+            (
+                format!(r#"{{"skip":{deep_ok}}}"#),
+                format!(r#"{{"skip":{deep_bad}}}"#),
+                None,
+            ),
+        ] {
+            assert!(
+                scan_two_fields_in_object(&doc_ok, 0, 2, b"a", &[], f2).is_ok(),
+                "expected ok for {doc_ok}"
+            );
+            assert!(
+                scan_two_fields_in_object(&doc_bad, 0, 2, b"a", &[], f2).is_err(),
+                "expected err for {doc_bad}"
+            );
+        }
+
+        // 6. extract_nested_canonical_str & eval_chunk_fused_concat exact depth boundaries
+        // (item starts at depth 4 inside root `{`, `batches` `[`, batch `{`, `events` `[`).
+        let plan_concat = StreamPlan::from_ast(
+            Expression::parse(r#"batches.events.(service & ":" & detail.message)"#)
+                .unwrap()
+                .ast(),
+        )
+        .unwrap();
+        let concat_ok_skip = format!(
+            r#"{{"events":[{{"skip":{},"service":"s","detail":{{"skip":{},"message":"m"}}}}]}}"#,
+            wrap_arr(MAX_JSON_DEPTH - 5),
+            wrap_arr(MAX_JSON_DEPTH - 6),
+        );
+        let concat_bad_outer = format!(
+            r#"{{"events":[{{"skip":{},"service":"s","detail":{{"message":"m"}}}}]}}"#,
+            wrap_arr(MAX_JSON_DEPTH - 4),
+        );
+        let concat_bad_inner = format!(
+            r#"{{"events":[{{"service":"s","detail":{{"skip":{},"message":"m"}}}}]}}"#,
+            wrap_arr(MAX_JSON_DEPTH - 5),
+        );
+        let concat_bad_deep_val = format!(
+            r#"{{"events":[{{"service":"s","detail":{{"message":{}}}}}]}}"#,
+            wrap_arr(MAX_JSON_DEPTH - 5),
+        );
+        out.clear();
+        plan_concat.eval_chunk(&concat_ok_skip, false, false, &mut out);
+        assert!(out.error.is_none() && !out.fallback);
+        for bad in [&concat_bad_outer, &concat_bad_inner, &concat_bad_deep_val] {
+            out.clear();
+            plan_concat.eval_chunk(bad, false, false, &mut out);
+            assert!(out.error.is_some(), "expected depth err on {bad}");
+        }
+        // Direct extract_nested_canonical_str depth check at tail vs sibling.
+        let mut ds = String::new();
+        let mut ob = Vec::new();
+        let m_path = vec!["m".to_string()];
+        assert!(extract_nested_canonical_str(
+            &format!(r#"{{"m":{}}}"#, wrap_arr(MAX_JSON_DEPTH - 4)),
+            0,
+            &m_path,
+            3,
+            &mut ds,
+            &mut ob
+        )
+        .unwrap()
+        .is_none());
+        assert!(extract_nested_canonical_str(
+            &format!(r#"{{"s":{},"m":"x"}}"#, wrap_arr(MAX_JSON_DEPTH - 4)),
+            0,
+            &m_path,
+            3,
+            &mut ds,
+            &mut ob
+        )
+        .is_ok());
+        assert!(extract_nested_canonical_str(
+            &format!(r#"{{"s":{},"m":"x"}}"#, wrap_arr(MAX_JSON_DEPTH - 3)),
+            0,
+            &m_path,
+            3,
+            &mut ds,
+            &mut ob
+        )
+        .is_err());
+        let two_path = vec!["a".to_string(), "b".to_string()];
+        assert!(extract_nested_canonical_str(
+            r#"{"a":{"b":"ok"}}"#,
+            0,
+            &two_path,
+            MAX_JSON_DEPTH - 2,
+            &mut ds,
+            &mut ob
+        )
+        .is_ok());
+        assert!(extract_nested_canonical_str(
+            r#"{"a":{"b":"too_deep"}}"#,
+            0,
+            &two_path,
+            MAX_JSON_DEPTH - 1,
+            &mut ds,
+            &mut ob
+        )
+        .is_err());
+
+        // 7. Fused filter: $count with value_field ignores missing values; $count without value_field counts them.
+        let plan_cnt_val = StreamPlan::from_ast(
+            Expression::parse("$count(batches.events[status = 500].v)")
+                .unwrap()
+                .ast(),
+        )
+        .unwrap();
+        let plan_cnt_noval = StreamPlan::from_ast(
+            Expression::parse("$count(batches.events[status = 500])")
+                .unwrap()
+                .ast(),
+        )
+        .unwrap();
+        let chunk_missing_v = r#"{"events":[{"status":500},{"status":500,"v":10}]}"#;
+        out.clear();
+        plan_cnt_val.eval_chunk(chunk_missing_v, false, false, &mut out);
+        assert_eq!(out.count, 1);
+        out.clear();
+        plan_cnt_noval.eval_chunk(chunk_missing_v, false, false, &mut out);
+        assert_eq!(out.count, 2);
+
+        // 8. Fused top1: ties keep first element in both desc & asc; missing keys & empty events handled.
+        let plan_top1_desc = StreamPlan::from_ast(
+            Expression::parse("$sum(batches.((events^(>k))[0].v))")
+                .unwrap()
+                .ast(),
+        )
+        .unwrap();
+        let plan_top1_asc = StreamPlan::from_ast(
+            Expression::parse("$sum(batches.((events^(<k))[0].v))")
+                .unwrap()
+                .ast(),
+        )
+        .unwrap();
+        let top1_chunk = r#"{"events":[{"k":5,"v":10},{"k":5,"v":99}]},{"events":[{"v":1},{"k":2,"v":20},{"v":99}]},{"events":[]},{"events":[{"k":1}]}"#;
+        out.clear();
+        plan_top1_desc.eval_chunk(top1_chunk, false, false, &mut out);
+        assert!(!out.fallback && out.error.is_none());
+        assert_eq!(out.sum, 30.0);
+        assert_eq!(out.count, 2);
+        out.clear();
+        plan_top1_asc.eval_chunk(top1_chunk, false, false, &mut out);
+        assert!(!out.fallback && out.error.is_none());
+        assert_eq!(out.sum, 30.0);
+        assert_eq!(out.count, 2);
+
+        // 9. absorb_general_value & reduce_scalar_outputs edges.
         let arena = Arena::new();
         let num5 = Value::number(&arena, 5.0);
         let str_v = Value::string(&arena, "hi");
@@ -2656,6 +4660,7 @@ mod tests {
             &StreamReducer::Agg(ScalarAgg::Sum),
             0,
             false,
+            false,
             &mut out
         )
         .unwrap());
@@ -2668,6 +4673,7 @@ mod tests {
             &StreamReducer::Agg(ScalarAgg::Count),
             0,
             false,
+            false,
             &mut out
         )
         .unwrap());
@@ -2675,6 +4681,7 @@ mod tests {
             cons_arr,
             &StreamReducer::Agg(ScalarAgg::Count),
             0,
+            false,
             false,
             &mut out
         )
@@ -2684,21 +4691,29 @@ mod tests {
             &StreamReducer::Agg(ScalarAgg::Count),
             0,
             false,
+            false,
             &mut out
         )
         .unwrap());
         assert_eq!(out.count, 4);
         assert!(matches!(
-            absorb_general_value(str_v, &StreamReducer::Agg(ScalarAgg::Sum), 7, false, &mut out),
+            absorb_general_value(
+                str_v,
+                &StreamReducer::Agg(ScalarAgg::Sum),
+                7,
+                false,
+                false,
+                &mut out
+            ),
             Err(Error::T0412ArgumentMustBeArrayOfType(7, 1, ref name, ref ty))
                 if name == "sum" && ty == "number"
         ));
 
         out.clear();
         let seq_red = StreamReducer::Sequence { keep_array: false };
-        assert!(absorb_general_value(plain_arr, &seq_red, 0, false, &mut out).unwrap());
-        assert!(absorb_general_value(cons_arr, &seq_red, 0, false, &mut out).unwrap());
-        assert!(absorb_general_value(seq_arr, &seq_red, 0, false, &mut out).unwrap());
+        assert!(absorb_general_value(plain_arr, &seq_red, 0, false, false, &mut out).unwrap());
+        assert!(absorb_general_value(cons_arr, &seq_red, 0, false, false, &mut out).unwrap());
+        assert!(absorb_general_value(seq_arr, &seq_red, 0, false, false, &mut out).unwrap());
         assert_eq!(out.seq_count, 5);
         assert_eq!(
             std::str::from_utf8(&out.seq_bytes).unwrap(),
@@ -2944,6 +4959,7 @@ mod tests {
                 .eval_all_chunks_with_config(
                     &medium_doc,
                     false,
+                    false,
                     medium_doc.len(),
                     medium_doc.len() + 1,
                     1,
@@ -2951,12 +4967,13 @@ mod tests {
                 .unwrap()
                 .expect("1-worker eval_all_chunks");
             assert_eq!(outputs_1.len(), 1);
-            let combined_1 = plan.combine_outputs(&outputs_1).unwrap();
+            let combined_1 = plan.combine_outputs(&outputs_1, false).unwrap();
             assert!(matches!(combined_1, DirectResult::Evaluated(ref s) if *s == expected));
 
             let outputs_min = plan
                 .eval_all_chunks_with_config(
                     &medium_doc,
+                    false,
                     false,
                     medium_doc.len(),
                     medium_doc.len() + 1,
@@ -2967,12 +4984,12 @@ mod tests {
             assert_eq!(outputs_min.len(), 1);
 
             let outputs_p = plan
-                .eval_all_chunks_with_config(&medium_doc, false, medium_doc.len(), 64, 2)
+                .eval_all_chunks_with_config(&medium_doc, false, false, medium_doc.len(), 64, 2)
                 .unwrap()
                 .expect("parallel eval_all_chunks");
             #[cfg(not(target_arch = "wasm32"))]
             assert!(outputs_p.len() >= 2);
-            let combined_p = plan.combine_outputs(&outputs_p).unwrap();
+            let combined_p = plan.combine_outputs(&outputs_p, false).unwrap();
             assert!(matches!(combined_p, DirectResult::Evaluated(ref s) if *s == expected));
 
             // Pretty support check.
@@ -3094,14 +5111,7 @@ mod tests {
         ));
         assert!(matches!(
             concat_plan.evaluate_json(&one_doc, true).unwrap(),
-            DirectResult::Fallback
-        ));
-        let sum_one_plan =
-            StreamPlan::from_ast(Expression::parse("$count(batches.events)").unwrap().ast())
-                .unwrap();
-        assert!(matches!(
-            sum_one_plan.evaluate_json(&one_doc, true).unwrap(),
-            DirectResult::Evaluated(Some(ref s)) if s == "1"
+            DirectResult::Evaluated(Some(ref s)) if s == r#""s:m""#
         ));
         let gen_seq_plan = StreamPlan::from_ast(
             Expression::parse(r#"batches.events.{"s": service}"#)
@@ -3208,11 +5218,11 @@ mod tests {
             "x".repeat(STREAM_MIN_BYTES)
         );
         assert!(sum_plan
-            .eval_all_chunks(&dup_empty, false)
+            .eval_all_chunks(&dup_empty, false, false)
             .unwrap()
             .is_none());
         assert!(sum_plan
-            .eval_all_chunks(&dup_nonempty, false)
+            .eval_all_chunks(&dup_nonempty, false, false)
             .unwrap()
             .is_none());
         assert!(sum_plan
@@ -3735,13 +5745,13 @@ mod tests {
         let cons_one = Value::array_from(&arena, bumpalo::vec![in &arena; one_v], ArrayFlags::CONS);
         let range_v = Value::range(&arena, 1, 3);
         let mut r_out = ChunkOutput::default();
-        assert!(absorb_general_value(seq_one, &seq_red, 0, false, &mut r_out).unwrap());
+        assert!(absorb_general_value(seq_one, &seq_red, 0, false, false, &mut r_out).unwrap());
         assert!(!r_out.single_preserve_array);
         r_out.clear();
-        assert!(absorb_general_value(cons_one, &seq_red, 0, false, &mut r_out).unwrap());
+        assert!(absorb_general_value(cons_one, &seq_red, 0, false, false, &mut r_out).unwrap());
         assert!(!r_out.single_preserve_array);
         r_out.clear();
-        assert!(absorb_general_value(range_v, &seq_red, 0, false, &mut r_out).unwrap());
+        assert!(absorb_general_value(range_v, &seq_red, 0, false, false, &mut r_out).unwrap());
         assert!(r_out.single_preserve_array);
         assert_eq!(r_out.seq_count, 3);
         assert_eq!(std::str::from_utf8(&r_out.seq_bytes).unwrap(), "1,2,3");
@@ -3751,10 +5761,250 @@ mod tests {
             &StreamReducer::Agg(ScalarAgg::Sum),
             0,
             false,
+            false,
             &mut r_out
         )
         .unwrap());
         assert_eq!(r_out.sum, 6.0);
         assert_eq!(r_out.count, 3);
+    }
+
+    #[test]
+    fn review_regressions_pr360() {
+        let pad_split = |first: &str, rest: &str| -> String {
+            let p1 = " ".repeat(140_200);
+            let p2 = " ".repeat(139_800);
+            format!(r#"{{"a":[{p1}{first},{p2}{rest}]}}"#)
+        };
+
+        // 1. Fused scanners retry unsupported rows on the same chunk via general evaluator
+        // (never leaving a partially-flushed reader broken or reporting unexpected EOF).
+        let concat_mixed = r#"{"a":[{"b":"x"},{"b":"y"},{"b":2},{"b":3}]}"#.to_string();
+        let concat_mixed_padded = format!(
+            r#"{{"a":[{{"b":"x"}},{{"b":"y"}},{}{{"b":2}},{{"b":3}}]}}"#,
+            " ".repeat(270_000)
+        );
+        assert_full_parity(r#"a.(b & "!")"#, &concat_mixed_padded);
+        // Also force slab flush BEFORE the non-string chunk in both compact & pretty modes.
+        let concat_plan =
+            StreamPlan::from_ast(Expression::parse(r#"a.(b & "!")"#).unwrap().ast()).unwrap();
+        assert!(matches!(
+            concat_plan.fused,
+            Some(FusedOp::ConcatProject { .. })
+        ));
+        for pretty in [false, true] {
+            for workers in [4, 1] {
+                let mut out = Vec::new();
+                let mut buf = Vec::new();
+                let wrote = concat_plan
+                    .evaluate_reader_with_config(
+                        Cursor::new(concat_mixed.as_bytes()),
+                        &mut out,
+                        pretty,
+                        &mut buf,
+                        28,
+                        16,
+                        0,
+                        workers,
+                    )
+                    .unwrap()
+                    .expect("streamed concat retry");
+                assert!(wrote);
+                let expected = if pretty {
+                    "[\n  \"x!\",\n  \"y!\",\n  \"2!\",\n  \"3!\"\n]"
+                } else {
+                    r#"["x!","y!","2!","3!"]"#
+                };
+                assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
+            }
+        }
+
+        // Fused filter with escaped string value (`"\u0078"` == `"x"`).
+        let escaped_filter_doc = pad_split(
+            r#"{"b":[{"k":"x","v":10}]}"#,
+            r#"{"b":[{"k":"\u0078","v":20}]}"#,
+        );
+        assert_full_parity(r#"$sum(a.b[k = "x"].v)"#, &escaped_filter_doc);
+        assert_eq!(
+            Expression::parse(r#"$sum(a.b[k = "x"].v)"#)
+                .unwrap()
+                .evaluate_json(&escaped_filter_doc)
+                .unwrap(),
+            Some("30".to_string())
+        );
+
+        // Fused top-1 sort with string keys (both in-memory and multi-slab reader).
+        let str_top1_doc = pad_split(
+            r#"{"b":[{"k":"b","v":10},{"k":"a","v":20}]}"#,
+            r#"{"b":[{"k":"z","v":5},{"k":"m","v":7}]}"#,
+        );
+        assert_full_parity("$sum(a.((b^(>k))[0].v))", &str_top1_doc);
+        assert_eq!(
+            Expression::parse("$sum(a.((b^(>k))[0].v))")
+                .unwrap()
+                .evaluate_json(&str_top1_doc)
+                .unwrap(),
+            Some("15".to_string())
+        );
+
+        // 2. Preserve T2010 comparison errors for null and missing fields with invalid literals.
+        let null_cmp_doc = pad_split(r#"{"b":[{"k":null}]}"#, "{}");
+        assert_full_parity("$count(a.b[k > 1])", &null_cmp_doc);
+        let null_err = Expression::parse("$count(a.b[k > 1])")
+            .unwrap()
+            .evaluate_json(&null_cmp_doc)
+            .unwrap_err();
+        assert_eq!(null_err.code(), "T2010");
+
+        let missing_cmp_doc = pad_split(r#"{"b":[{}]}"#, "{}");
+        assert_full_parity("$count(a.b[k > true])", &missing_cmp_doc);
+        assert_full_parity("$count(a.b[true < k])", &missing_cmp_doc);
+        assert_full_parity("$count(a.b[k < null])", &missing_cmp_doc);
+        assert_eq!(
+            Expression::parse("$count(a.b[k > true])")
+                .unwrap()
+                .evaluate_json(&missing_cmp_doc)
+                .unwrap_err()
+                .code(),
+            "T2010"
+        );
+        assert_eq!(
+            Expression::parse("$count(a.b[true < k])")
+                .unwrap()
+                .evaluate_json(&missing_cmp_doc)
+                .unwrap_err()
+                .code(),
+            "T2010"
+        );
+        // Valid equality with bool/null literals remains fused.
+        assert!(matches!(
+            StreamPlan::from_ast(Expression::parse("$count(a.b[k = true])").unwrap().ast())
+                .unwrap()
+                .fused,
+            Some(FusedOp::FilterAgg { .. })
+        ));
+        assert!(matches!(
+            StreamPlan::from_ast(Expression::parse("$count(a.b[k != null])").unwrap().ast())
+                .unwrap()
+                .fused,
+            Some(FusedOp::FilterAgg { .. })
+        ));
+
+        // 3. Exact nesting depth across all three fused scanners (123 nested arrays = depth 128 ok;
+        // 124 nested arrays = depth 129 err inside root `{` -> `a` `[` -> batch `{` -> `b` `[` -> item `{`).
+        let wrap1 = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        let depth_123 = pad_split(
+            &format!(r#"{{"b":[{{"k":2,"v":2,"s":"ok","x":{}}}]}}"#, wrap1(123)),
+            "{}",
+        );
+        let depth_124 = pad_split(
+            &format!(r#"{{"b":[{{"k":2,"v":2,"s":"ok","x":{}}}]}}"#, wrap1(124)),
+            "{}",
+        );
+        for expr_src in [
+            "$count(a.b[k > 1])",
+            "$sum(a.((b^(>k))[0].v))",
+            r#"a.b.(s & "!")"#,
+        ] {
+            let expr = Expression::parse(expr_src).unwrap();
+            assert!(StreamPlan::from_ast(expr.ast()).unwrap().fused.is_some());
+            assert_full_parity(expr_src, &depth_123);
+            assert_full_parity(expr_src, &depth_124);
+            assert!(
+                expr.evaluate_json(&depth_123).is_ok(),
+                "expected depth 128 ok for `{expr_src}`"
+            );
+            assert!(
+                expr.evaluate_json(&depth_124).is_err(),
+                "expected depth 129 err for `{expr_src}`"
+            );
+        }
+        // Flat concat (`inner_array: None`): 125 nested arrays ok (depth 128), 126 err (depth 129).
+        let flat_125 = pad_split(&format!(r#"{{"s":"ok","x":{}}}"#, wrap1(125)), "{}");
+        let flat_126 = pad_split(&format!(r#"{{"s":"ok","x":{}}}"#, wrap1(126)), "{}");
+        assert_full_parity(r#"a.(s & "!")"#, &flat_125);
+        assert_full_parity(r#"a.(s & "!")"#, &flat_126);
+        assert!(Expression::parse(r#"a.(s & "!")"#)
+            .unwrap()
+            .evaluate_json(&flat_125)
+            .is_ok());
+        assert!(Expression::parse(r#"a.(s & "!")"#)
+            .unwrap()
+            .evaluate_json(&flat_126)
+            .is_err());
+
+        // Direct fused chunk calls asserting `!out.fallback` so fused fast paths are proved to
+        // actually execute (not silently delegating to the per-chunk general retry).
+        let mut direct_out = ChunkOutput::default();
+        eval_chunk_fused_filter(
+            r#"{"events":[{"status":500},{"status":500,"v":10}]}"#,
+            Some("events"),
+            &["status".to_string()],
+            CmpOp::Eq,
+            &CmpLiteral::Number(500.0),
+            Some(&["v".to_string()]),
+            ScalarAgg::Sum,
+            2,
+            &mut direct_out,
+        )
+        .unwrap();
+        assert!(!direct_out.fallback);
+        assert_eq!(direct_out.sum, 10.0);
+        assert_eq!(direct_out.count, 1);
+
+        direct_out.clear();
+        eval_chunk_fused_top1(
+            r#"{"events":[{"k":5,"v":10},{"v":99}]},{"events":[{"k":1}]}"#,
+            Some("events"),
+            &["k".to_string()],
+            true,
+            &["v".to_string()],
+            ScalarAgg::Sum,
+            2,
+            &mut direct_out,
+        )
+        .unwrap();
+        assert!(!direct_out.fallback);
+        assert_eq!(direct_out.sum, 10.0);
+        assert_eq!(direct_out.count, 1);
+
+        let distinct_parts = vec![
+            ConcatPart::Field(vec!["a".to_string()]),
+            ConcatPart::Literal(b":".to_vec()),
+            ConcatPart::Field(vec!["b".to_string()]),
+        ];
+        direct_out.clear();
+        eval_chunk_fused_concat(
+            r#"{"a":"x","b":"y"},{"a":"p","b":"q"}"#,
+            None,
+            &distinct_parts,
+            2,
+            false,
+            &mut direct_out,
+        )
+        .unwrap();
+        assert!(!direct_out.fallback);
+        assert_eq!(direct_out.seq_count, 2);
+        assert_eq!(direct_out.non_undef_rows, 2);
+        assert_eq!(
+            std::str::from_utf8(&direct_out.seq_bytes).unwrap(),
+            r#""x:y","p:q""#
+        );
+
+        let shared_head_parts = vec![
+            ConcatPart::Field(vec!["d".to_string(), "a".to_string()]),
+            ConcatPart::Field(vec!["d".to_string(), "b".to_string()]),
+        ];
+        direct_out.clear();
+        eval_chunk_fused_concat(
+            r#"{"d":{"a":"x","b":"y"}}"#,
+            None,
+            &shared_head_parts,
+            2,
+            false,
+            &mut direct_out,
+        )
+        .unwrap();
+        assert!(direct_out.fallback);
     }
 }
