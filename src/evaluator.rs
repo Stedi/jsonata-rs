@@ -1,6 +1,7 @@
 pub mod frame;
 pub mod functions;
 pub(crate) mod projection;
+pub(crate) mod stream;
 pub mod value;
 
 use frame::Frame;

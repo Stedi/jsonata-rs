@@ -11,7 +11,7 @@ use crate::evaluator::projection::FieldMask;
 use crate::parser::ast::{Ast, AstKind, BinaryOp};
 use crate::{Error, Result};
 
-const MAX_JSON_DEPTH: usize = 128;
+pub(crate) const MAX_JSON_DEPTH: usize = 128;
 const DEDUP_HASH_THRESHOLD: usize = 12;
 const KEY_SLOT_COUNT: usize = 1024;
 const KEY_SLOT_MASK: usize = KEY_SLOT_COUNT - 1;
@@ -229,6 +229,66 @@ fn decode_escape_str(after_slash: &str) -> Result<(char, &str)> {
     }
 }
 
+#[cold]
+fn decode_escaped_str_into<'src>(
+    after_open: &'src str,
+    first_special: usize,
+    out: &mut String,
+) -> Result<&'src str> {
+    let Some((prefix, mut tail)) = after_open.split_at_checked(first_special) else {
+        return Err(Error::InvalidJson("unterminated string".to_string()));
+    };
+    if tail.is_empty() {
+        return Err(Error::InvalidJson("unterminated string".to_string()));
+    }
+    if !tail.starts_with('\\') {
+        return Err(Error::InvalidJson(
+            "unescaped control character in string".to_string(),
+        ));
+    }
+
+    out.clear();
+    out.push_str(prefix);
+
+    while let Some(after_slash) = tail.strip_prefix('\\') {
+        let (ch, rest) = decode_escape_str(after_slash)?;
+        out.push(ch);
+
+        let next = scan_string_special(rest.as_bytes());
+        let Some((chunk, after_chunk)) = rest.split_at_checked(next) else {
+            return Err(Error::InvalidJson("unterminated string".to_string()));
+        };
+        out.push_str(chunk);
+        match after_chunk.as_bytes().first() {
+            Some(b'"') => {
+                return Ok(after_chunk.strip_prefix('"').unwrap_or(""));
+            }
+            Some(b'\\') => {
+                tail = after_chunk;
+            }
+            Some(_) => {
+                return Err(Error::InvalidJson(
+                    "unescaped control character in string".to_string(),
+                ));
+            }
+            None => {
+                return Err(Error::InvalidJson("unterminated string".to_string()));
+            }
+        }
+    }
+    Err(Error::InvalidJson("unterminated string".to_string()))
+}
+
+pub(crate) fn scan_string_decoded(input: &str, start: usize) -> Result<(String, usize)> {
+    let Some(after_open) = input.get(start..).and_then(|s| s.strip_prefix('"')) else {
+        return Err(Error::InvalidJson("expected string".to_string()));
+    };
+    let pos = scan_string_special(after_open.as_bytes());
+    let mut decoded = String::new();
+    let rest = decode_escaped_str_into(after_open, pos, &mut decoded)?;
+    Ok((decoded, input.len() - rest.len()))
+}
+
 fn scan_number_for_skip(input: &str) -> Result<(&str, bool)> {
     let mut tail = input.as_bytes();
 
@@ -321,7 +381,7 @@ fn scan_number_for_skip(input: &str) -> Result<(&str, bool)> {
 }
 
 #[inline]
-fn skip_ws_bytes(bytes: &[u8], pos: usize) -> usize {
+pub(crate) fn skip_ws_bytes(bytes: &[u8], pos: usize) -> usize {
     if bytes.get(pos).is_none_or(|&b| b > b' ') {
         return pos;
     }
@@ -482,7 +542,7 @@ fn parse_number_bytes(input: &str, start: usize) -> Result<(f64, usize)> {
 }
 
 #[inline]
-fn skip_value_bytes(input: &str, start: usize, base_depth: usize) -> Result<usize> {
+pub(crate) fn skip_value_bytes(input: &str, start: usize, base_depth: usize) -> Result<usize> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         skip_value_bytes_inner(input, start, base_depth, PARALLEL_ARRAY_MIN_BYTES)
@@ -1086,7 +1146,7 @@ pub(super) fn extract_block_masks_with_comma(block: &[u8; 64]) -> BlockMasksWith
 /// - state 2: inside string, immediately after `\`
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ChunkSummary {
+pub(crate) struct ChunkSummary {
     pub(crate) exit_state: [u8; 3],
     pub(crate) depth_delta: [i64; 3],
     pub(crate) min_depth: [i64; 3],
@@ -1129,7 +1189,7 @@ fn all_lanes_unescaped(state: [u8; 3]) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn scan_chunk_summary(chunk: &[u8]) -> ChunkSummary {
+pub(crate) fn scan_chunk_summary(chunk: &[u8]) -> ChunkSummary {
     let mut state = [0u8, 1, 2];
     let mut depth = [0i64; 3];
     let mut min_depth = [0i64; 3];
@@ -1223,20 +1283,25 @@ pub(super) fn scan_chunk_summary(chunk: &[u8]) -> ChunkSummary {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ChunkSplit {
+pub(crate) struct ChunkSplit {
     pub(crate) first_comma: Option<usize>,
     pub(crate) array_close: Option<(usize, u8)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot inner byte stepper takes mutable scanner state directly"
+)]
 pub(super) fn step_split_byte(
     b: u8,
     byte_pos: usize,
     find_close: bool,
+    keep_last_comma: bool,
     state: &mut u8,
     depth: &mut i64,
-    first_comma: &mut Option<usize>,
+    comma: &mut Option<usize>,
     array_close: &mut Option<(usize, u8)>,
 ) -> bool {
     match *state {
@@ -1250,10 +1315,14 @@ pub(super) fn step_split_byte(
                 }
                 *depth -= 1;
             }
-            b',' if *depth == 0 && first_comma.is_none() => {
-                *first_comma = Some(byte_pos);
-                if !find_close {
-                    return true;
+            b',' if *depth == 0 => {
+                if keep_last_comma {
+                    *comma = Some(byte_pos);
+                } else if comma.is_none() {
+                    *comma = Some(byte_pos);
+                    if !find_close {
+                        return true;
+                    }
                 }
             }
             _ => {}
@@ -1271,13 +1340,14 @@ pub(super) fn step_split_byte(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn find_chunk_split(
+fn find_chunk_split_mode(
     bytes: &[u8],
     chunk_start: usize,
     chunk_end: usize,
     init_state: u8,
     init_depth: i64,
     find_close: bool,
+    keep_last_comma: bool,
 ) -> ChunkSplit {
     let mut state = init_state;
     let mut depth = init_depth;
@@ -1297,7 +1367,7 @@ pub(super) fn find_chunk_split(
             let out_str = if state == 0 { !p } else { p };
             let o = masks.open & out_str;
             let c = masks.close & out_str;
-            let commas = if first_comma.is_none() {
+            let commas = if keep_last_comma || first_comma.is_none() {
                 masks.comma & out_str
             } else {
                 0
@@ -1329,7 +1399,7 @@ pub(super) fn find_chunk_split(
                         };
                     }
                     depth -= 1;
-                } else if depth == 0 && first_comma.is_none() {
+                } else if depth == 0 && (keep_last_comma || first_comma.is_none()) {
                     first_comma = Some(pos + idx);
                     if !find_close {
                         return ChunkSplit {
@@ -1342,15 +1412,7 @@ pub(super) fn find_chunk_split(
             }
             state ^= ((p >> 63) & 1) as u8;
         } else {
-            let all_mask = masks.quote
-                + masks.backslash
-                + masks.open
-                + masks.close
-                + if first_comma.is_none() {
-                    masks.comma
-                } else {
-                    0
-                };
+            let all_mask = masks.quote + masks.backslash + masks.open + masks.close + masks.comma;
             let mut next_i = 0usize;
             for (i, &b) in block.iter().enumerate() {
                 if i < next_i {
@@ -1371,6 +1433,7 @@ pub(super) fn find_chunk_split(
                     b,
                     pos + i,
                     find_close,
+                    keep_last_comma,
                     &mut state,
                     &mut depth,
                     &mut first_comma,
@@ -1392,6 +1455,7 @@ pub(super) fn find_chunk_split(
             b,
             pos,
             find_close,
+            keep_last_comma,
             &mut state,
             &mut depth,
             &mut first_comma,
@@ -1409,6 +1473,46 @@ pub(super) fn find_chunk_split(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn find_chunk_split(
+    bytes: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    init_state: u8,
+    init_depth: i64,
+    find_close: bool,
+) -> ChunkSplit {
+    find_chunk_split_mode(
+        bytes,
+        chunk_start,
+        chunk_end,
+        init_state,
+        init_depth,
+        find_close,
+        false,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn find_last_comma_or_close(
+    bytes: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    init_state: u8,
+    init_depth: i64,
+) -> (Option<usize>, Option<(usize, u8)>) {
+    let split = find_chunk_split_mode(
+        bytes,
+        chunk_start,
+        chunk_end,
+        init_state,
+        init_depth,
+        true,
+        true,
+    );
+    (split.first_comma, split.array_close)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parallel_skip_workers(depth: usize, rem_len: usize, min_bytes: usize) -> Option<usize> {
     if depth > PARALLEL_MAX_DEPTH || rem_len < min_bytes {
         return None;
@@ -1418,9 +1522,9 @@ fn parallel_skip_workers(depth: usize, rem_len: usize, min_bytes: usize) -> Opti
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct ParallelArrayPlan {
-    ranges: Vec<(usize, usize)>,
-    array_end: usize,
+pub(crate) struct ParallelArrayPlan {
+    pub(crate) ranges: Vec<(usize, usize)>,
+    pub(crate) array_end: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1433,7 +1537,7 @@ fn sub_reaches_depth_zero(entry_depth: i64, summary: &ChunkSummary, entry_state:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn plan_parallel_array(
+pub(crate) fn plan_parallel_array(
     bytes: &[u8],
     array_content_start: usize,
     workers: usize,
@@ -1816,49 +1920,8 @@ impl<'a, 'src> JsonParser<'a, 'src> {
 
     #[cold]
     fn parse_str_slow(&mut self, after_open: &'src str, first_special: usize) -> Result<&str> {
-        let Some((prefix, mut tail)) = after_open.split_at_checked(first_special) else {
-            return Err(Error::InvalidJson("unterminated string".to_string()));
-        };
-        if tail.is_empty() {
-            return Err(Error::InvalidJson("unterminated string".to_string()));
-        }
-        if !tail.starts_with('\\') {
-            return Err(Error::InvalidJson(
-                "unescaped control character in string".to_string(),
-            ));
-        }
-
-        self.unescape_buf.clear();
-        self.unescape_buf.push_str(prefix);
-
-        while let Some(after_slash) = tail.strip_prefix('\\') {
-            let (ch, rest) = decode_escape_str(after_slash)?;
-            self.unescape_buf.push(ch);
-
-            let next = scan_string_special(rest.as_bytes());
-            let Some((chunk, after_chunk)) = rest.split_at_checked(next) else {
-                return Err(Error::InvalidJson("unterminated string".to_string()));
-            };
-            self.unescape_buf.push_str(chunk);
-            match after_chunk.as_bytes().first() {
-                Some(b'"') => {
-                    self.rest = after_chunk.strip_prefix('"').unwrap_or("");
-                    return Ok(self.unescape_buf.as_str());
-                }
-                Some(b'\\') => {
-                    tail = after_chunk;
-                }
-                Some(_) => {
-                    return Err(Error::InvalidJson(
-                        "unescaped control character in string".to_string(),
-                    ));
-                }
-                None => {
-                    return Err(Error::InvalidJson("unterminated string".to_string()));
-                }
-            }
-        }
-        Err(Error::InvalidJson("unterminated string".to_string()))
+        self.rest = decode_escaped_str_into(after_open, first_special, &mut self.unescape_buf)?;
+        Ok(self.unescape_buf.as_str())
     }
 
     #[inline]
@@ -2378,15 +2441,30 @@ impl<'a> Value<'a> {
         input: &str,
         mask: Option<&FieldMask>,
     ) -> Result<&'a Value<'a>> {
+        Self::from_json_str_projected_with_depth(arena, input, mask, 0)
+    }
+
+    pub(crate) fn from_json_str_projected_with_depth(
+        arena: &'a Bump,
+        input: &str,
+        mask: Option<&FieldMask>,
+        depth: usize,
+    ) -> Result<&'a Value<'a>> {
         match mask {
             Some(mask) => {
                 let mut parser = JsonParser::new_projected(arena, input);
                 parser.skip_ws();
-                let val = parser.parse_projected(mask, 0)?;
+                let val = parser.parse_projected(mask, depth)?;
                 parser.finish()?;
                 Ok(val)
             }
-            None => Self::from_json_str(arena, input),
+            None => {
+                let mut parser = JsonParser::new(arena, input);
+                parser.skip_ws();
+                let val = parser.parse_full(depth)?;
+                parser.finish()?;
+                Ok(val)
+            }
         }
     }
 }
@@ -2626,7 +2704,10 @@ fn scan_unescaped_str_fast(input: &str, quote_pos: usize) -> Result<Option<(&str
 }
 
 #[inline]
-fn scan_unescaped_bytes_fast(input: &str, quote_pos: usize) -> Result<Option<(&[u8], usize)>> {
+pub(crate) fn scan_unescaped_bytes_fast(
+    input: &str,
+    quote_pos: usize,
+) -> Result<Option<(&[u8], usize)>> {
     let bytes = input.as_bytes();
     let start = quote_pos.wrapping_add(1);
     let tail = bytes.get(start..).unwrap_or(&[]);
@@ -5210,7 +5291,49 @@ mod conformance_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn plan_parallel_array_subdivision_edges() {
+    fn find_last_comma_and_plan_parallel_array_edges() {
+        // Multi-block (no backslash) + backslash block + remainder bytes.
+        let mut buf = String::new();
+        buf.push_str(r#"{"a":[1,2]},"#); // comma at 11
+        buf.push_str(&" ".repeat(64));
+        let second_comma = buf.len() + 3;
+        buf.push_str(r#"123,"#); // second depth-0 comma in block 1 (no backslash)
+        buf.push_str(&" ".repeat(64));
+        let third_comma = buf.len() + 10;
+        buf.push_str(r#""a\"b,c", "#); // backslash block: comma inside string ignored, comma after quote kept!
+        buf.push_str(&" ".repeat(56));
+        let fourth_comma = buf.len() + 4;
+        buf.push_str("9999,5555]");
+        let close_pos = buf.len() - 1;
+        assert_eq!(buf.as_bytes()[second_comma], b',');
+        assert_eq!(buf.as_bytes()[third_comma - 2], b',');
+        assert_eq!(buf.as_bytes()[fourth_comma], b',');
+
+        // Without closing bracket (cut before `]`): finds last depth-0 comma across all blocks.
+        let (lc, close) = super::find_last_comma_or_close(buf.as_bytes(), 0, close_pos, 0, 0);
+        assert_eq!(lc, Some(fourth_comma));
+        assert_eq!(close, None);
+
+        // With closing bracket: finds both last depth-0 comma and exact `]`.
+        let (lc, close) = super::find_last_comma_or_close(buf.as_bytes(), 0, buf.len(), 0, 0);
+        assert_eq!(lc, Some(fourth_comma));
+        assert_eq!(close, Some((close_pos, b']')));
+
+        // Two full 64-byte blocks with no remainder and no backslash (kills pos + idx -> *).
+        let mut two_blocks = " ".repeat(64);
+        two_blocks.push_str("12345,");
+        two_blocks.push_str(&" ".repeat(58));
+        assert_eq!(two_blocks.len(), 128);
+        assert_eq!(
+            super::find_last_comma_or_close(two_blocks.as_bytes(), 0, 128, 0, 0),
+            (Some(69), None)
+        );
+
+        // Within just the backslash block (ends before fourth comma): finds third comma (at third_comma - 2).
+        let (lc, close) = super::find_last_comma_or_close(buf.as_bytes(), 0, fourth_comma, 0, 0);
+        assert_eq!(lc, Some(third_comma - 2));
+        assert_eq!(close, None);
+
         // plan_parallel_array: exact subdivision granularity check (kills SUB_PER_WORKER * -> +
         // and sub_count end_sub + 1 -> - / *).
         let mut padded = String::from("[1,2,3]");
