@@ -49,6 +49,16 @@ pub(crate) fn serialize_wtf8_json(bytes: &[u8]) -> String {
     String::from_utf8(serializer.output).unwrap_or_default()
 }
 
+pub(crate) fn serialize_number_json(number: f64) -> String {
+    let mut serializer = Serializer {
+        output: Vec::with_capacity(32),
+        formatter: DumpFormatter,
+        fail_on_invalid_numbers: false,
+    };
+    serializer.write_number(number);
+    String::from_utf8(serializer.output).unwrap_or_default()
+}
+
 pub trait Formatter {
     #[cfg(not(target_arch = "wasm32"))]
     const IS_COMPACT: bool = false;
