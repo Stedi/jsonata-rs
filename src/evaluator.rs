@@ -1516,7 +1516,9 @@ impl<'a> Evaluator<'a> {
                     self.evaluate_inner(rhs_ast, input, frame)
                 }
             }
-            BinaryOp::Apply => self.evaluate_apply_op(lhs_ast, rhs_ast, lhs, input, frame),
+            BinaryOp::Apply => {
+                self.evaluate_apply_op(node.char_index, lhs_ast, rhs_ast, lhs, input, frame)
+            }
             BinaryOp::In => {
                 let rhs = self.evaluate_inner(rhs_ast, input, frame)?;
                 Ok(Self::finish_in_op(lhs, rhs))
@@ -1716,6 +1718,7 @@ impl<'a> Evaluator<'a> {
     #[inline(never)]
     fn evaluate_apply_op(
         &self,
+        char_index: usize,
         lhs_ast: &Ast,
         rhs_ast: &Ast,
         lhs: &'a Value<'a>,
@@ -1760,8 +1763,9 @@ impl<'a> Evaluator<'a> {
                     frame,
                 )
             } else {
+                // Without an explicit argument list the invocation is the ~> operator.
                 let result = self.apply_function_inner(
-                    rhs_ast.char_index,
+                    char_index,
                     "",
                     Value::undefined(),
                     rhs,
@@ -3568,7 +3572,7 @@ impl<'a> Evaluator<'a> {
                 )));
             }
         };
-        self.apply_transformer(input, pattern, update, delete, &frame)
+        self.apply_transformer(char_index, input, pattern, update, delete, &frame)
             .map_err(Box::new)
     }
 
@@ -3660,6 +3664,7 @@ impl<'a> Evaluator<'a> {
 
     fn apply_transformer(
         &self,
+        char_index: usize,
         input: &'a Value<'a>,
         pattern_ast: &Ast,
         update_ast: &Ast,
@@ -3672,9 +3677,9 @@ impl<'a> Evaluator<'a> {
 
         if !input.is_object() && !input.is_array() {
             return Err(Error::T0410ArgumentNotValid(
-                pattern_ast.char_index,
+                char_index,
                 1,
-                "undefined".to_string(),
+                "transform".to_string(),
                 Some(input.serialize(false)),
             ));
         }
