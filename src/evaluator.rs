@@ -3684,7 +3684,8 @@ impl<'a> Evaluator<'a> {
         let mut owned = HashSet::new();
         let result: &'a Value<'a> = deep_clone_value(input, self.arena, &mut owned);
 
-        let pattern_input = if result.is_array() {
+        // Ancestry must start at each source element, not at the wrapper array.
+        let pattern_input = if result.is_array() && !pattern_ast.tuple {
             Value::wrap_in_array(self.arena, result, ArrayFlags::WRAPPED)
         } else {
             result

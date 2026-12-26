@@ -1,4 +1,5 @@
 [
+    {"expr": "orders ~> |lines|{'orderId': %.id}|", "data": {"id": "shop", "orders": [{"id": 1, "lines": [{"sku": "a", "qty": 2}, {"sku": "b", "qty": 1}]}, {"id": 2, "lines": [{"sku": "c", "qty": 5}]}]}, "result": [{"id": 1, "lines": [{"sku": "a", "qty": 2, "orderId": 1}, {"sku": "b", "qty": 1, "orderId": 1}]}, {"id": 2, "lines": [{"sku": "c", "qty": 5, "orderId": 2}]}]},
     {"expr":"$ ~> |items|{'x': %.%.id}|", "data":{"items":[{}]}, "code":"S0217"},
     {"expr":"$ ~> |items|{'name': %.name, 'val': v}|", "data":{"name":"outer","items":[{"v":3}]}, "result":{"name":"outer","items":[{"v":3,"val":3,"name":"outer"}]}},
     {"expr": "orders.items{sku: %.id}", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"A": [1, 2], "B": 1}},
