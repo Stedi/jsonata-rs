@@ -98,6 +98,10 @@ fn iso(text: &str) -> Option<i64> {
             return None;
         }
         let (frac, tail) = after_dot.split_at_checked(digits_len)?;
+        // Sub-millisecond digits still matter when testing for exact midnight.
+        if hour == 24 && frac.iter().any(|&b| b != b'0') {
+            return None;
+        }
         for (i, &b) in frac.iter().take(3).enumerate() {
             millis += u32::from(b - b'0') * 10u32.pow(2 - i as u32);
         }
