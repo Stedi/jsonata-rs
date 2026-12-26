@@ -1136,9 +1136,16 @@ impl<'a> Evaluator<'a> {
         let mut group_order: BumpVec<'a, &'a str> =
             BumpVec::with_capacity_in(object.len(), self.arena);
 
-        let input = if input.is_array() && input.is_empty() && !reduce {
+        let input = if input.is_array() && input.is_empty() {
             let input = Value::array_with_capacity(self.arena, 1, input.get_flags());
-            input.push(Value::undefined());
+            // Literal keys still need one evaluation with an undefined context.
+            if reduce {
+                let tuple = Value::object(self.arena);
+                tuple.insert("@", Value::undefined());
+                input.push(tuple);
+            } else {
+                input.push(Value::undefined());
+            }
             input
         } else if !input.is_array() {
             let wrapped = Value::array_with_capacity(self.arena, 1, ArrayFlags::SEQUENCE);
@@ -4508,7 +4515,7 @@ mod tests {
     }
 
     #[test]
-    fn group_by_applies_to_non_path_expressions_and_skips_empty_tuple_streams() {
+    fn group_by_applies_to_non_path_expressions_and_empty_tuple_streams() {
         let mut ctx = Context::new();
         for (expr_src, input, expected) in [
             (r#"[1, 2]{"a": $}"#, "{}", r#"{"a":[1,2]}"#),
@@ -4521,7 +4528,11 @@ mod tests {
             ),
             (r#"[a][0]{k: v}"#, r#"{"a":[]}"#, r#"{}"#),
             (r#"[a][0]{"k": "v"}"#, r#"{"a":[]}"#, r#"{"k":"v"}"#),
-            (r#"a@$x.missing{"k": "v"}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
+            (
+                r#"a@$x.missing{"k": "v"}"#,
+                r#"{"a":[{"b":1}]}"#,
+                r#"{"k":"v"}"#,
+            ),
             (r#"a@$x.missing{"k": $x}"#, r#"{"a":[{"b":1}]}"#, r#"{}"#),
         ] {
             let expr = Expression::parse(expr_src).unwrap();
@@ -5233,7 +5244,7 @@ mod tests {
             (
                 r#"legs.checkpoints@$c[$c.status = "NOPE"]{"k": "v"}"#,
                 w3_input,
-                Some("{}"),
+                Some(r#"{"k":"v"}"#),
             ),
             (
                 r#"legs.checkpoints@$c[$c.status = "NOPE"]#$i.$i"#,
