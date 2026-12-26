@@ -45,7 +45,7 @@ fn pattern_functions_validate_limits_after_resolving_the_input() -> Result<()> {
         ("$replace('abc', 'b', /x/, 1)", "D3012"),
         ("$split('abc', /(?:)/)", "D1004"),
         ("$split('a b', /\\b/)", "D1004"),
-        ("$split('abc', /(?:)/, 1)", "D1004"),
+        ("$split('abc', /(?:)/, 2)", "D1004"),
         (
             "$replace('abc', /b/, function($m) { $each($m, function($v, $k) { $k }) })",
             "D3012",

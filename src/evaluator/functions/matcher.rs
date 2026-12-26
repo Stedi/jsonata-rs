@@ -46,7 +46,7 @@ impl<'a> Matcher<'a> {
                 let mut previous = 0;
                 let mut index = 0;
                 for m in regex.get_regex().find_iter(text).take(limit) {
-                    if m.range().is_empty() {
+                    if m.range().is_empty() && limit != 1 {
                         return Err(Error::D1004ZeroLengthMatch(context.char_index));
                     }
                     index += text
@@ -100,7 +100,7 @@ impl<'a> Matcher<'a> {
             Self::Regex(regex) => {
                 let mut last_end = 0;
                 for m in regex.find_iter(text).take(limit) {
-                    if m.range().is_empty() {
+                    if m.range().is_empty() && limit != 1 {
                         return Err(Error::D1004ZeroLengthMatch(context.char_index));
                     }
                     results.push(text.get(last_end..m.start()).unwrap_or("").to_owned());
@@ -165,7 +165,7 @@ impl<'a> Matcher<'a> {
                 };
 
                 for m in regex.find_iter(text).take(limit) {
-                    if m.range().is_empty() {
+                    if m.range().is_empty() && limit != 1 {
                         return Err(Error::D1004ZeroLengthMatch(context.char_index));
                     }
 
@@ -620,10 +620,10 @@ mod tests {
             eval_err("$match('ab', /(?=b)/)"),
             Error::D1004ZeroLengthMatch(_)
         ));
-        assert!(matches!(
-            eval_err("$match('ab', /(?:)/, 1)"),
-            Error::D1004ZeroLengthMatch(_)
-        ));
+        assert_eq!(
+            eval("$match('ab', /(?:)/, 1)"),
+            r#"{"match":"","index":0,"groups":[]}"#
+        );
         assert_eq!(eval("$match('ab', /(?=b)/, 0)"), "undefined");
         assert_eq!(eval("$match('ab', /(?:)/, 0)"), "undefined");
     }
