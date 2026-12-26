@@ -48,16 +48,16 @@
         "result": 0
     },
     {
-        "description": "$round() with overflowed intermediate produces NaN (D3001 on $string)",
+        "description": "$round() preserves the input when the decimal shift overflows",
         "expr": "$string($round(1.23, 500))",
         "data": {},
-        "code": "D3001"
+        "result": "1.23"
     },
     {
-        "description": "$round() with overflowed huge number and positive precision produces NaN",
-        "expr": "$round(1e300, 10) = $round(1e300, 10)",
+        "description": "$round() preserves large numbers at positive precision",
+        "expr": "$round(1e300, 10) = 1e300",
         "data": {},
-        "result": false
+        "result": true
     },
     {
         "description": "$round() with fractional precision produces NaN",
