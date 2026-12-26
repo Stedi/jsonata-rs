@@ -1,0 +1,7 @@
+[
+    {"expr": "$replace('abc', /x*/, '-', 1)", "result": "-abc"},
+    {"expr": "$replace('abc', /x*/, '-')", "code": "D1004"},
+    {"expr": "$split('abc', /x*/, 1)", "result": [""]},
+    {"expr": "$split('abc', /x*/, 2)", "code": "D1004"},
+    {"expr": "$match('abc', /x*/, 1)", "result": {"match": "", "index": 0, "groups": []}}
+]
