@@ -3253,7 +3253,7 @@ impl<'a> Evaluator<'a> {
 
         // Help the user out if they forgot a '$'
         if evaluated_proc.is_undefined() {
-            Self::check_missing_var_sigil(proc, frame)?;
+            Self::check_missing_var_sigil(proc, frame, char_index)?;
         }
 
         let mut total_args = args.len();
@@ -3310,13 +3310,13 @@ impl<'a> Evaluator<'a> {
     }
 
     #[inline(never)]
-    fn check_missing_var_sigil(proc: &Ast, frame: Frame<'a>) -> EvalResult<()> {
+    fn check_missing_var_sigil(proc: &Ast, frame: Frame<'a>, char_index: usize) -> EvalResult<()> {
         if let AstKind::Path(ref steps) = proc.kind {
             if let Some(first) = steps.first() {
                 if let AstKind::Name(ref name) = first.kind {
                     if frame.lookup(name).is_some() || lookup_builtin(name).is_some() {
                         return Err(Box::new(Error::T1005InvokedNonFunctionSuggest(
-                            proc.char_index,
+                            char_index,
                             name.clone(),
                         )));
                     }
@@ -3350,13 +3350,27 @@ impl<'a> Evaluator<'a> {
                 }
                 if let AstKind::Function(ref func) = lambda.body.kind {
                     let next = self.evaluate_inner(&func.proc, lambda_input, *lambda_frame)?;
+                    if next.is_undefined() {
+                        Self::check_missing_var_sigil(
+                            &func.proc,
+                            *lambda_frame,
+                            lambda.body.char_index,
+                        )?;
+                    }
+                    // A callee's own error points at the procedure. An invalid
+                    // invocation points at the call, after evaluating its arguments.
+                    let position = if next.is_function() {
+                        func.proc.char_index
+                    } else {
+                        lambda.body.char_index
+                    };
                     let mut stack_args = [Value::undefined(); 8];
                     if let Some(arg_slice) = stack_args.get_mut(..func.args.len()) {
                         for (slot, arg) in arg_slice.iter_mut().zip(&func.args) {
                             *slot = self.evaluate_inner(arg, lambda_input, *lambda_frame)?;
                         }
                         result = self.apply_function_inner(
-                            func.proc.char_index,
+                            position,
                             &func.name,
                             lambda_input,
                             next,
@@ -3374,7 +3388,7 @@ impl<'a> Evaluator<'a> {
                             )?);
                         }
                         result = self.apply_function_inner(
-                            func.proc.char_index,
+                            position,
                             &func.name,
                             lambda_input,
                             next,

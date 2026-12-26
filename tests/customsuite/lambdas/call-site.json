@@ -1,0 +1,18 @@
+[
+    {"expr": "($f := function($x) { $uppercase($x) }; $f(1))", "error": {"code": "T0410", "token": "uppercase", "position": 32}},
+    {"expr": "($f := function($x)<n:n>{$x}; $f('a'))", "error": {"code": "T0410", "token": "f", "message": "Argument 1 of function \"f\" does not match function signature"}},
+    {"expr": "($f := function($v)<n:n>{$v}; $map(['a'], $f))", "error": {"code": "T0410", "token": "f", "message": "Argument 1 of function \"f\" does not match function signature"}},
+    {"expr": "'a'()", "error": {"code": "T1006", "token": "a"}},
+    {"expr": "($f := function() { $nothing() }; $f())", "error": {"code": "T1006", "token": "nothing", "position": 29}},
+    {"expr": "($x := 5; $f := function() { $x() }; $f())", "error": {"code": "T1006", "token": "x", "position": 32}},
+    {"expr": "($f := function() { 'a'() }; $f())", "error": {"code": "T1006", "token": "a", "position": 24}},
+    {"expr": "($f := function() { nothing() }; $f())", "data": {"nothing": 1}, "error": {"code": "T1006", "token": "nothing", "position": 28}},
+    {"expr": "($f := function() { nothingatall() }; $f())", "error": {"code": "T1006", "token": "nothingatall", "position": 33}},
+    {"expr": "($f := function() { sum() }; $f())", "error": {"code": "T1005", "token": "sum", "position": 24}},
+    {"expr": "($f := function($n) { $n = 0 ? $g() : $f($n - 1) }; $f(3))", "error": {"code": "T1006", "token": "g", "position": 34}},
+    {"expr": "($f := function() { $nothing($error('first')) }; $f())", "error": {"code": "D3137", "token": "error"}},
+    {"expr": "($f := function() { $string(1) }; $f())", "result": "1"},
+    {"expr": "5()", "error": {"code": "T1006", "token": "5", "position": 2}},
+    {"expr": "true()", "error": {"code": "T1006", "token": "true", "position": 5}},
+    {"expr": "($f:=λ(){$no(1,2,3,4,5,6,7,8,9)};$f())", "error": {"code": "T1006", "token": "no", "position": 13}}
+]
