@@ -1892,6 +1892,41 @@ pub fn fn_eval<'a>(
         .map_err(|err| Error::D3121EvalDynamicError(context.char_index, err.to_string()))
 }
 
+/// Keep ordinary left-to-right addition until a finite subtotal would overflow.
+/// Each halving is exact for large numbers, and also works for non-rewindable readers.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sum {
+    pub(super) value: f64,
+    scale: f64,
+}
+
+impl Sum {
+    pub(super) const fn new(value: f64) -> Self {
+        Self { value, scale: 1.0 }
+    }
+
+    pub(super) fn add_for_average(&mut self, number: f64) {
+        let term = number * self.scale;
+        let next = self.value + term;
+        if next.is_infinite() && term.is_finite() && self.value.is_finite() {
+            self.scale *= 0.5;
+            self.value = self.value * 0.5 + term * 0.5;
+        } else {
+            self.value = next;
+        }
+    }
+
+    pub(super) fn average(self, count: u64) -> f64 {
+        let mean = self.value / count as f64;
+        if !mean.is_finite() {
+            return mean;
+        }
+        // Rounding near the largest representable magnitude can exceed the
+        // finite range by one ulp, even though a mean is bounded by its inputs.
+        (mean / self.scale).clamp(f64::MIN, f64::MAX)
+    }
+}
+
 #[expect(
     clippy::needless_pass_by_value,
     reason = "Native functions all receive FunctionContext by value"
@@ -1915,16 +1950,13 @@ pub fn fn_average<'a>(
         return Ok(Value::undefined());
     }
 
-    let mut sum = 0.0;
-    let mut count = 0usize;
-
+    let mut sum = Sum::new(0.0);
     for member in arr.members() {
         assert_array_of_type!(member.is_number(), context, 1, "number");
-        sum += member.as_f64();
-        count += 1;
+        sum.add_for_average(member.as_f64());
     }
 
-    Ok(Value::number(context.arena, sum / count as f64))
+    Ok(Value::number(context.arena, sum.average(arr.len() as u64)))
 }
 
 #[expect(
