@@ -82,6 +82,8 @@ fn seek_parent(node: &mut Ast, slot_id: usize, ctx: &mut AncestryContext) -> Res
             }
             Ok(())
         }
+        // Sorting reorders the same matches and contributes no parent level.
+        AstKind::Sort(..) => Ok(()),
         AstKind::Parent(_) => {
             if let Some(slot) = ctx.slot_mut(slot_id) {
                 slot.level += 1;
@@ -395,9 +397,15 @@ fn process_transform(mut node: Ast, ctx: &mut AncestryContext) -> Result<Process
     } = node.kind
     {
         **pattern = process_ast(take(pattern), ctx)?.ast;
-        **update = process_ast(take(update), ctx)?.ast;
-        if let Some(ref mut delete) = delete {
-            **delete = process_ast(take(delete), ctx)?.ast;
+        for expression in std::iter::once(update).chain(delete.iter_mut()) {
+            let processed = process_ast(take(expression), ctx)?;
+            for slot in processed.seeking {
+                seek_parent(pattern, slot, ctx)?;
+                if ctx.slot(slot).is_some_and(|s| s.level > 0) {
+                    return Err(Error::S0217InvalidParent(processed.ast.char_index));
+                }
+            }
+            **expression = processed.ast;
         }
     }
     Ok(Processed::plain(node))

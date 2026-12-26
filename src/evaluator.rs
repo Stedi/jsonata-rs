@@ -2033,7 +2033,9 @@ impl<'a> Evaluator<'a> {
         if input_len == 0 {
             return Ok(Value::undefined());
         }
-        if input_len == 1 {
+        // A grouped parent is already the sequence of captured parents. Reading
+        // it once for each item in the group would repeat the whole sequence.
+        if input_len == 1 || matches!(step.kind, AstKind::Parent(_)) {
             return self.evaluate_step_single(
                 step,
                 input.get_member(0),
@@ -3682,7 +3684,8 @@ impl<'a> Evaluator<'a> {
         let mut owned = HashSet::new();
         let result: &'a Value<'a> = deep_clone_value(input, self.arena, &mut owned);
 
-        let pattern_input = if result.is_array() {
+        // Ancestry must start at each source element, not at the wrapper array.
+        let pattern_input = if result.is_array() && !pattern_ast.tuple {
             Value::wrap_in_array(self.arena, result, ArrayFlags::WRAPPED)
         } else {
             result
@@ -3691,7 +3694,9 @@ impl<'a> Evaluator<'a> {
 
         if !matches.is_undefined() {
             let matches = Value::wrap_in_array_if_needed(self.arena, matches, ArrayFlags::empty());
-            for m in matches.members() {
+            let tuples = matches.has_flags(ArrayFlags::TUPLE_STREAM);
+            let target = |item: &'a Value<'a>| if tuples { item.get_entry("@") } else { item };
+            for m in matches.members().map(target) {
                 if !matches!(
                     m,
                     Value::Undefined
@@ -3704,8 +3709,14 @@ impl<'a> Evaluator<'a> {
                     return Err(Error::D1014TransformOutsideCopy(pattern_ast.char_index));
                 }
             }
-            for m in matches.members() {
-                let update = self.evaluate(update_ast, m, frame)?;
+            for item in matches.members() {
+                let m = target(item);
+                let match_frame = if tuples {
+                    Frame::from_tuple(frame, item)
+                } else {
+                    *frame
+                };
+                let update = self.evaluate(update_ast, m, &match_frame)?;
                 if !update.is_undefined() {
                     if !update.is_object() {
                         return Err(Error::T2011UpdateNotObject(
@@ -3726,7 +3737,7 @@ impl<'a> Evaluator<'a> {
                 }
 
                 if let Some(delete_ast) = delete_ast {
-                    let deletions = self.evaluate(delete_ast, m, frame)?;
+                    let deletions = self.evaluate(delete_ast, m, &match_frame)?;
                     if !deletions.is_undefined() {
                         let deletions = Value::wrap_in_array_if_needed(
                             self.arena,
