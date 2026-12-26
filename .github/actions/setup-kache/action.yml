@@ -19,7 +19,7 @@ runs:
   steps:
     - uses: jdx/mise-action@v5.6.2
       with:
-        version: 2026.12.13
+        version: 2026.12.14
         install_args: ${{ inputs.mise-tools != '' && format('github:kunobi-ninja/kache {0}', inputs.mise-tools) || 'github:kunobi-ninja/kache' }}
         add_shims_to_path: false
     - uses: actions/cache@v6.1.0
