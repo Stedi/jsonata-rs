@@ -1,0 +1,9 @@
+[
+    {"expr": "$fromMillis($toMillis('0050-01-01', '[Y0001]-[M01]-[D01]'))", "result": "0050-01-01T00:00:00.000Z"},
+    {"expr": "$fromMillis($toMillis('0004-02-29', '[Y0001]-[M01]-[D01]'))", "result": "0004-02-29T00:00:00.000Z"},
+    {"expr": "$fromMillis($toMillis('0000-02-29', '[Y0001]-[M01]-[D01]'))", "result": "0000-02-29T00:00:00.000Z"},
+    {"expr": "$fromMillis($toMillis('0050-032', '[Y0001]-[d001]'))", "result": "0050-02-01T00:00:00.000Z"},
+    {"expr": "$fromMillis($toMillis('050', '[Y001]'))", "result": "0050-01-01T00:00:00.000Z"},
+    {"expr": "$fromMillis($toMillis('23-11-14', '[Y01]-[M01]-[D01]'))", "result": "1923-11-14T00:00:00.000Z"},
+    {"expr": "$fromMillis($toMillis('50-01-01', '[Y]-[M01]-[D01]'))", "result": "1950-01-01T00:00:00.000Z"}
+]

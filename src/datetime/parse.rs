@@ -178,6 +178,11 @@ fn match_picture(parts: &[Part<'_>], text: &str) -> Option<HashMap<char, i32>> {
             let value = text.get(start..end)?;
             match field.parse(value) {
                 Some(number) => {
+                    // Only abbreviated years use Date.UTC's 1900-based interpretation.
+                    let number = match field.component {
+                        'Y' if field.mandatory < 3 && (0..100).contains(&number) => number + 1900,
+                        _ => number,
+                    };
                     fields.insert(field.component, number);
                 }
                 // An unrecognized name is a missing component, which is an
@@ -468,11 +473,7 @@ fn timestamp(mut fields: HashMap<char, i32>) -> Result<Option<i64>> {
             .copied()
             .ok_or(Error::D3136MissingDateComponents)
     };
-    let mut year = field('Y')?;
-    // Date.UTC interprets years 0..99 as 1900..1999.
-    if (0..100).contains(&year) {
-        year += 1900;
-    }
+    let year = field('Y')?;
     let days = if ordinal {
         u32::try_from(field('d')?)
             .ok()
