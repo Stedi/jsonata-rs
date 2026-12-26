@@ -1868,7 +1868,8 @@ impl<'a> Evaluator<'a> {
 
             // If the first step is an explicit array constructor, then just evaluate that
             // (i.e. don't iterate over a context array)
-            if step_index == 0 && step.cons_array {
+            let constructed = step_index == 0 && step.cons_array;
+            if constructed && !is_tuple_stream {
                 let step_input = if input.is_array() {
                     input
                 } else {
@@ -1876,14 +1877,13 @@ impl<'a> Evaluator<'a> {
                 };
                 result = self.evaluate(step, step_input, frame)?;
             } else if is_tuple_stream {
-                let step_input =
-                    if tuple_bindings.is_undefined() && step_index == 0 && first_step_is_var {
-                        Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
-                    } else {
-                        input
-                    };
+                let step_input = if constructed || (step_index == 0 && first_step_is_var) {
+                    Value::wrap_in_array(self.arena, input, ArrayFlags::SEQUENCE)
+                } else {
+                    input
+                };
                 tuple_bindings =
-                    self.evaluate_tuple_step(step, step_input, tuple_bindings, frame)?;
+                    self.evaluate_tuple_step(step, step_input, tuple_bindings, frame, constructed)?;
             } else if !self.has_limits
                 && matches!(step.kind, AstKind::Descendent)
                 && is_plain_step(step)
@@ -1916,6 +1916,9 @@ impl<'a> Evaluator<'a> {
             if !is_tuple_stream
                 && (result.is_undefined() || (result.is_array() && result.is_empty()))
             {
+                if steps_iter.peek().is_some() {
+                    result = Value::undefined();
+                }
                 break;
             }
 
@@ -1931,8 +1934,16 @@ impl<'a> Evaluator<'a> {
                     tuple_bindings.len(),
                     ArrayFlags::SEQUENCE,
                 );
+                // The final focus binding supplies the result, while @ still
+                // holds the context for subsequent joins and explicit .$ steps.
+                let output = steps
+                    .iter()
+                    .rev()
+                    .find(|step| !matches!(step.kind, AstKind::Sort(..)))
+                    .and_then(Ast::focus)
+                    .unwrap_or("@");
                 for binding in tuple_bindings.members() {
-                    new_result.push(binding.get_entry("@"));
+                    new_result.push(binding.get_entry(output));
                 }
                 result = new_result;
             }
@@ -2210,6 +2221,7 @@ impl<'a> Evaluator<'a> {
         input: &'a Value<'a>,
         tuple_bindings: &'a Value<'a>,
         frame: &Frame<'a>,
+        constructed: bool,
     ) -> Result<&'a Value<'a>> {
         if let AstKind::Sort(ref sort_terms) = step.kind {
             let mut result = if tuple_bindings.is_undefined() {
@@ -2259,43 +2271,59 @@ impl<'a> Evaluator<'a> {
             let mut binding_sequence = self.evaluate(step, &tuple["@"], &step_frame)?;
             if !binding_sequence.is_undefined() {
                 if !binding_sequence.is_array()
-                    || (binding_sequence.has_flags(ArrayFlags::CONS) && step.stages().is_none())
+                    || (!constructed
+                        && binding_sequence.has_flags(ArrayFlags::CONS)
+                        && step.stages().is_none())
                 {
                     binding_sequence =
                         Value::wrap_in_array(self.arena, binding_sequence, ArrayFlags::empty());
                 }
+                // Filters and positional bindings belong to this input item.
+                // Without stages, append directly to the final tuple stream.
+                let mut staged = step.stages().map(|stages| {
+                    (
+                        stages,
+                        Value::array(self.arena, ArrayFlags::SEQUENCE | ArrayFlags::TUPLE_STREAM),
+                    )
+                });
+                let output = match &mut staged {
+                    Some((_, tuples)) => &mut **tuples,
+                    None => &mut *result,
+                };
                 for (binding_index, binding) in binding_sequence.members().enumerate() {
                     let output_tuple = Value::object(self.arena);
                     for (key, value) in tuple.entries() {
                         output_tuple.insert(key, value);
                     }
-                    if binding_sequence.has_flags(ArrayFlags::TUPLE_STREAM) {
+                    let value = if binding_sequence.has_flags(ArrayFlags::TUPLE_STREAM) {
                         for (key, value) in binding.entries() {
                             output_tuple.insert(key, value);
                         }
+                        binding.get_entry("@")
                     } else {
-                        if let Some(focus_var) = step.focus() {
-                            output_tuple.insert(focus_var, binding);
-                            output_tuple.insert("@", &tuple["@"]);
-                        } else {
-                            output_tuple.insert("@", binding);
-                        }
-                        if let Some(index_var) = step.index() {
-                            output_tuple
-                                .insert(index_var, Value::number(self.arena, binding_index as f64));
-                        }
                         if let Some(ancestor_label) = step.ancestor() {
                             output_tuple.insert(ancestor_label, tuple.get_entry("@"));
                         }
+                        binding
+                    };
+                    if let Some(focus_var) = step.focus() {
+                        output_tuple.insert(focus_var, value);
+                        output_tuple.insert("@", &tuple["@"]);
+                    } else {
+                        output_tuple.insert("@", value);
                     }
-                    result.push(output_tuple);
+                    if let Some(index_var) = step.index() {
+                        output_tuple
+                            .insert(index_var, Value::number(self.arena, binding_index as f64));
+                    }
+                    output.push(output_tuple);
+                }
+                if let Some((stages, tuples)) = staged {
+                    for item in self.evaluate_stages(stages, tuples, frame)?.members() {
+                        result.push(item);
+                    }
                 }
             }
-        }
-
-        let mut result = &*result;
-        if let Some(stages) = step.stages() {
-            result = self.evaluate_stages(stages, result, frame)?;
         }
 
         Ok(result)
@@ -4538,7 +4566,7 @@ mod tests {
     fn tuple_step_after_filtered_array_constructor_does_not_panic() {
         let mut ctx = Context::new();
         for (expr_src, expected) in [
-            ("[a][0].b@$y", r#"{"b":1}"#),
+            ("[a][0].b@$y", "1"),
             ("[a][0].b#$j", "1"),
             ("[a][0].b@$y.$y", "1"),
             ("[a][0].b#$j.$j", "0"),
@@ -4550,7 +4578,7 @@ mod tests {
 
         for (expr_src, expected) in [
             ("a#$i.[$i, k]", r#"[[0,"a1"],[1,"a2"]]"#),
-            ("a#$i.[$i, k][0]", "0"),
+            ("a#$i.[$i, k][0]", "[0,1]"),
         ] {
             let expr = Expression::parse(expr_src).unwrap();
             let out = ctx
