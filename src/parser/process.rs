@@ -653,7 +653,7 @@ fn process_focus_bind(
     step.modifiers_mut().focus = Some(focus);
     step.tuple = true;
 
-    Ok(result)
+    Ok(binding_path(result, char_index))
 }
 
 fn process_index_bind(
@@ -663,10 +663,7 @@ fn process_index_bind(
     ctx: &mut AncestryContext,
 ) -> Result<Processed> {
     let mut result = process_ast(take(lhs), ctx)?;
-    let mut is_path = false;
-
     let step = if let AstKind::Path(ref mut steps) = result.ast.kind {
-        is_path = true;
         if let Some(last) = steps.last_mut() {
             last
         } else {
@@ -696,14 +693,21 @@ fn process_index_bind(
         }
     }
 
-    Ok(if !is_path {
-        Processed {
-            ast: Ast::new(AstKind::Path(vec![result.ast]), char_index),
-            seeking: result.seeking,
+    Ok(binding_path(result, char_index))
+}
+
+// Bindings are evaluated by the path machinery even for a single expression.
+fn binding_path(mut result: Processed, char_index: usize) -> Processed {
+    if !matches!(result.ast.kind, AstKind::Path(_)) {
+        if matches!(
+            result.ast.kind,
+            AstKind::Unary(UnaryOp::ArrayConstructor(..))
+        ) {
+            result.ast.cons_array = true;
         }
-    } else {
-        result
-    })
+        result.ast = Ast::new(AstKind::Path(vec![result.ast]), char_index);
+    }
+    result
 }
 
 fn process_group_by(
