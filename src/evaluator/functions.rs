@@ -1713,6 +1713,10 @@ pub fn fn_round<'a>(
         Some(p) => {
             let pow = p.clamp(-1000.0, 1000.0) as i32;
             let shifted = multiply_by_pow10(*number, pow);
+            // The requested precision already exceeds all significant digits.
+            if shifted.is_infinite() {
+                return Ok(input);
+            }
             multiply_by_pow10(shifted.round_ties_even(), -pow)
         }
     };
@@ -2939,25 +2943,19 @@ mod url_sift_clone_tests {
         assert!(!neg_zero_scaled.is_sign_negative());
 
         // Large / extreme precision (including isize::MIN magnitude) without overflow or panic
-        assert!(eval_f64("$round(1.23, 500)", None)
-            .unwrap()
-            .unwrap()
-            .is_nan());
+        assert_eq!(eval_f64("$round(1.23, 500)", None).unwrap(), Some(1.23));
         assert_eq!(eval_f64("$round(1.23, -500)", None).unwrap(), Some(0.0));
         assert_eq!(eval_f64("$round(0, 500)", None).unwrap(), Some(0.0));
-        assert!(eval_f64("$round(1e300, 10)", None)
-            .unwrap()
-            .unwrap()
-            .is_nan());
+        assert_eq!(eval_f64("$round(1e300, 10)", None).unwrap(), Some(1e300));
         assert_eq!(eval_f64("$round(1e-300, 500)", None).unwrap(), Some(1e-300));
         assert_eq!(
             eval_f64("$round(1.23, -9223372036854775808)", None).unwrap(),
             Some(0.0)
         );
-        assert!(eval_f64("$round(1.23, 9223372036854775807)", None)
-            .unwrap()
-            .unwrap()
-            .is_nan());
+        assert_eq!(
+            eval_f64("$round(1.23, 9223372036854775807)", None).unwrap(),
+            Some(1.23)
+        );
         assert!(eval_f64("$round(1.2345, 2.9)", None)
             .unwrap()
             .unwrap()
