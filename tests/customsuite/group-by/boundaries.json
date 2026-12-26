@@ -1,0 +1,10 @@
+[
+    {"expr": "Phone{type: number}[0]", "data": {"Phone": [{"type": "home", "number": "1"}, {"type": "office", "number": "2"}, {"type": "office", "number": "3"}]}, "code": "S0209"},
+    {"expr": "Phone{type: number}[type]", "data": {"Phone": [{"type": "home", "number": "1"}, {"type": "office", "number": "2"}, {"type": "office", "number": "3"}]}, "code": "S0209"},
+    {"expr": "a.b{'k': $}[0]", "data": {"a": {"b": 1}}, "code": "S0209"},
+    {"expr": "[1][false]#$i{'a': 1}", "result": {"a": 1}},
+    {"expr": "[1][false]{'a': 1}", "result": {"a": 1}},
+    {"expr": "(Phone{type: number})[0]", "data": {"Phone": [{"type": "home", "number": "1"}]}, "result": {"home": "1"}},
+    {"expr": "[1][false]#$i{'n': $count($), 'i': $i}", "result": {"n": 0}},
+    {"expr": "[1][false]#$i{k: $i}", "result": {}}
+]

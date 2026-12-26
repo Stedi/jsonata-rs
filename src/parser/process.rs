@@ -562,6 +562,10 @@ fn process_predicate(
     ctx: &mut AncestryContext,
 ) -> Result<Processed> {
     let mut lhs_proc = process_ast(take(lhs), ctx)?;
+    // Grouping belongs to the whole path, not to its final step.
+    if lhs_proc.ast.group_by().is_some() {
+        return Err(Error::S0209InvalidPredicate(char_index));
+    }
     let mut in_path = false;
 
     let node = if let AstKind::Path(ref mut steps) = lhs_proc.ast.kind {
@@ -574,10 +578,6 @@ fn process_predicate(
     } else {
         &mut lhs_proc.ast
     };
-
-    if node.group_by().is_some() {
-        return Err(Error::S0209InvalidPredicate(char_index));
-    }
 
     let predicate = process_ast(take(rhs), ctx)?;
     let mut unresolved = Vec::new();
