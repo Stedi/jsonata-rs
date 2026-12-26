@@ -1888,7 +1888,7 @@ pub fn fn_eval<'a>(
 
     context
         .evaluator
-        .evaluate(&ast, input, &context.frame)
+        .evaluate(&ast, input, &Frame::new_with_parent(&context.frame))
         .map_err(|err| Error::D3121EvalDynamicError(context.char_index, err.to_string()))
 }
 
