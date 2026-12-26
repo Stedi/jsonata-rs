@@ -58,7 +58,7 @@ jobs:
       - name: Generate a repository token for the fixture PR
         if: steps.release.outputs.tag != ''
         id: app
-        uses: actions/create-github-app-token@v3.4.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
           client-id: Iv23ligARlIE6Osngmn4 # stedi-release-plz
           private-key: ${{ secrets.RELEASE_PLZ_PRIVATE_KEY }}

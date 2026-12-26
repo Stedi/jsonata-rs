@@ -12,7 +12,7 @@ use crate::{Arena, Error, Result};
 
 pub mod impls;
 pub mod iterator;
-mod json;
+pub(crate) mod json;
 pub mod object;
 mod range;
 pub mod serialize;
@@ -21,6 +21,7 @@ use self::range::Range;
 use self::serialize::{DumpFormatter, PrettyFormatter, Serializer};
 pub(crate) use iterator::MemberIterator;
 pub use iterator::{ValueEntries, ValueMembers};
+pub(crate) use json::{DirectPlan, DirectResult};
 pub(crate) use object::{ObjectIter, ObjectMap};
 
 #[derive(Clone, Copy)]
@@ -697,6 +698,14 @@ impl<'a> Value<'a> {
     }
 
     pub fn serialize(&'a self, pretty: bool) -> String {
+        match self {
+            Value::Undefined => return String::new(),
+            Value::Null => return "null".to_owned(),
+            Value::Bool(true) => return "true".to_owned(),
+            Value::Bool(false) => return "false".to_owned(),
+            Value::Number(n) => return serialize::serialize_number_json(*n),
+            _ => {}
+        }
         if pretty {
             let serializer = Serializer::new(PrettyFormatter::default(), false);
             serializer.serialize(self).expect("Shouldn't fail")
@@ -1068,6 +1077,13 @@ mod tests {
         assert!(Value::null(&arena).is_null());
         assert!(!Value::undefined().is_null());
         assert!(!Value::number(&arena, 0).is_null());
+
+        // Scalar fast paths avoid allocating a 1 KiB Serializer buffer.
+        assert!(Value::undefined().serialize(false).capacity() <= 32);
+        assert!(Value::null(&arena).serialize(false).capacity() <= 32);
+        assert!(Value::bool(true).serialize(false).capacity() <= 32);
+        assert!(Value::bool(false).serialize(false).capacity() <= 32);
+        assert!(Value::number(&arena, 42.5).serialize(false).capacity() <= 32);
     }
 
     #[test]

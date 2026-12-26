@@ -1,6 +1,6 @@
 [tools]
 "github:Boshen/cargo-shear" = "1.14.1"
-"github:jdx/arbitre" = { version = "3.0.0", attestations_since = "3.0.0" }
+"github:jdx/arbitre" = { version = "v3.1.0", attestations_since = "3.0.0" }
 "github:kunobi-ninja/kache" = "2.5.1"
 "github:sourcefrog/cargo-mutants" = "27.1.0"
 shellcheck = "0.12.0"

@@ -1,6 +1,3 @@
-# For more examples and options, including how to ignore specific vulnerabilities,
-# see https://google.github.io/osv-scanner/github-action/
-
 name: OSV-Scanner
 
 on:
@@ -9,7 +6,6 @@ on:
   merge_group:
     branches: ["main"]
   schedule:
-    # Scan once a week
     - cron: "36 22 * * 2"
   push:
     branches: ["main"]
@@ -18,39 +14,110 @@ permissions:
   contents: read
 
 jobs:
-  scan-scheduled:
+  # Call the actions directly so actions.lock covers them. Google's reusable
+  # workflows don't have a lockfile at this revision.
+  osv-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
       security-events: write
-    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e" # v2.8.0
-    with:
-      # -r:
-      # Recursively scan subdirectories
-      #
-      # --call-analysis=all
-      # Check if the vulnerable code is actually being executed by your project.
-      # If the code is not being executed, these vulnerabilities will be marked as unexecuted.
-      scan-args: |-
-        -r
-        --call-analysis=all
-        ./
-  scan-pr:
-    permissions:
-      contents: read
-      actions: read
-      security-events: write
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-    uses: "google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e" # v2.8.0
-    with:
-      # -r:
-      # Recursively scan subdirectories
-      #
-      # --call-analysis=all
-      # Check if the vulnerable code is actually being executed by your project.
-      # If the code is not being executed, these vulnerabilities will be marked as unexecuted.
-      scan-args: |-
-        -r
-        --call-analysis=all
-        ./
+    env:
+      # The first parent of a PR merge commit includes any earlier stack entries.
+      BASE_REF: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.merge_group.base_sha }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || env.BASE_REF && '0' || 1 }}
+          persist-credentials: false
+
+      - name: Check out the base revision
+        if: env.BASE_REF
+        run: git checkout --detach "$BASE_REF"
+
+      # Findings also return a nonzero status. The reporter decides which
+      # findings fail the job. Keep results outside the checked-out tree.
+      - name: Scan the base revision
+        if: env.BASE_REF
+        uses: google/osv-scanner-action/osv-scanner-action@v2.8.0
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --format=json
+            --output-file=.git/old-results.json
+            -r
+            --call-analysis=all
+            ./
+
+      - name: Restore the merge commit
+        if: env.BASE_REF
+        run: git checkout --detach --force "$GITHUB_SHA"
+
+      - name: Scan the current revision
+        uses: google/osv-scanner-action/osv-scanner-action@v2.8.0
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --format=json
+            --output-file=.git/new-results.json
+            -r
+            --call-analysis=all
+            ./
+
+      # The reporter treats missing or unreadable results as a clean scan.
+      - name: Check that each scan produced results
+        run: |
+          jq -e 'has("results")' .git/new-results.json
+          if [[ -n "$BASE_REF" ]]; then
+            jq -e 'has("results")' .git/old-results.json
+          fi
+
+      - name: Report newly introduced vulnerabilities
+        if: env.BASE_REF
+        uses: google/osv-scanner-action/osv-reporter-action@v2.8.0
+        with:
+          scan-args: |-
+            --old=.git/old-results.json
+            --new=.git/new-results.json
+            --output-files=sarif:.git/results.sarif,gh-annotations:#stderr
+            --fail-on-vuln=true
+
+      - name: Report all vulnerabilities
+        if: ${{ !env.BASE_REF }}
+        uses: google/osv-scanner-action/osv-reporter-action@v2.8.0
+        with:
+          scan-args: |-
+            --new=.git/new-results.json
+            --output-files=sarif:.git/results.sarif
+            --fail-on-vuln=true
+
+      - name: Upload to code scanning
+        if: ${{ !cancelled() }}
+        uses: github/codeql-action/upload-sarif@v4.39.7
+        with:
+          sarif_file: .git/results.sarif
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: OSV Scanner SARIF file
+          path: .git/results.sarif
+          include-hidden-files: true
+          retention-days: 5
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() && env.BASE_REF }}
+        with:
+          name: old-json-results
+          path: .git/old-results.json
+          include-hidden-files: true
+          retention-days: 5
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() && env.BASE_REF }}
+        with:
+          name: new-json-results
+          path: .git/new-results.json
+          include-hidden-files: true
+          retention-days: 5

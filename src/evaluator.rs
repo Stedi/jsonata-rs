@@ -1,6 +1,7 @@
 pub mod frame;
 pub mod functions;
 pub(crate) mod projection;
+pub(crate) mod stream;
 pub mod value;
 
 use frame::Frame;
@@ -399,6 +400,13 @@ fn is_plain_ast(ast: &Ast) -> bool {
             .is_none_or(|m| m.predicates.is_none() && m.stages.is_none() && m.group_by.is_none())
 }
 
+fn is_zero_index_filter(stage: &Ast) -> bool {
+    let AstKind::Filter(ref pred) = stage.kind else {
+        return false;
+    };
+    is_plain_ast(pred) && matches!(pred.kind, AstKind::Number(n) if (0.0..1.0).contains(&n))
+}
+
 fn is_plain_step(step: &Ast) -> bool {
     is_plain_ast(step) && step.index().is_none() && !step.tuple
 }
@@ -684,6 +692,87 @@ impl<'a> Evaluator<'a> {
     ) -> EvalResult<&'a Value<'a>> {
         self.check_limits(true)?;
 
+        if let Some(mods) = node.modifiers.as_deref() {
+            if let Some(ref filters) = mods.predicates {
+                if let Some((first_filter, rest_filters)) = filters.split_first() {
+                    if is_zero_index_filter(first_filter) {
+                        if let AstKind::Block(ref exprs) = node.kind {
+                            if let [single] = exprs.as_slice() {
+                                if is_plain_ast(single) {
+                                    if let AstKind::Path(ref steps) = single.kind {
+                                        if let [_, _, ..] = steps.as_slice() {
+                                            if let Some((last_step, prefix_steps)) =
+                                                steps.split_last()
+                                            {
+                                                if is_plain_ast(last_step)
+                                                    && !prefix_steps.iter().any(|s| s.tuple)
+                                                {
+                                                    if let AstKind::Sort(ref sort_terms) =
+                                                        last_step.kind
+                                                    {
+                                                        if let [(sort_term, descending)] =
+                                                            sort_terms.as_slice()
+                                                        {
+                                                            let block_frame =
+                                                                Frame::new_with_parent(&frame);
+                                                            let sort_input = self
+                                                                .evaluate_path(
+                                                                    single,
+                                                                    prefix_steps,
+                                                                    input,
+                                                                    &block_frame,
+                                                                )
+                                                                .map_err(Box::new)?;
+                                                            let chained = rest_filters
+                                                                .first()
+                                                                .is_some_and(|next| {
+                                                                    matches!(
+                                                                        next.kind,
+                                                                        AstKind::Filter(_)
+                                                                    )
+                                                                });
+                                                            let mut result = self
+                                                                .evaluate_sort_top1(
+                                                                    last_step.char_index,
+                                                                    sort_term,
+                                                                    *descending,
+                                                                    sort_input,
+                                                                    block_frame,
+                                                                    chained,
+                                                                )
+                                                                .map_err(Box::new)?;
+                                                            result = self.apply_node_predicates(
+                                                                rest_filters,
+                                                                result,
+                                                                frame,
+                                                            )?;
+                                                            if let Some((char_index, ref object)) =
+                                                                mods.group_by
+                                                            {
+                                                                result = self
+                                                                    .evaluate_group_expression_boxed(
+                                                                        char_index, object, result,
+                                                                        frame,
+                                                                    )?;
+                                                            }
+                                                            self.check_limits(false)?;
+                                                            return Ok(self.finalize_node_result(
+                                                                node, result,
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut result = match node.kind {
             AstKind::Null => Value::null(self.arena),
             AstKind::Bool(b) => Value::bool(b),
@@ -745,30 +834,30 @@ impl<'a> Evaluator<'a> {
 
         self.check_limits(false)?;
 
-        Ok(
-            if result.has_flags(ArrayFlags::SEQUENCE) && !result.has_flags(ArrayFlags::TUPLE_STREAM)
-            {
-                if node.keep_array {
-                    result = result.clone_array_with_flags(
-                        self.arena,
-                        result.get_flags() | ArrayFlags::SINGLETON,
-                    )
-                }
-                if result.is_empty() {
-                    Value::undefined()
-                } else if result.len() == 1 {
-                    if result.has_flags(ArrayFlags::SINGLETON) {
-                        result
-                    } else {
-                        result.get_member(0)
-                    }
-                } else {
+        Ok(self.finalize_node_result(node, result))
+    }
+
+    #[inline]
+    fn finalize_node_result(&self, node: &Ast, mut result: &'a Value<'a>) -> &'a Value<'a> {
+        if result.has_flags(ArrayFlags::SEQUENCE) && !result.has_flags(ArrayFlags::TUPLE_STREAM) {
+            if node.keep_array {
+                result = result
+                    .clone_array_with_flags(self.arena, result.get_flags() | ArrayFlags::SINGLETON);
+            }
+            if result.is_empty() {
+                Value::undefined()
+            } else if result.len() == 1 {
+                if result.has_flags(ArrayFlags::SINGLETON) {
                     result
+                } else {
+                    result.get_member(0)
                 }
             } else {
                 result
-            },
-        )
+            }
+        } else {
+            result
+        }
     }
 
     #[inline(never)]
@@ -1909,6 +1998,26 @@ impl<'a> Evaluator<'a> {
             } else {
                 input
             };
+            if let ([(sort_term, descending)], Some(stages)) =
+                (sort_terms.as_slice(), step.stages())
+            {
+                if let Some((first_stage, rest_stages)) = stages.split_first() {
+                    if is_zero_index_filter(first_stage) {
+                        let chained = rest_stages
+                            .first()
+                            .is_some_and(|next| matches!(next.kind, AstKind::Filter(_)));
+                        let result = self.evaluate_sort_top1(
+                            step.char_index,
+                            sort_term,
+                            *descending,
+                            sort_input,
+                            *frame,
+                            chained,
+                        )?;
+                        return self.evaluate_stages(rest_stages, result, frame);
+                    }
+                }
+            }
             let mut result = self.evaluate_sort(step.char_index, sort_terms, sort_input, frame)?;
             if let Some(stages) = step.stages() {
                 result = self.evaluate_stages(stages, result, frame)?;
@@ -2190,6 +2299,97 @@ impl<'a> Evaluator<'a> {
         }
 
         Ok(result)
+    }
+
+    fn evaluate_sort_top1(
+        &self,
+        char_index: usize,
+        sort_term: &Ast,
+        descending: bool,
+        input: &'a Value<'a>,
+        frame: Frame<'a>,
+        chained: bool,
+    ) -> Result<&'a Value<'a>> {
+        let out_flags = ArrayFlags::SEQUENCE;
+
+        if input.is_undefined() {
+            return Ok(Value::array(self.arena, out_flags));
+        }
+
+        if !input.is_array() {
+            return Ok(Value::wrap_in_array(self.arena, input, out_flags));
+        }
+
+        let len = input.len();
+        if len == 0 {
+            return Ok(Value::array(self.arena, out_flags));
+        }
+        if len == 1 {
+            let only = input.get_member(0);
+            return Ok(if chained && only.is_array() {
+                only
+            } else {
+                Value::wrap_in_array(self.arena, only, out_flags)
+            });
+        }
+
+        let eval_key = |item: &'a Value<'a>| -> Result<&'a Value<'a>> {
+            self.evaluate(sort_term, item, &frame)
+        };
+
+        let mut best_item = input.get_member(0);
+        let mut best_key = eval_key(best_item)?;
+
+        for idx in 1..len {
+            let item = input.get_member(idx);
+            let key = eval_key(item)?;
+            if key.is_undefined() {
+                continue;
+            }
+            if best_key.is_undefined() {
+                best_item = item;
+                best_key = key;
+                continue;
+            }
+            if !(best_key.is_string() || best_key.is_number())
+                || !(key.is_string() || key.is_number())
+            {
+                return Err(Error::T2008InvalidOrderBy(char_index));
+            }
+            let is_better = match (key, best_key) {
+                (Value::Number(a), Value::Number(b)) => {
+                    if descending {
+                        *a > *b
+                    } else {
+                        *a < *b
+                    }
+                }
+                (Value::String(a), Value::String(b)) => {
+                    if descending {
+                        *a > *b
+                    } else {
+                        *a < *b
+                    }
+                }
+                _ => {
+                    return Err(Error::T2007CompareTypeMismatch(
+                        char_index,
+                        best_item.to_string(),
+                        item.to_string(),
+                    ));
+                }
+            };
+            if is_better {
+                best_item = item;
+                best_key = key;
+            }
+        }
+
+        Ok(if chained && best_item.is_array() {
+            best_item
+        } else {
+            Value::wrap_in_array(self.arena, best_item, out_flags)
+        })
     }
 
     fn evaluate_sort(
@@ -6238,6 +6438,138 @@ mod tests {
                 expected,
                 "try_eval_bool_readonly mismatch for {expr_src}"
             );
+        }
+    }
+
+    #[test]
+    fn sort_top1_and_zero_index_filter_edges() {
+        let zero = Ast {
+            kind: AstKind::Filter(Box::new(Ast {
+                kind: AstKind::Number(0.0),
+                ..Ast::default()
+            })),
+            ..Ast::default()
+        };
+        let half = Ast {
+            kind: AstKind::Filter(Box::new(Ast {
+                kind: AstKind::Number(0.5),
+                ..Ast::default()
+            })),
+            ..Ast::default()
+        };
+        let one = Ast {
+            kind: AstKind::Filter(Box::new(Ast {
+                kind: AstKind::Number(1.0),
+                ..Ast::default()
+            })),
+            ..Ast::default()
+        };
+        let non_plain_zero = Ast {
+            kind: AstKind::Filter(Box::new(Ast {
+                kind: AstKind::Number(0.0),
+                keep_array: true,
+                ..Ast::default()
+            })),
+            ..Ast::default()
+        };
+        let non_filter = Ast {
+            kind: AstKind::Number(0.0),
+            ..Ast::default()
+        };
+        assert!(is_zero_index_filter(&zero));
+        assert!(is_zero_index_filter(&half));
+        assert!(!is_zero_index_filter(&one));
+        assert!(!is_zero_index_filter(&non_plain_zero));
+        assert!(!is_zero_index_filter(&non_filter));
+
+        let eval = |expr_src: &str, json: &str| -> String {
+            let expr = crate::Expression::parse(expr_src).unwrap();
+            expr.evaluate_json(json)
+                .unwrap()
+                .unwrap_or_else(|| panic!("undefined for `{expr_src}` on `{json}`"))
+        };
+
+        // Tie-breaking preserves the first matching item for both ascending numbers and
+        // descending strings.
+        let num_ties = r#"{"a":[{"k":2,"id":0},{"k":1,"id":1},{"k":1,"id":2}]}"#;
+        assert_eq!(eval("(a^(k))[0].id", num_ties), "1");
+        assert_eq!(eval("a^(k)[0].id", num_ties), "1");
+        assert_eq!(eval("(a^(k))[1].id", num_ties), "2");
+        assert_eq!(eval("a^(k)[1].id", num_ties), "2");
+        assert_eq!(eval("(a^(k)[1])[0].id", num_ties), "2");
+
+        let str_ties = r#"{"a":[{"k":"a","id":1},{"k":"b","id":2},{"k":"b","id":3}]}"#;
+        assert_eq!(eval("(a^(>k))[0].id", str_ties), "2");
+        assert_eq!(eval("a^(>k)[0].id", str_ties), "2");
+        assert_eq!(eval("(a^(>k))[1].id", str_ties), "3");
+
+        // Tuple-stream sort with [0] keeps index bindings intact in both unparenthesized
+        // and parenthesized forms.
+        assert_eq!(eval("a#$i^(k)[0].$i", num_ties), "1");
+        assert_eq!(eval("a#$i^(k)[0][$i = 1].k", num_ties), "1");
+        let tuple_doc = r#"{"a":[{"k":2},{"k":5}]}"#;
+        assert_eq!(eval("(a#$i^(>$i))[0].k", tuple_doc), "5");
+        assert_eq!(eval("(a#$i^(>$i))[0 + 0].k", tuple_doc), "5");
+
+        // Chained filter on 1-element and multi-element sorts (non-array vs nested array items),
+        // plus unchained keep-array `[]` preserving outer wrapping on array items.
+        let single_obj = r#"{"a":[{"k":1,"id":7}]}"#;
+        assert_eq!(eval("(a^(k))[0][0].id", single_obj), "7");
+        assert_eq!(eval("(a^(k))[0][0].id", num_ties), "1");
+        let single_arr = r#"{"a":[[10,20]]}"#;
+        assert_eq!(eval("(a^($[0]))[0][1]", single_arr), "20");
+        assert_eq!(eval("(a^($[0]))[0][]", single_arr), "[[10,20]]");
+        let multi_arr = r#"{"a":[[2,20],[1,10]]}"#;
+        assert_eq!(eval("(a^($[0]))[0][1]", multi_arr), "10");
+        assert_eq!(eval("(a^($[0]))[0][]", multi_arr), "[[1,10]]");
+
+        // Full semantic + error parity against merge-sort path (`[0 + 0]` bypasses literal `[0]`).
+        let docs = [
+            r#"{"a":[{"k":3,"id":1},{"k":1,"id":2},{"k":3,"id":3},{"k":2,"id":4}]}"#,
+            r#"{"a":[{"id":1},{"k":2,"id":2},{"id":3}]}"#,
+            r#"{"a":[{"id":1},{"id":2}]}"#,
+            r#"{"a":[{"k":"b","id":1},{"k":"a","id":2},{"k":"a","id":3}]}"#,
+            r#"{"a":[{"k":true,"id":1}]}"#,
+            r#"{"a":[{"k":true,"id":1},{}]}"#,
+            r#"{"a":[{},{"k":true,"id":1}]}"#,
+            r#"{"a":[{"k":true,"id":1},{"k":false,"id":2}]}"#,
+            r#"{"a":[{"k":1,"id":1},{"k":true,"id":2}]}"#,
+            r#"{"a":[{"k":true,"id":1},{"k":1,"id":2}]}"#,
+            r#"{"a":[{"k":"a","id":1},{"k":true,"id":2}]}"#,
+            r#"{"a":[{"k":true,"id":1},{"k":"a","id":2}]}"#,
+            r#"{"a":[{"k":1,"id":1},{"k":"x","id":2}]}"#,
+            r#"{"a":[{"k":"x","id":1},{"k":1,"id":2}]}"#,
+            r#"{"a":[]}"#,
+            r#"{}"#,
+        ];
+        for doc in docs {
+            for expr_src in [
+                "(a^(>k))[0].id",
+                "(a^(<k))[0].id",
+                "a^(>k)[0].id",
+                "a^(<k)[0].id",
+                "(a^(>k))[0]",
+                "(a^(<k))[0]",
+            ] {
+                let expr = crate::Expression::parse(expr_src).unwrap();
+                let mut ctx = crate::Context::new();
+                let res = ctx.evaluate_json(&expr, doc).map(crate::ValueRef::to_json);
+                let ref_expr =
+                    crate::Expression::parse(&expr_src.replace("[0]", "[0 + 0]")).unwrap();
+                let mut ref_ctx = crate::Context::new();
+                let ref_res = ref_ctx
+                    .evaluate_json(&ref_expr, doc)
+                    .map(crate::ValueRef::to_json);
+                match (res, ref_res) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "expr={expr_src} doc={doc}"),
+                    (Err(a), Err(b)) => assert_eq!(
+                        std::mem::discriminant(&a),
+                        std::mem::discriminant(&b),
+                        "error mismatch for expr={expr_src} doc={doc}: {a:?} vs {b:?}"
+                    ),
+                    (a, b) => panic!("mismatch for expr={expr_src} doc={doc}: {a:?} vs {b:?}"),
+                }
+            }
         }
     }
 }

@@ -49,6 +49,48 @@ pub(crate) fn serialize_wtf8_json(bytes: &[u8]) -> String {
     String::from_utf8(serializer.output).unwrap_or_default()
 }
 
+pub(crate) fn serialize_number_json(number: f64) -> String {
+    let mut serializer = Serializer {
+        output: Vec::with_capacity(32),
+        formatter: DumpFormatter,
+        fail_on_invalid_numbers: false,
+    };
+    serializer.write_number(number);
+    String::from_utf8(serializer.output).unwrap_or_default()
+}
+
+/// Appends the JSON-escaped body of `s` (without surrounding quotes) to `output`.
+pub(crate) fn append_escaped_str_contents(output: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let esc = ESCAPED.get(usize::from(b)).copied().unwrap_or(0);
+        if esc == 0 {
+            continue;
+        }
+        if let Some(chunk) = bytes.get(start..idx) {
+            output.extend_from_slice(chunk);
+        }
+        output.push(b'\\');
+        if esc == UU {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            output.extend_from_slice(&[
+                b'u',
+                b'0',
+                b'0',
+                HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'),
+                HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0'),
+            ]);
+        } else {
+            output.push(esc);
+        }
+        start = idx + 1;
+    }
+    if let Some(tail) = bytes.get(start..) {
+        output.extend_from_slice(tail);
+    }
+}
+
 pub trait Formatter {
     #[cfg(not(target_arch = "wasm32"))]
     const IS_COMPACT: bool = false;
@@ -1425,5 +1467,24 @@ mod tests {
         assert!(ValueRef(root_obj)
             .write_json_pretty(&mut failing_mid)
             .is_err());
+    }
+
+    #[test]
+    fn append_escaped_str_contents_covers_all_escape_paths() {
+        let escape = |s: &str| {
+            let mut out = Vec::new();
+            append_escaped_str_contents(&mut out, s);
+            String::from_utf8(out).unwrap()
+        };
+
+        assert_eq!(escape("plain ascii"), "plain ascii");
+        assert_eq!(escape("\"leading"), "\\\"leading");
+        assert_eq!(escape("trailing\\"), "trailing\\\\");
+        assert_eq!(
+            escape("a\"b\\c\nd\re\tf\x08g\x0ch"),
+            "a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh"
+        );
+        assert_eq!(escape("\x00\x01\x1a\x1f"), "\\u0000\\u0001\\u001a\\u001f");
+        assert_eq!(escape("x\x1bz"), "x\\u001bz");
     }
 }
