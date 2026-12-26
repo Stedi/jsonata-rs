@@ -81,6 +81,8 @@ pub enum Error {
     D3137Error(usize, String),
     D3138Error(String),
     D3139Error(String),
+    D3138MultipleMatches(usize),
+    D3139NoMatch(usize),
     D3110InvalidTimestamp(String),
     D3130UnsupportedSequence(String),
     D3131MixedDigitFamilies,
@@ -226,8 +228,8 @@ impl Error {
             Error::D3140MalformedUrl(..) => "D3140",
             Error::D3141Assert(..) => "D3141",
             Error::D3137Error(..) => "D3137",
-            Error::D3138Error(..) => "D3138",
-            Error::D3139Error(..) => "D3139",
+            Error::D3138Error(..) | Error::D3138MultipleMatches(..) => "D3138",
+            Error::D3139Error(..) | Error::D3139NoMatch(..) => "D3139",
 
             // Type errors
             Error::T0410ArgumentNotValid(..) => "T0410",
@@ -324,6 +326,8 @@ impl Error {
             | D3020NegativeLimit(p)
             | D3030NonNumericCast(p, _)
             | D3040NegativeLimit(p)
+            | D3138MultipleMatches(p)
+            | D3139NoMatch(p)
             | D3060SqrtNegative(p, _)
             | D3061PowUnrepresentable(p, _, _)
             | D3070InvalidDefaultSort(p)
@@ -398,6 +402,8 @@ impl Error {
             | Self::T2010BinaryOpTypes(_, ref t) => Some(t.as_str()),
             Self::S0202UnexpectedToken(_, _, ref actual) => Some(actual.as_str()),
             Self::D1001NumberOfOutRange(_, _, ref t) => t.as_deref(),
+            Self::D3040NegativeLimit(_) => Some("match"),
+            Self::D3138MultipleMatches(_) | Self::D3139NoMatch(_) => Some("single"),
             Self::D3137Error(..) => Some("error"),
             Self::D3140MalformedUrl(_, ref func, _) => Some(func.as_str()),
             Self::D3141Assert(..) => Some("assert"),
@@ -602,9 +608,9 @@ impl Error {
                 write!(f, "Malformed URL passed to ${func}(): {}", serialize_wtf8_json(v.as_wtf8().as_bytes())),
             Self::D3141Assert(_, ref m) | Self::D3137Error(_, ref m) =>
                 write!(f, "{m}"),
-            Self::D3138Error(_) =>
+            Self::D3138Error(_) | Self::D3138MultipleMatches(_) =>
                 write!(f, "The $single() function expected exactly 1 matching result.  Instead it matched more."),
-            Self::D3139Error(_) =>
+            Self::D3139Error(_) | Self::D3139NoMatch(_) =>
                 write!(f, "The $single() function expected exactly 1 matching result.  Instead it matched 0."),
             // Type errors
             Self::T0410ArgumentNotValid(_, ref i, ref t, _) =>

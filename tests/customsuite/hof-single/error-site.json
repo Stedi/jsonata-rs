@@ -1,0 +1,6 @@
+[
+    { "expr": "$single([1,2], λ($v){true})", "error": { "code": "D3138", "token": "single", "position": 8 } },
+    { "expr": "($single([1,2], λ($v){false}))", "error": { "code": "D3139", "token": "single", "position": 9 } },
+    { "expr": "$match('a', /a/, -1)", "error": { "code": "D3040", "token": "match", "position": 7 } },
+    { "expr": "$parseInteger($pad('',400,'9'), '0')", "error": { "code": "D1001", "token": "parseInteger", "position": 14 } }
+]
