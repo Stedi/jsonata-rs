@@ -249,7 +249,10 @@ impl<'a> Matcher<'a> {
                         func if func.is_function() => {
                             // A custom matcher may return a shared object. Keep its fields intact.
                             let fields = m.entries();
-                            let arg = Value::object_with_capacity(context.arena, fields.len() + 1);
+                            let arg = Value::object_with_capacity(
+                                context.arena,
+                                fields.len().saturating_add(1),
+                            );
                             arg.insert("index", m.get_entry("start"));
                             for (key, value) in fields {
                                 arg.insert(key, value);
