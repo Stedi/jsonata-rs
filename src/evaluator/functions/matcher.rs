@@ -247,7 +247,17 @@ impl<'a> Matcher<'a> {
                             );
                         }
                         func if func.is_function() => {
-                            out.push_str(&invoke_replacement(context, func, m)?);
+                            // A custom matcher may return a shared object. Keep its fields intact.
+                            let fields = m.entries();
+                            let arg = Value::object_with_capacity(
+                                context.arena,
+                                fields.len().saturating_add(1),
+                            );
+                            arg.insert("index", m.get_entry("start"));
+                            for (key, value) in fields {
+                                arg.insert(key, value);
+                            }
+                            out.push_str(&invoke_replacement(context, func, arg)?);
                         }
                         _ => return Err(Error::D3012InvalidReplacementType(context.char_index)),
                     }
@@ -406,12 +416,14 @@ fn replace_match_object<'a>(
     start: usize,
     end: usize,
 ) -> &'a Value<'a> {
-    let match_obj = Value::object_with_capacity(arena, 5);
+    let match_obj = Value::object_with_capacity(arena, 6);
     match_obj.insert(
         "match",
         Value::string(arena, input_str.get(m.range()).unwrap_or("")),
     );
-    match_obj.insert("start", Value::number(arena, start as f64));
+    let position = Value::number(arena, start as f64);
+    match_obj.insert("index", position);
+    match_obj.insert("start", position);
     match_obj.insert("end", Value::number(arena, end as f64));
     match_obj.insert("groups", match_groups(arena, input_str, m));
     let next_fn = arena.alloc(Value::RegexNext {
