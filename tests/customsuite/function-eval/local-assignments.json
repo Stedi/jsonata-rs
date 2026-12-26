@@ -1,0 +1,5 @@
+[
+    {"expr": "($eval('$y := 5'); $y)", "undefinedResult": true},
+    {"expr": "($y := 1; $eval('$y := 5'); $y)", "result": 1},
+    {"expr": "($y := 1; $eval('$y + 1'))", "result": 2}
+]
