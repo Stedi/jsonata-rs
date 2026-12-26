@@ -258,12 +258,14 @@ fn decimal_to_letters(mut value: f64, upper: bool) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn letters_to_decimal(text: &str, upper: bool) -> f64 {
-    let base = if upper { b'A' } else { b'a' };
+fn letters_to_decimal(text: &str) -> f64 {
     let mut decimal = 0.0;
     let mut pow = 1.0;
     for b in text.bytes().rev() {
-        let val = f64::from(b.wrapping_sub(base)) + 1.0;
+        if !b.is_ascii_alphabetic() {
+            return f64::NAN;
+        }
+        let val = f64::from(b.to_ascii_uppercase() - b'A') + 1.0;
         decimal += val * pow;
         pow *= 26.0;
     }
@@ -444,27 +446,13 @@ fn words_to_number(text: &str) -> f64 {
     segs.into_iter().sum()
 }
 
-fn parse_js_int(text: &str) -> Option<f64> {
-    let trimmed = text.trim_start();
-    let (neg, rest) = if let Some(s) = trimmed.strip_prefix('-') {
-        (true, s)
-    } else if let Some(s) = trimmed.strip_prefix('+') {
-        (false, s)
-    } else {
-        (false, trimmed)
-    };
-    let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digit_len == 0 {
+fn parse_decimal(text: &str) -> Option<f64> {
+    let text = text.trim_start();
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let digits = rest.get(..digit_len)?;
-    let significant = digits.trim_start_matches('0');
-    let parsed: f64 = if significant.is_empty() {
-        0.0
-    } else {
-        significant.parse().ok()?
-    };
-    Some(if neg { -parsed } else { parsed })
+    text.parse().ok()
 }
 
 #[expect(
@@ -606,7 +594,7 @@ pub fn fn_parse_integer<'a>(
     let raw = raw.as_ref();
 
     let parsed = match format.primary {
-        PrimaryFormat::Letters => letters_to_decimal(raw, format.case == TextCase::Upper),
+        PrimaryFormat::Letters => letters_to_decimal(raw),
         PrimaryFormat::Roman => roman_to_decimal(raw),
         PrimaryFormat::Words => words_to_number(raw),
         PrimaryFormat::Decimal {
@@ -615,11 +603,19 @@ pub fn fn_parse_integer<'a>(
             ..
         } => {
             let trimmed = if format.ordinal {
-                let char_count = raw.chars().count();
-                let keep = char_count.saturating_sub(2);
-                raw.chars().take(keep).collect::<String>()
+                let Some((digits, suffix)) = raw.split_at_checked(raw.len().saturating_sub(2))
+                else {
+                    return Ok(Value::undefined());
+                };
+                if !["st", "nd", "rd", "th"]
+                    .iter()
+                    .any(|s| suffix.eq_ignore_ascii_case(s))
+                {
+                    return Ok(Value::undefined());
+                }
+                digits
             } else {
-                raw.to_owned()
+                raw
             };
 
             let sep_chars: HashSet<char> = match grouping {
@@ -642,7 +638,7 @@ pub fn fn_parse_integer<'a>(
                 normalized.push(ch);
             }
 
-            match parse_js_int(&normalized) {
+            match parse_decimal(&normalized) {
                 Some(n) => n,
                 None => return Ok(Value::undefined()),
             }
@@ -757,6 +753,7 @@ mod tests {
         assert_eq!(eval_num(r#"$parseInteger("+42", "1")"#), 42.0);
         assert_eq!(eval_num(r#"$parseInteger("-١٢", "٠")"#), -12.0);
         assert_eq!(eval_num(r#"$parseInteger("٩", "٠")"#), 9.0);
-        assert_eq!(eval_num("$parseInteger(\"١٢\u{0760}\", \"٠\")"), 12.0);
+        let invalid = Expression::parse(r#"$parseInteger("١٢ݠ", "٠")"#).unwrap();
+        assert!(ctx.evaluate_empty(&invalid).unwrap().is_undefined());
     }
 }
