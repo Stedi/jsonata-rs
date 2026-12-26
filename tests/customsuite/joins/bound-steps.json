@@ -1,4 +1,5 @@
 [
+    {"expr":"orders{'k': [1,2]#$i.$i}", "data":{"orders":[{"id":1},{"id":2}]}, "result":{"k":[0,1]}},
     {"expr":"[].a","undefinedResult":true},
     {"expr":"[]","result":[]},
     {"expr":"[1].[]","result":[]},
