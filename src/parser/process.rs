@@ -857,6 +857,10 @@ fn tail_call_optimize(mut expr: Ast) -> Result<Ast> {
 
             Ok(thunk)
         }
+        AstKind::Binary(BinaryOp::Coalesce | BinaryOp::Default, _, rhs) => {
+            **rhs = tail_call_optimize(take(rhs))?;
+            Ok(expr)
+        }
         AstKind::Ternary { truthy, falsy, .. } => {
             **truthy = tail_call_optimize(take(truthy))?;
             if let Some(inner) = falsy {

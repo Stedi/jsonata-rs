@@ -1,0 +1,20 @@
+[
+    {
+        "expr": "($f := function($n) { ($n = 0 ? 'done') ?? $f($n - 1) }; $f(1000))",
+        "depth": 100,
+        "result": "done"
+    },
+    {
+        "expr": "($f := function($n) { ($n = 0 ? 'done' : false) ?: $f($n - 1) }; $f(1000))",
+        "depth": 100,
+        "result": "done"
+    },
+    {
+        "expr": "($f := function() { $exists(missing) ?: $string(42) }; $f())",
+        "result": "42"
+    },
+    {
+        "expr": "($f := function() { $lookup({}, 'k') ?? $string(42) }; $f())",
+        "result": "42"
+    }
+]
