@@ -1,0 +1,17 @@
+[
+    {"expr": "$parseInteger('12xx', '0;o')", "undefinedResult": true},
+    {"expr": "$parseInteger('1e3', '0')", "undefinedResult": true},
+    {"expr": "$parseInteger('1.5', '0')", "undefinedResult": true},
+    {"expr": "$parseInteger('123éx', '0;o')", "undefinedResult": true},
+    {"expr": "$parseInteger('aZ', 'A')", "result": 52},
+    {"expr": "$parseInteger('12x', '0')", "undefinedResult": true},
+    {"expr": "$parseInteger('abc', '0')", "undefinedResult": true},
+    {"expr": "$parseInteger('', '0')", "undefinedResult": true},
+    {"expr": "$parseInteger('-12', '0')", "result": -12},
+    {"expr": "$parseInteger('123', '0;o')", "undefinedResult": true},
+    {"expr": "$parseInteger('123RD', '0;o')", "result": 123},
+    {"expr": "$parseInteger('12', 'a')", "undefinedResult": true},
+    {"expr": "$parseInteger('abc', 'A')", "result": 731},
+    {"expr": "$parseInteger('ABC', 'a')", "result": 731},
+    {"expr": "$parseInteger('', 'A')", "result": 0}
+]
