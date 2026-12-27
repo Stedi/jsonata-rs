@@ -1345,17 +1345,14 @@ pub fn single<'a>(
 
         if matched {
             if result.is_some() {
-                return Err(Error::D3138Error(format!(
-                    "More than one value matched the predicate at index {}",
-                    index
-                )));
+                return Err(Error::D3138MultipleMatches(context.char_index));
             } else {
                 result = Some(entry);
             }
         }
     }
 
-    result.ok_or_else(|| Error::D3139Error("No values matched the predicate.".to_string()))
+    result.ok_or(Error::D3139NoMatch(context.char_index))
 }
 
 pub fn fn_assert<'a>(

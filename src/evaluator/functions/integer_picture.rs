@@ -658,7 +658,7 @@ pub fn fn_parse_integer<'a>(
     if parsed.is_nan() {
         Ok(Value::undefined())
     } else if !parsed.is_finite() {
-        Err(Error::d1001(parsed))
+        Err(Error::d1001(parsed).with_location(context.char_index, context.name))
     } else {
         Ok(Value::number(context.arena, parsed))
     }
