@@ -1,0 +1,12 @@
+[
+    { "expr": "$replace('abcb', /b/, function($m) { $string($m.index) })", "result": "a1c3" },
+    { "expr": "$replace('😀ab', /(a)/, function($m) { $m.groups[0] & $m.index & $m.start & $m.end })", "result": "😀a223b" },
+    {
+        "expr": "($m := {'match':'b','start':1,'end':2,'groups':[],'extra':'!','next':λ(){()}}; [$replace('abc', λ($s){$m}, λ($v){$v.extra & $v.index}), $exists($m.index)])",
+        "result": ["a!1c",false]
+    },
+    {
+        "expr": "($matcher := λ($s){{'match':'b','start':1,'end':2,'groups':[],'index':42,'next':λ(){()}}}; $replace('abc', $matcher, λ($v){$string($v.index)}))",
+        "result": "a42c"
+    }
+]
