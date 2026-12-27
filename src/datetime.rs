@@ -309,8 +309,9 @@ fn days_from_ordinal(year: i32, ordinal: u32) -> Option<i64> {
 }
 
 fn timestamp_millis(days: i64, hour: u32, minute: u32, second: u32, millis: u32) -> Option<i64> {
-    if hour >= 24 || minute >= 60 || second >= 60 || millis >= 1000 {
-        return None;
+    match (hour, minute, second, millis) {
+        (0..=23, 0..=59, 0..=59, 0..=999) | (24, 0, 0, 0) => {}
+        _ => return None,
     }
     let day_ms = i64::from(((hour * 60 + minute) * 60 + second) * 1000 + millis);
     days.checked_mul(MILLIS_PER_DAY)?.checked_add(day_ms)
@@ -590,7 +591,7 @@ mod tests {
             "2018-02-01t00:00:00Z",
             "2018-02-01 00:00:00Z",
             "2018-02-01T00:00-00Z",
-            "2018-02-01T24:00:00Z",
+            "2018-02-01T24:00:01Z",
             "2018-02-01T00:60:00Z",
             "2018-02-01T00:00:61Z",
             "2018-02-01T00:00:00.",
@@ -628,7 +629,7 @@ mod tests {
         assert_eq!(to_millis("2018-00-01", Some("[Y]-[M]-[D]")).unwrap(), None);
         assert_eq!(to_millis("2018-13-01", Some("[Y]-[M]-[D]")).unwrap(), None);
         assert_eq!(
-            to_millis("2018-01-01 24:00", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
+            to_millis("2018-01-01 24:01", Some("[Y]-[M]-[D] [H]:[m]")).unwrap(),
             None
         );
         assert_eq!(
