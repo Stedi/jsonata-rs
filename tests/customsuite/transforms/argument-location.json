@@ -1,0 +1,7 @@
+[
+    {"expr":"5 ~> $uppercase", "error":{"code":"T0410","index":1,"token":"uppercase","position":4}},
+    {"expr":"5 ~> $uppercase()", "error":{"code":"T0410","index":1,"token":"uppercase","position":16}},
+    {"expr": "5 ~> |$|{'b': 3}|", "error": {"code": "T0410", "token": "transform", "position": 4}},
+    {"expr": "($t := |$|{'b': 3}|; 5 ~> $t)", "error": {"code": "T0410", "token": "transform", "position": 25}},
+    {"expr": "(|$|{'a':1}|)(5)", "error": {"code": "T0410", "index": 1, "token": "transform", "position": 14}}
+]
