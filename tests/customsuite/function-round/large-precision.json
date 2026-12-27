@@ -1,0 +1,6 @@
+[
+    {"expr": "$round(123.456, 400)", "result": 123.456},
+    {"expr": "$round(-123.456, 400)", "result": -123.456},
+    {"expr": "$round(123.456, -400)", "result": 0},
+    {"expr": "$round(1e300, 10)", "result": 1e+300}
+]
