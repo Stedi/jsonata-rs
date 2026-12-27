@@ -1,0 +1,8 @@
+[
+    {"expr": "orders#$i.items[0].sku", "data": {"orders": [{"items": [{"sku": "A"}, {"sku": "B"}]}, {"items": [{"sku": "C"}]}]}, "result": ["A", "C"]},
+    {"expr": "orders.items#$i[-1].sku", "data": {"orders": [{"items": [{"sku": "A"}, {"sku": "B"}]}, {"items": [{"sku": "C"}]}]}, "result": ["B", "C"]},
+    {"expr": "orders.items[true]#$i.$i", "data": {"orders": [{"items": [{"sku": "A"}, {"sku": "B"}]}, {"items": [{"sku": "C"}]}]}, "result": [0, 1, 0]},
+    {"expr": "orders.items[sku != \"B\"]#$i.$i", "data": {"orders": [{"items": [{"sku": "A"}, {"sku": "B"}]}, {"items": [{"sku": "C"}]}]}, "result": [0, 0]},
+    {"expr": "(orders#$i.items)[0].sku", "data": {"orders": [{"items": [{"sku": "A"}, {"sku": "B"}]}, {"items": [{"sku": "C"}]}]}, "result": "A"},
+    {"expr": "orders#$i.items^(>sku)[0].sku", "data": {"orders": [{"items": [{"sku": "A"}, {"sku": "B"}]}, {"items": [{"sku": "C"}]}]}, "result": "C"}
+]

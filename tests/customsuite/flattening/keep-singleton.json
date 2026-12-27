@@ -62,13 +62,11 @@
         "undefinedResult": true
     },
     {
-        "comment": "keep_singleton_array after empty array constructor wraps empty array",
+        "comment": "an empty first step has no matches to preserve",
         "expr": "[].a[]",
         "data": {},
         "bindings": {},
-        "result": [
-            []
-        ]
+        "undefinedResult": true
     },
     {
         "comment": "path evaluation short-circuits when earlier step evaluates to undefined",

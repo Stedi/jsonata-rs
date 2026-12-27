@@ -1,0 +1,16 @@
+[
+    {"expr":"orders{'k': [1,2]#$i.$i}", "data":{"orders":[{"id":1},{"id":2}]}, "result":{"k":[0,1]}},
+    {"expr":"[].a","undefinedResult":true},
+    {"expr":"[]","result":[]},
+    {"expr":"[1].[]","result":[]},
+    {"expr": "[1,2,3]@$x.$x", "result": [1, 2, 3]},
+    {"expr": "[1,2,3]#$i.$i", "data": [{}, {}], "result": [0, 1, 2]},
+    {"expr": "[[1,2],[3]]@$x.$count($x)", "result": [2, 1]},
+    {"expr": "($s := orders; $s@$x{$string($x.id): $count($x.items)})", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"1": 2, "2": 1}},
+    {"expr": "(orders)@$x{$string($x.id): $count($x.items)}", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"1": 2, "2": 1}},
+    {"expr": "$filter(orders, λ($x){true})@$x{$string($x.id): $count($x.items)}", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"1": 2, "2": 1}},
+    {"expr": "orders.(items)@$l#$i.[%.id,$l.sku,$i]", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": [[1, "A", 0], [1, "B", 1], [2, "A", 0]]},
+    {"expr": "(orders@$o).id", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": [1, 2]},
+    {"expr": "orders@$o.$.orders.id", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": [1, 2, 1, 2]},
+    {"expr": "orders@$o^(>$o.id)", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": [{"id": 2, "items": [{"sku": "A"}]}, {"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}]}
+]
