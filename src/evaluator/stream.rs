@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Barrier, Mutex, RwLock};
 
 use super::frame::Frame;
+use super::functions::Sum;
 use super::projection::FieldMask;
 use super::value::json::{
     decode_escape_str, parse_number_bytes, scan_string_decoded, scan_string_special,
@@ -124,7 +125,7 @@ pub(crate) struct StreamPlan {
 
 #[derive(Debug)]
 struct ChunkOutput {
-    sum: f64,
+    sum: Sum,
     exact_int: bool,
     int_sum: i128,
     int_abs_sum: u128,
@@ -142,7 +143,7 @@ struct ChunkOutput {
 impl Default for ChunkOutput {
     fn default() -> Self {
         Self {
-            sum: 0.0,
+            sum: Sum::new(0.0),
             exact_int: true,
             int_sum: 0,
             int_abs_sum: 0,
@@ -161,7 +162,7 @@ impl Default for ChunkOutput {
 
 impl ChunkOutput {
     fn clear(&mut self) {
-        self.sum = 0.0;
+        self.sum = Sum::new(0.0);
         self.exact_int = true;
         self.int_sum = 0;
         self.int_abs_sum = 0;
@@ -180,7 +181,11 @@ impl ChunkOutput {
     fn push_number(&mut self, agg: ScalarAgg, n: f64) {
         match agg {
             ScalarAgg::Sum | ScalarAgg::Average => {
-                self.sum += n;
+                if agg == ScalarAgg::Average {
+                    self.sum.add_for_average(n);
+                } else {
+                    self.sum.value += n;
+                }
                 self.count += 1;
                 if self.exact_int && is_exact_int_f64(n) {
                     let iv = n as i128;
@@ -1975,12 +1980,12 @@ fn reduce_scalar_outputs(outputs: &[ChunkOutput], agg: ScalarAgg) -> ScalarReduc
     }
     let preserve_single_empty = total_non_undef == 1 && any_preserve;
 
-    let compute_sum = || -> Option<f64> {
+    let compute_sum = || -> Option<Sum> {
         if let [only] = outputs {
             return Some(only.sum);
         }
         let refs: Vec<&ChunkOutput> = outputs.iter().collect();
-        try_merge_exact_int_sums(true, 0, 0, &refs).map(|(int_sum, _)| int_sum as f64)
+        try_merge_exact_int_sums(true, 0, 0, &refs).map(|(int_sum, _)| Sum::new(int_sum as f64))
     };
 
     match agg {
@@ -1996,10 +2001,10 @@ fn reduce_scalar_outputs(outputs: &[ChunkOutput], agg: ScalarAgg) -> ScalarReduc
                 let Some(sum) = compute_sum() else {
                     return ScalarReduceResult::Fallback;
                 };
-                if !sum.is_finite() {
+                if !sum.value.is_finite() {
                     ScalarReduceResult::Fallback
                 } else {
-                    ScalarReduceResult::Number(sum)
+                    ScalarReduceResult::Number(sum.value)
                 }
             }
         }
@@ -2010,7 +2015,7 @@ fn reduce_scalar_outputs(outputs: &[ChunkOutput], agg: ScalarAgg) -> ScalarReduc
                 let Some(sum) = compute_sum() else {
                     return ScalarReduceResult::Fallback;
                 };
-                let avg = sum / count as f64;
+                let avg = sum.average(count);
                 if !avg.is_finite() {
                     ScalarReduceResult::Fallback
                 } else {
@@ -2026,7 +2031,7 @@ fn reduce_scalar_outputs(outputs: &[ChunkOutput], agg: ScalarAgg) -> ScalarReduc
 struct StreamWriterAcc {
     reducer: StreamReducer,
     pretty: bool,
-    sum: f64,
+    sum: Sum,
     #[cfg(not(target_arch = "wasm32"))]
     exact_int: bool,
     #[cfg(not(target_arch = "wasm32"))]
@@ -2048,7 +2053,7 @@ impl StreamWriterAcc {
         Self {
             reducer,
             pretty,
-            sum: 0.0,
+            sum: Sum::new(0.0),
             #[cfg(not(target_arch = "wasm32"))]
             exact_int: true,
             #[cfg(not(target_arch = "wasm32"))]
@@ -2079,7 +2084,7 @@ impl StreamWriterAcc {
     fn absorb_exact_int_sum(&mut self, int_sum: i128, int_abs_sum: u128, chunks: &[&ChunkOutput]) {
         self.int_sum = int_sum;
         self.int_abs_sum = int_abs_sum;
-        self.sum = int_sum as f64;
+        self.sum = Sum::new(int_sum as f64);
         for chunk in chunks {
             self.count += chunk.count;
             self.update_non_undef(chunk);
@@ -2158,7 +2163,7 @@ impl StreamWriterAcc {
                     ScalarAgg::Count => Some(self.count.to_string()),
                     ScalarAgg::Sum => {
                         if self.count > 0 {
-                            Some(serialize_number_json(self.sum))
+                            Some(serialize_number_json(self.sum.value))
                         } else if preserve_single_array {
                             Some("0".to_owned())
                         } else {
@@ -2166,7 +2171,7 @@ impl StreamWriterAcc {
                         }
                     }
                     ScalarAgg::Average => (self.count > 0)
-                        .then(|| serialize_number_json(self.sum / self.count as f64)),
+                        .then(|| serialize_number_json(self.sum.average(self.count))),
                     ScalarAgg::Min => self.min.map(serialize_number_json),
                     ScalarAgg::Max => self.max.map(serialize_number_json),
                 };
@@ -3598,6 +3603,32 @@ mod tests {
         s
     }
 
+    #[test]
+    fn average_retains_scale_across_chunks() {
+        let mut out = ChunkOutput::default();
+        for n in [1e308, 1e308, 1e308, 1e308, -1e308] {
+            out.push_number(ScalarAgg::Average, n);
+        }
+        let mut next = ChunkOutput {
+            sum: out.sum,
+            ..Default::default()
+        };
+        next.push_number(ScalarAgg::Average, -1e308);
+        assert_eq!(next.sum.average(out.count + next.count), 1e308 / 3.0);
+        let mut max = Sum::new(f64::MAX);
+        for _ in 1..8 {
+            max.add_for_average(f64::MAX);
+        }
+        assert_eq!(max.average(8), f64::MAX);
+        assert!(Sum::new(f64::INFINITY).average(1).is_infinite());
+        for data in [
+            r#"{"items":[{"v":1e308},{"v":1e308}]}"#,
+            r#"{"items":[{"v":-1e308},{"v":-1e308},{"v":1e308},{"v":1e308}]}"#,
+        ] {
+            assert_full_parity("$average(items.v)", data);
+        }
+    }
+
     fn assert_full_parity(expr_src: &str, input: &str) {
         let expr = Expression::parse(expr_src).unwrap();
         // Force full non-streaming oracle via `parse_json` + `evaluate`.
@@ -3734,7 +3765,7 @@ mod tests {
     #[test]
     fn chunk_output_and_ast_plan_compilation_helpers() {
         let mut co = ChunkOutput {
-            sum: 10.0,
+            sum: Sum::new(10.0),
             exact_int: false,
             int_sum: 10,
             int_abs_sum: 10,
@@ -3749,7 +3780,7 @@ mod tests {
             error: Some(Error::InvalidJson("x".to_string())),
         };
         co.clear();
-        assert_eq!(co.sum, 0.0);
+        assert_eq!(co.sum.value, 0.0);
         assert!(co.exact_int);
         assert_eq!(co.int_sum, 0);
         assert_eq!(co.int_abs_sum, 0);
@@ -3765,7 +3796,7 @@ mod tests {
 
         co.push_number(ScalarAgg::Sum, 3.0);
         co.push_number(ScalarAgg::Average, 5.0);
-        assert_eq!(co.sum, 8.0);
+        assert_eq!(co.sum.value, 8.0);
         assert_eq!(co.count, 2);
         co.clear();
         co.push_number(ScalarAgg::Count, 1.0);
@@ -4628,12 +4659,12 @@ mod tests {
         out.clear();
         plan_top1_desc.eval_chunk(top1_chunk, false, false, &mut out);
         assert!(!out.fallback && out.error.is_none());
-        assert_eq!(out.sum, 30.0);
+        assert_eq!(out.sum.value, 30.0);
         assert_eq!(out.count, 2);
         out.clear();
         plan_top1_asc.eval_chunk(top1_chunk, false, false, &mut out);
         assert!(!out.fallback && out.error.is_none());
-        assert_eq!(out.sum, 30.0);
+        assert_eq!(out.sum.value, 30.0);
         assert_eq!(out.count, 2);
 
         // 9. absorb_general_value & reduce_scalar_outputs edges.
@@ -4664,7 +4695,7 @@ mod tests {
             &mut out
         )
         .unwrap());
-        assert_eq!(out.sum, 5.0);
+        assert_eq!(out.sum.value, 5.0);
         assert_eq!(out.count, 1);
 
         out.clear();
@@ -4722,7 +4753,7 @@ mod tests {
 
         // reduce_scalar_outputs overflow -> Fallback.
         let big = ChunkOutput {
-            sum: f64::MAX,
+            sum: Sum::new(f64::MAX),
             exact_int: false,
             count: 1,
             ..Default::default()
@@ -4732,7 +4763,7 @@ mod tests {
                 &[
                     big,
                     ChunkOutput {
-                        sum: f64::MAX,
+                        sum: Sum::new(f64::MAX),
                         exact_int: false,
                         count: 1,
                         ..Default::default()
@@ -4745,7 +4776,7 @@ mod tests {
         assert!(matches!(
             reduce_scalar_outputs(
                 &[ChunkOutput {
-                    sum: f64::INFINITY,
+                    sum: Sum::new(f64::INFINITY),
                     exact_int: false,
                     count: 1,
                     ..Default::default()
@@ -5765,7 +5796,7 @@ mod tests {
             &mut r_out
         )
         .unwrap());
-        assert_eq!(r_out.sum, 6.0);
+        assert_eq!(r_out.sum.value, 6.0);
         assert_eq!(r_out.count, 3);
     }
 
@@ -5949,7 +5980,7 @@ mod tests {
         )
         .unwrap();
         assert!(!direct_out.fallback);
-        assert_eq!(direct_out.sum, 10.0);
+        assert_eq!(direct_out.sum.value, 10.0);
         assert_eq!(direct_out.count, 1);
 
         direct_out.clear();
@@ -5965,7 +5996,7 @@ mod tests {
         )
         .unwrap();
         assert!(!direct_out.fallback);
-        assert_eq!(direct_out.sum, 10.0);
+        assert_eq!(direct_out.sum.value, 10.0);
         assert_eq!(direct_out.count, 1);
 
         let distinct_parts = vec![
