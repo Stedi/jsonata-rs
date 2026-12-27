@@ -280,6 +280,9 @@ impl Symbol for Token {
                         name.clone()
                     }
                     AstKind::Var(ref name) => name.clone(),
+                    AstKind::String(ref text) => text.to_string_lossy().into_owned(),
+                    AstKind::Number(n) => n.to_string(),
+                    AstKind::Bool(b) => b.to_string(),
                     _ => String::new(),
                 };
 
@@ -337,16 +340,16 @@ impl Symbol for Token {
 
             // Variable assignment
             TokenKind::Bind => {
-                if !matches!(left.kind, AstKind::Var(..)) {
+                let AstKind::Var(ref name) = left.kind else {
                     return Err(Error::S0212ExpectedVarLeft(left.char_index));
+                };
+                let mut right = parser.expression(self.left_binding_power() - 1)?;
+                if let AstKind::Lambda(ref mut lambda) = right.kind {
+                    lambda.name.clone_from(name);
                 }
 
                 Ok(Ast::new(
-                    AstKind::Binary(
-                        BinaryOp::Bind,
-                        Box::new(left),
-                        Box::new(parser.expression(self.left_binding_power() - 1)?),
-                    ),
+                    AstKind::Binary(BinaryOp::Bind, Box::new(left), Box::new(right)),
                     self.char_index,
                 ))
             }
