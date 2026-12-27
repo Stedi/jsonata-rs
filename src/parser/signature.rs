@@ -19,6 +19,10 @@ impl TypeMask {
     const OBJECT: Self = Self(0b0100_0000);
     const STRING: Self = Self(0b1000_0000);
 
+    const SCALAR: Self = Self::BOOL
+        .union(Self::NUMBER)
+        .union(Self::STRING)
+        .union(Self::NULL);
     const JSON: Self = Self(0b1111_1011);
     const ANY: Self = Self(0b1111_1111);
 
@@ -48,6 +52,9 @@ impl TypeMask {
             b'n' => Self::NUMBER,
             b'o' => Self::OBJECT,
             b's' => Self::STRING,
+            b'u' => Self::SCALAR,
+            b'j' => Self::JSON,
+            b'x' => Self::ANY,
             _ => Self::empty(),
         }
     }
@@ -221,7 +228,7 @@ impl Signature {
             }
 
             match symbol {
-                's' | 'n' | 'b' | 'l' | 'o' => {
+                's' | 'n' | 'b' | 'l' | 'o' | 'u' | 'j' | 'x' => {
                     let mask = TypeMask::from_symbol(symbol as u8).union(TypeMask::UNDEFINED);
                     params.push(ParamSpec::new(ParamKind::Simple, symbol.to_string(), mask));
                 }
@@ -237,20 +244,6 @@ impl Signature {
                         ParamKind::Function,
                         "f".to_string(),
                         TypeMask::FUNCTION,
-                    ));
-                }
-                'j' => {
-                    params.push(ParamSpec::new(
-                        ParamKind::Simple,
-                        "j".to_string(),
-                        TypeMask::JSON,
-                    ));
-                }
-                'x' => {
-                    params.push(ParamSpec::new(
-                        ParamKind::Simple,
-                        "x".to_string(),
-                        TypeMask::ANY,
                     ));
                 }
                 '-' => {
@@ -280,15 +273,8 @@ impl Signature {
                         ));
                     }
                     let mut mask = TypeMask::UNDEFINED;
-                    for ch in choice.chars() {
-                        match ch {
-                            'j' => mask.insert(TypeMask::JSON),
-                            'x' => mask.insert(TypeMask::ANY),
-                            'a' | 'b' | 'f' | 'l' | 'n' | 'o' | 's' => {
-                                mask.insert(TypeMask::from_symbol(ch as u8));
-                            }
-                            _ => {}
-                        }
+                    for symbol in choice.bytes() {
+                        mask.insert(TypeMask::from_symbol(symbol));
                     }
                     params.push(ParamSpec::new(
                         ParamKind::Simple,
@@ -466,21 +452,25 @@ fn value_symbol(value: &Value<'_>) -> u8 {
 }
 
 fn check_array_subtype(single: u8, arg: &Value<'_>, subtype: &str) -> bool {
-    if single != b'a' {
-        return subtype.as_bytes() == [single];
-    }
     let Some(&expected) = subtype.as_bytes().first() else {
         return arg.is_array();
     };
+    let mask = TypeMask::from_symbol(expected);
+    let accepts = |symbol| symbol != b'm' && mask.intersects(TypeMask::from_symbol(symbol));
+    if single != b'a' {
+        return subtype.len() == 1 && accepts(single);
+    }
     match arg {
-        Value::Array(items, _) => items.iter().all(|val| value_symbol(val) == expected),
-        Value::Range(_) => expected == b'n',
+        Value::Array(items, _) => items.iter().all(|val| accepts(value_symbol(val))),
+        Value::Range(_) => accepts(b'n'),
         _ => false,
     }
 }
 
 fn array_subtype_name(subtype: &str) -> &'static str {
     match subtype {
+        "u" => "Booleans, numbers, strings or nulls",
+        "j" => "JSON values",
         "a" => "arrays",
         "b" => "booleans",
         "f" => "functions",
@@ -628,6 +618,8 @@ mod tests {
     fn t0412_reports_array_element_type_names() {
         let cases = [
             ("λ($a)<a<a>>{$a}(1)", "arrays"),
+            ("λ($a)<a<u>>{$a}({})", "Booleans, numbers, strings or nulls"),
+            ("λ($a)<a<j>>{$a}($string)", "JSON values"),
             ("λ($a)<a<b>>{$a}(1)", "booleans"),
             ("λ($a)<a<f>>{$a}(1)", "functions"),
             ("λ($a)<a<n>>{$a}('x')", "numbers"),
