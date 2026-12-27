@@ -1,0 +1,13 @@
+[
+    {"expr": "orders ~> |lines|{'orderId': %.id}|", "data": {"id": "shop", "orders": [{"id": 1, "lines": [{"sku": "a", "qty": 2}, {"sku": "b", "qty": 1}]}, {"id": 2, "lines": [{"sku": "c", "qty": 5}]}]}, "result": [{"id": 1, "lines": [{"sku": "a", "qty": 2, "orderId": 1}, {"sku": "b", "qty": 1, "orderId": 1}]}, {"id": 2, "lines": [{"sku": "c", "qty": 5, "orderId": 2}]}]},
+    {"expr":"$ ~> |items|{'x': %.%.id}|", "data":{"items":[{}]}, "code":"S0217"},
+    {"expr":"$ ~> |items|{'name': %.name, 'val': v}|", "data":{"name":"outer","items":[{"v":3}]}, "result":{"name":"outer","items":[{"v":3,"val":3,"name":"outer"}]}},
+    {"expr": "orders.items{sku: %.id}", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"A": [1, 2], "B": 1}},
+    {"expr": "orders.items^(sku){sku: %.id}", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"A": [1, 2], "B": 1}},
+    {"expr": "orders.items{sku: %.%.store}", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}], "store": "s"}, "result": {"A": ["s", "s"], "B": "s"}},
+    {"expr": "$ ~> |orders.items|{'order': %.id}|", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"orders": [{"id": 1, "items": [{"sku": "A", "order": 1}, {"sku": "B", "order": 1}]}, {"id": 2, "items": [{"sku": "A", "order": 2}]}]}},
+    {"expr": "$ ~> |orders.items^(sku)|{}, %.id = 1 ? 'sku'|", "data": {"orders": [{"id": 1, "items": [{"sku": "A"}, {"sku": "B"}]}, {"id": 2, "items": [{"sku": "A"}]}]}, "result": {"orders": [{"id": 1, "items": [{}, {}]}, {"id": 2, "items": [{"sku": "A"}]}]}},
+    {"expr": "$ ~> |$|{'a': %}|", "data": {}, "code": "S0217"},
+    {"expr": "$ ~> |(orders.items)|{'root': %.%.id}|", "data": {"id": "s", "orders": [{"items": [{}]}]}, "result": {"id": "s", "orders": [{"items": [{"root": "s"}]}]}},
+    {"expr": "$ ~> |orders.items|{'x': %.id}|", "data": {}, "result": {}}
+]
