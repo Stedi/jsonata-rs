@@ -40,7 +40,7 @@ jobs:
       # findings fail the job. Keep results outside the checked-out tree.
       - name: Scan the base revision
         if: env.BASE_REF
-        uses: google/osv-scanner-action/osv-scanner-action@v2.8.0
+        uses: google/osv-scanner-action/osv-scanner-action@v2.8.1
         continue-on-error: true
         with:
           scan-args: |-
@@ -55,7 +55,7 @@ jobs:
         run: git checkout --detach --force "$GITHUB_SHA"
 
       - name: Scan the current revision
-        uses: google/osv-scanner-action/osv-scanner-action@v2.8.0
+        uses: google/osv-scanner-action/osv-scanner-action@v2.8.1
         continue-on-error: true
         with:
           scan-args: |-
@@ -75,7 +75,7 @@ jobs:
 
       - name: Report newly introduced vulnerabilities
         if: env.BASE_REF
-        uses: google/osv-scanner-action/osv-reporter-action@v2.8.0
+        uses: google/osv-scanner-action/osv-reporter-action@v2.8.1
         with:
           scan-args: |-
             --old=.git/old-results.json
@@ -85,7 +85,7 @@ jobs:
 
       - name: Report all vulnerabilities
         if: ${{ !env.BASE_REF }}
-        uses: google/osv-scanner-action/osv-reporter-action@v2.8.0
+        uses: google/osv-scanner-action/osv-reporter-action@v2.8.1
         with:
           scan-args: |-
             --new=.git/new-results.json
