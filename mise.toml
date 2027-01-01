@@ -4,4 +4,4 @@
 "github:kunobi-ninja/kache" = "v2.6.0"
 "github:sourcefrog/cargo-mutants" = "27.1.0"
 shellcheck = "0.12.0"
-wasmtime = "51.0.2"
+wasmtime = "52.0.1"
